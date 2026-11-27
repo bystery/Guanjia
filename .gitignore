@@ -22,6 +22,10 @@ runtime/python/
 *.p12
 id_rsa*
 
+# Local agent instructions and IDE workspace state — not part of the plugin
+AGENTS.md
+.qoder/
+
 # OS / editor noise
 .DS_Store
 Thumbs.db
