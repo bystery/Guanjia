@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "guanjia": {
+      "type": "stdio",
+      "command": "${QODER_PLUGIN_ROOT}/runtime/python/pythonw.exe",
+      "args": ["-X", "utf8", "${QODER_PLUGIN_ROOT}/bin/launch_mcp.py"]
+    }
+  }
+}

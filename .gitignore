@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime state: run journals, receipts, isolated work copies
+runs/
+workcopies/
+
+# Vendored third-party runtimes (Node.js, embeddable CPython).
+# Injected from the release build tree and shipped inside the Release zip,
+# never tracked here — see the packaging RELEASE_PATHS list.
+runtime/node/
+runtime/python/
+
+# Local credentials
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

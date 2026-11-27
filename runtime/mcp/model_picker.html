@@ -1,0 +1,2008 @@
+<!doctype html>
+<html lang="zh-CN" translate="no">
+<head>
+  <meta charset="utf-8">
+  <meta name="google" content="notranslate">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>管家 · 执行者与会话设置</title>
+  <!-- UI adapted from dengyie/zcode2api frontend (AGPL-3.0); modified 2026-11-07. -->
+  <style>
+:root {
+  --bg:#16171b; --bg-2:#1b1d22; --panel:#1f2127; --panel-2:#23252c;
+  --hairline:#2c2f37; --hairline-soft:#26282f;
+  --ink:#e9e7e1; --ink-dim:#b3b6bf; --ink-mute:#838794;
+  --amber:#e8a33d; --amber-deep:#c9862a; --amber-ink:#241a09;
+  --mint:#62c370; --mint-dim:#3d8a4a; --red:#e05252; --red-dim:#8f3434;
+  --mono:"SF Mono","Cascadia Code",Consolas,ui-monospace,monospace;
+  --font-sans:"Geist Sans",-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
+  --radius:8px; --radius-xl:14px;
+  --shadow-md:0 4px 16px rgba(0,0,0,.4); --shadow-lg:0 20px 50px rgba(0,0,0,.5);
+  --notch-1:#e8a33d; --notch-2:#6da8e8; --notch-3:#b78ae0;
+  --notch-4:#e07b9a; --notch-5:#6dc8b8; --notch-6:#c9b458;
+}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{font-family:var(--font-sans);background:linear-gradient(180deg,var(--bg-2) 0%,var(--bg) 220px);color:var(--ink);line-height:1.55;-webkit-font-smoothing:antialiased;min-height:100vh}
+a{color:inherit;text-decoration:none}
+button,input,textarea,select{font:inherit;border:none;outline:none;background:none;color:inherit}
+button{cursor:pointer}
+::selection{background:rgba(232,163,61,.35)}
+code{font-family:var(--mono);font-size:.92em;background:var(--panel-2);border:1px solid var(--hairline);border-radius:4px;padding:1px 5px;color:var(--amber)}
+.input{width:100%;height:32px;padding:0 11px;font-size:13px;border-radius:8px;border:1px solid var(--hairline);background:var(--bg-2);color:var(--ink);transition:border-color .15s,box-shadow .15s}
+.input:focus{border-color:var(--amber);box-shadow:0 0 0 2px rgba(232,163,61,.15)}
+.input::placeholder{color:var(--ink-mute)}
+textarea.input{height:auto;padding:10px 12px;resize:vertical}
+select.input{cursor:pointer;padding-right:8px;color-scheme:dark}
+select.input option{background:var(--panel);color:var(--ink)}
+.toast-container{position:fixed;top:24px;left:50%;transform:translateX(-50%);z-index:400;display:flex;flex-direction:column;gap:10px;pointer-events:none;align-items:center}
+.toast{background:var(--panel-2);border:1px solid var(--hairline);border-radius:var(--radius);padding:10px 14px;display:flex;align-items:center;gap:10px;min-width:260px;max-width:min(420px,92vw);pointer-events:auto;animation:toastIn .3s cubic-bezier(.16,1,.3,1) forwards;box-shadow:var(--shadow-md)}
+.toast.out{animation:toastOut .2s ease forwards}
+.toast-icon{flex-shrink:0;width:20px;height:20px;display:flex;align-items:center;justify-content:center;border-radius:50%}
+.toast-success .toast-icon{background:rgba(98,195,112,.15);color:var(--mint)}
+.toast-error .toast-icon{background:rgba(224,82,82,.15);color:var(--red)}
+.toast-info .toast-icon{background:rgba(232,163,61,.15);color:var(--amber)}
+.toast-content{flex:1;font-size:12px;font-weight:500;color:var(--ink);overflow-wrap:anywhere}
+@keyframes toastIn{from{opacity:0;transform:translateY(16px) scale(.96)}to{opacity:1;transform:none}}
+@keyframes toastOut{from{opacity:1}to{opacity:0;transform:translateY(8px) scale(.96)}}
+.admin-header{background:rgba(22,23,27,.85);backdrop-filter:blur(10px);position:fixed;top:0;left:0;right:0;z-index:100;border-bottom:1px solid var(--hairline-soft)}
+.admin-header-inner{max-width:1280px;width:100%;height:52px;margin:0 auto;padding:0 28px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.admin-brand-wrap{display:flex;align-items:center;gap:10px;min-width:0}
+.admin-brand{font-family:var(--mono);font-size:13px;font-weight:600;letter-spacing:.18em;display:flex;align-items:center;gap:7px;color:var(--ink)}
+.admin-brand .tick{color:var(--amber)}
+.admin-nav{display:flex;align-items:center;gap:2px}
+.admin-nav-link{font-size:13px;color:var(--ink-mute);padding:6px 13px;font-weight:500;transition:color .15s,background .15s;border-radius:999px}
+.admin-nav-link:hover{color:var(--ink)}
+.admin-nav-link.active{color:var(--amber);font-weight:600;background:rgba(232,163,61,.1)}
+.admin-header-right{display:flex;align-items:center;gap:8px}
+.admin-header-version{display:inline-flex;align-items:center;height:26px;padding:0 10px;border-radius:999px;background:var(--panel);border:1px solid var(--hairline-soft);color:var(--ink-mute);font-family:var(--mono);font-size:11px;font-weight:600;letter-spacing:.08em}
+.admin-main{max-width:1280px;margin:0 auto;padding:76px 28px 40px}
+.page-hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;gap:12px;flex-wrap:wrap}
+.page-title{font-size:20px;font-weight:600;line-height:1.25;letter-spacing:-.01em}
+.page-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.page-action-btn{height:32px;padding:0 13px;border-radius:8px;display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;border:1px solid var(--hairline);background:var(--panel);color:var(--ink-dim);transition:background .15s,border-color .15s,color .15s}
+.page-action-btn:hover{border-color:#3a3e48;color:var(--ink)}
+.page-action-btn svg{stroke:currentColor;fill:none}
+.page-action-btn-primary{background:var(--amber);border-color:var(--amber);color:var(--amber-ink)}
+.page-action-btn-primary:hover{background:var(--amber-deep);border-color:var(--amber-deep);color:var(--amber-ink)}
+.section-title{font-size:12px;font-weight:600;color:var(--ink-dim);letter-spacing:.06em}
+.quiet{font-size:12.5px;color:var(--ink-mute);line-height:1.65;overflow-wrap:anywhere}
+.quiet.is-error{color:var(--red)}
+.acct-scroll{overflow-x:auto}
+.acct-table{display:flex;flex-direction:column;min-width:860px}
+.acct-head,.acct-row{display:grid;grid-template-columns:minmax(180px,1.15fr) 120px minmax(150px,1fr) minmax(160px,1fr) 128px;gap:14px;align-items:center}
+.acct-head{padding:0 12px 9px;font-size:11px;font-weight:600;color:var(--ink-mute);letter-spacing:.04em}
+.acct-head .th-actions{text-align:right}
+.acct-row{padding:11px 12px;border-top:1px solid var(--hairline-soft);transition:background .15s}
+.acct-head+.acct-row{border-top:none}
+.acct-row:hover{background:var(--panel)}
+.acct-row.is-disabled{opacity:.5}
+.notch{flex:none;width:7px;height:7px;border-radius:2px}
+.acct-name-line{display:flex;align-items:center;gap:8px;min-width:0}
+.acct-name{font-size:13.5px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cred-sub{margin-top:2px;font-size:11.5px;color:var(--ink-mute);display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden}
+.cell-sub{margin-top:4px;font-size:11px;color:var(--ink-mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell-sub.err-line{color:var(--red)}
+.cell-sub.warn-line{color:var(--amber)}
+.tok{font-family:var(--mono);font-size:11px;color:var(--ink-mute)}
+.acct-actions{display:flex;align-items:center;gap:2px;justify-content:flex-end;flex-wrap:wrap}
+.acct-actions .switch{margin-left:4px}
+.switch{position:relative;display:inline-block;width:34px;height:19px;cursor:pointer;flex:none}
+.switch input{opacity:0;width:0;height:0}
+.switch-slider{position:absolute;inset:0;border-radius:999px;background:var(--panel-2);border:1px solid var(--hairline);transition:background .15s,border-color .15s}
+.switch-slider::before{content:"";position:absolute;width:13px;height:13px;left:2px;top:2px;border-radius:999px;background:var(--ink-mute);transition:transform .15s,background .15s}
+.switch input:checked+.switch-slider{background:rgba(98,195,112,.25);border-color:rgba(98,195,112,.4)}
+.switch input:checked+.switch-slider::before{transform:translateX(15px);background:var(--mint)}
+.tag-use{display:inline-flex;align-items:center;height:18px;padding:0 8px;border-radius:999px;font-size:10.5px;font-weight:600;background:rgba(232,163,61,.14);color:var(--amber);letter-spacing:.04em}
+.badge{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:11px;font-weight:500}
+.badge-active{color:var(--mint);background:rgba(98,195,112,.12)}
+.badge-cooling{color:var(--amber);background:rgba(232,163,61,.12)}
+.badge-exhausted{color:#b78ae0;background:rgba(183,138,224,.12)}
+.badge-invalid,.badge-expired{color:var(--red);background:rgba(224,82,82,.12)}
+.badge-disabled{color:var(--ink-mute);background:var(--panel-2)}
+.quota-rows{display:flex;flex-direction:column;gap:5px;min-width:0}
+.quota-row-val{font-size:11px;color:var(--ink-mute);white-space:nowrap;font-variant-numeric:tabular-nums;font-family:var(--mono);display:flex;flex-direction:column;align-items:flex-end;line-height:1.35}
+.quota-row-exp{font-size:10px;color:var(--ink-mute);opacity:.7}
+.quota-empty{font-size:12px;color:var(--ink-mute)}
+.row-icon-btn{width:26px;height:26px;display:inline-flex;align-items:center;justify-content:center;color:var(--ink-mute);transition:color .15s,background .15s;border-radius:6px}
+.row-icon-btn svg{width:15px;height:15px;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;fill:none}
+.row-icon-btn:hover{color:var(--ink);background:var(--panel-2)}
+.row-icon-btn.is-loading svg{animation:spin .85s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.pool-bar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:10px}
+.filter-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.filter-chip{height:28px;padding:0 11px;border-radius:999px;font-size:12px;font-weight:500;color:var(--ink-mute);background:transparent;border:1px solid transparent;display:inline-flex;align-items:center;gap:6px;transition:background .15s,color .15s,border-color .15s}
+.filter-chip:hover{color:var(--ink-dim);background:var(--panel)}
+.filter-chip.active{background:rgba(232,163,61,.12);border-color:rgba(232,163,61,.26);color:var(--amber);font-weight:600}
+.filter-chip-count{font-family:var(--mono);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;opacity:.75}
+.modal{background:var(--panel);border:1px solid var(--hairline);border-radius:var(--radius-xl);padding:22px;width:min(480px,92vw);box-shadow:var(--shadow-lg)}
+.modal-title{font-size:15px;font-weight:600;margin-bottom:16px;letter-spacing:-.01em}
+.dialog-body{display:grid;gap:12px}
+.dialog-field{display:flex;align-items:center;gap:10px}
+.dialog-label{width:54px;font-size:12.5px;color:var(--ink-dim);flex:0 0 auto}
+.dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+.dialog-btn{height:32px;padding:0 15px;border-radius:8px;background:var(--panel-2);border:1px solid var(--hairline);color:var(--ink-dim);font-size:12.5px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;transition:background .15s,border-color .15s,color .15s}
+.dialog-btn:hover{color:var(--ink);border-color:#3a3e48}
+.dialog-btn-primary{background:var(--amber);border-color:var(--amber);color:var(--amber-ink)}
+.dialog-btn-primary:hover{background:var(--amber-deep);border-color:var(--amber-deep);color:var(--amber-ink)}
+.group{max-width:680px;margin:0 0 34px}
+.group:last-child{margin-bottom:0}
+.group-hd{display:flex;align-items:baseline;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:12px}
+.settings-row{display:grid;gap:7px;margin-bottom:20px}
+.settings-row:last-child{margin-bottom:0}
+.settings-row label{font-size:12px;font-weight:600;color:var(--ink-dim);letter-spacing:.02em}
+.cb{width:14px;height:14px;accent-color:var(--amber);cursor:pointer}
+.empty-state{padding:44px 12px;color:var(--ink-mute);font-size:12.5px;text-align:center}
+[hidden]{display:none!important}
+:root{color-scheme:dark}
+:focus-visible{outline:2px solid var(--amber);outline-offset:3px}
+.switch input:focus-visible+.switch-slider{outline:2px solid var(--amber);outline-offset:3px}
+button:disabled{opacity:.45;cursor:not-allowed}
+.input{min-width:0}
+#backend{width:176px;height:32px}
+#page-heading{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.cell{min-width:0}
+.cred-sub .tok{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.model-offers{font-size:12px;color:var(--ink-dim)}
+.model-offers summary{cursor:pointer}
+.model-offers p{margin-top:6px;font-size:11px;color:var(--ink-mute);overflow-wrap:anywhere}
+.quota-amount{font-family:var(--mono);font-size:12.5px;color:var(--ink-dim)}
+.row-icon-btn[aria-pressed=true]{color:var(--amber)}
+.checks{display:flex;align-items:center;gap:22px;flex-wrap:wrap}
+.check{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-dim);cursor:pointer}
+.check .cb{flex-shrink:0}
+.space{margin-top:14px}
+#status:empty,#current:empty,#model-status:empty,#login-status:empty{display:none}
+#status,#model-status{overflow-wrap:anywhere}
+#status{margin-bottom:14px}
+#probe-paths{font-size:12px;color:var(--ink-mute);padding-left:18px;overflow-wrap:anywhere}
+.probe-details{margin-top:16px}
+.probe-details summary{font-size:12px;color:var(--ink-dim);cursor:pointer}
+.model-order{list-style:none;padding:0;margin:0}
+.model-order li{display:flex;align-items:center;gap:8px;min-height:40px;border-bottom:1px solid var(--hairline-soft)}
+.model-order li:last-child{border-bottom:none}
+.model-order span{flex:1;min-width:0;overflow-wrap:anywhere;font-size:12.5px}
+.model-order button{padding:4px 9px;flex:none;height:26px;font-size:12px}
+.model-order small{color:var(--ink-mute)}
+#login-status{overflow-wrap:anywhere}
+.open-local{margin:0 0 18px}
+dialog.modal{margin:auto;max-height:90vh;overflow-y:auto;color:var(--ink)}
+dialog::backdrop{background:rgba(0,0,0,.55)}
+
+/* 状态：平时一行安静结论，异常时逐条给出原因与唯一下一步 */
+.dot{width:6px;height:6px;border-radius:999px;background:var(--ink-mute);flex:none;display:inline-block}
+.dot.ok{background:var(--mint)}
+.dot.warn{background:var(--amber)}
+.dot.bad{background:var(--red)}
+.state{display:grid;gap:12px;margin:0 0 22px}
+.state-ready{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-dim)}
+.state-guide{display:grid;gap:9px;justify-items:start}
+.state-lead{font-size:15px;font-weight:600;color:var(--ink);letter-spacing:-.01em}
+.state-now{font-size:12.5px;color:var(--ink-mute)}
+.state-next{display:grid;grid-template-columns:auto minmax(0,1fr);gap:9px;align-items:start;width:100%;max-width:680px;padding:10px 12px;border-radius:8px;background:var(--panel);border:1px solid transparent;color:var(--ink-dim);font-size:12.5px;line-height:1.6;text-align:left;transition:background .15s,border-color .15s}
+.state-next:hover{background:var(--panel-2);border-color:var(--hairline-soft)}
+.state-next .dot{margin-top:6px}
+.state-next b{color:var(--ink);font-weight:600}
+.state-list{list-style:none;display:grid;gap:1px;max-width:680px}
+.state-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:9px;padding:7px 0;align-items:start;animation:rowIn .18s ease both}
+.state-row .dot{margin-top:6px}
+.state-body{display:grid;gap:3px;min-width:0}
+.state-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.state-name{font-size:12.5px;font-weight:600;color:var(--ink)}
+.state-word{font-size:11.5px;color:var(--ink-mute)}
+.state-reason{font-size:12px;color:var(--ink-dim);overflow-wrap:anywhere}
+.state-act{font-size:12px;color:var(--ink-mute);overflow-wrap:anywhere}
+.state-act b{color:var(--amber);font-weight:600}
+.exec-chip{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--ink-mute);white-space:nowrap}
+.exec-list{display:grid;gap:1px;margin:0 0 16px}
+.exec-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 14px;padding:9px 0;align-items:start;animation:rowIn .18s ease both}
+.exec-pick{display:flex;align-items:center;gap:9px;min-width:0;cursor:pointer}
+.exec-name{font-size:13px;font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.exec-state{display:inline-flex;align-items:center;gap:7px;font-size:11.5px;color:var(--ink-mute);white-space:nowrap;padding-top:2px}
+.exec-reason,.exec-act,.exec-note{grid-column:1/-1;font-size:12px;color:var(--ink-dim);overflow-wrap:anywhere;padding-left:23px;line-height:1.6}
+.exec-act{color:var(--ink-mute)}
+.exec-act b{color:var(--amber);font-weight:600}
+.exec-note{color:var(--ink-mute)}
+@keyframes rowIn{from{opacity:0;transform:translateY(2px)}to{opacity:1;transform:none}}
+@media (max-width:720px){
+  .admin-header-inner{padding:0 14px;gap:8px}
+  .admin-main{padding:72px 14px 28px}
+  .admin-nav-link{padding:6px 10px;font-size:12.5px}
+  .admin-header-right{display:none}
+  .acct-table{min-width:0}
+  .acct-head{display:none}
+  .acct-row{grid-template-columns:minmax(0,1fr) auto;gap:10px}
+  .cell.cred{grid-column:1;grid-row:1}
+  .cell.actions{grid-column:2;grid-row:1}
+  .cell.status{grid-column:1 / -1;grid-row:2}
+  .cell.models,.cell.quota{grid-column:1 / -1}
+  .page-actions{gap:6px}
+  .page-action-btn{padding:0 10px}
+  .dialog-actions{flex-wrap:wrap}
+  .pool-bar{align-items:flex-start}
+}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+
+/* Light two-pane skin: overrides the dark base above; executor list left, detail pane right. */
+:root{--bg:#f8f9fb;--bg-2:#f8f9fb;--panel:#fff;--panel-2:#f3f4f6;--hairline:#e3e5e9;--hairline-soft:#eceef0;--ink:#18181b;--ink-dim:#41434a;--ink-mute:#777c86;--amber:#27292f;--amber-deep:#44464e;--amber-ink:#fff;--mint:#07966c;--red:#bf3e47;--shadow-md:0 9px 24px rgba(14,16,22,.11)}
+body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position:sticky;top:0;border-color:var(--hairline-soft)}.admin-header-inner{height:56px;max-width:1150px}.admin-brand .tick{color:var(--ink-mute)}
+.admin-main{max-width:1150px;padding:26px 22px 36px}.b-pagehead{display:flex;align-items:center;justify-content:space-between;margin-bottom:15px}.page-title{font-size:20px;letter-spacing:-.02em}.b-muted-btn{padding:6px 9px;color:var(--ink-mute);font-size:12px;border-radius:7px}.b-muted-btn:hover{background:var(--panel-2);color:var(--ink)}
+.b-layout{display:grid;grid-template-columns:minmax(215px,.83fr) minmax(0,1.52fr);gap:15px;align-items:start}.b-sidebar{display:grid;gap:6px;min-width:0}.b-sidebar h2{font-size:12px;font-weight:600;color:var(--ink-mute);margin:3px 0 2px 5px}.b-sidebar h2:not(:first-child){margin-top:13px}.b-executors{display:grid;gap:6px}.b-exec{display:flex;gap:5px;align-items:center;min-height:43px;border:1px solid var(--hairline);border-radius:9px;padding:0 9px;background:var(--panel)}.b-exec.active{background:var(--panel-2);box-shadow:inset 2px 0 0 var(--ink);border-color:#b8bec8}.b-exec-view{display:flex;align-items:center;gap:8px;flex:1;text-align:left;min-width:0;height:40px;overflow:hidden;font-size:12.5px;white-space:nowrap;text-overflow:ellipsis}.b-dot{display:inline-block;flex:none;width:7px;height:7px;border-radius:50%;background:#a5a8ae;vertical-align:middle}.b-dot.ready{background:var(--mint)}.b-dot.error{background:var(--red)}.b-star,.b-star-space{display:grid;place-items:center;width:27px;height:30px;flex:none;color:var(--ink-mute)}.b-star svg{width:18px;height:18px;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round;fill:none}.b-star.chosen{color:#c89a39;background:rgba(200,154,57,.08);border-radius:7px}.b-star.chosen svg{fill:currentColor}.b-star:hover{background:var(--panel-2);border-radius:7px}.b-allowed{width:15px;height:15px;flex:none;accent-color:#3f4249}
+.b-detail{min-width:0;height:clamp(460px,calc(100vh - 176px),580px);background:var(--panel);border:1px solid var(--hairline);border-radius:13px;padding:19px 21px;overflow:hidden}.b-pane{display:flex;flex-direction:column;gap:0;height:100%;min-height:0;overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable}.b-pane[hidden],.b-layout section[hidden]{display:none!important}.b-pane-head{display:flex;align-items:center;gap:9px;min-height:32px}.b-pane-head h2{font-size:15px;font-weight:650;flex:1}.b-subrow{display:flex;align-items:center;gap:16px;min-height:32px;font-size:12px;color:var(--ink-mute)}.b-rule{height:1px;background:var(--hairline-soft);margin:12px 0 14px}.b-section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}.b-section-head h3{font-size:13px;font-weight:650}.b-icon-btn{display:inline-grid;place-items:center;width:29px;height:29px;font-size:19px;color:var(--ink-mute);border-radius:7px}.b-icon-btn:hover{background:var(--panel-2)}.b-error{color:var(--red);width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;font-size:11.5px}.b-pane-footer{margin-top:auto;padding:15px 0 0;flex-shrink:0}.b-configuration-link{font-size:11.5px;color:var(--ink-mute);padding:8px 2px}.b-configuration-link:hover{color:var(--ink)}
+.b-accounts{display:grid;gap:8px}.b-account-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;min-height:64px;border:1px solid var(--hairline);border-radius:9px;background:var(--panel)}.b-account-row:hover{background:var(--panel-2)}.b-account-identity{min-width:0;flex:1}.b-account-name{font-size:12.8px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.b-account-quota{font-size:11.4px;color:var(--ink-mute);line-height:1.5;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;margin-top:3px}.b-account-actions{display:flex;align-items:center;gap:3px;flex:none}.b-account-actions .row-icon-btn{width:29px;height:29px;font-size:19px;display:inline-grid;place-items:center}.b-account-menu{position:relative}.b-account-menu summary{list-style:none;cursor:pointer}.b-account-menu summary::-webkit-details-marker{display:none}.b-account-menu-panel{position:absolute;right:0;top:calc(100% + 3px);min-width:145px;z-index:400;background:var(--panel);border:1px solid var(--hairline);border-radius:8px;padding:5px;box-shadow:var(--shadow-md)}.b-account-menu-panel button{display:block;width:100%;text-align:left;min-height:31px;padding:5px 10px;font-size:12px;border-radius:5px}.b-account-menu-panel button:hover{background:var(--panel-2)}.b-pane #settings{min-height:0}.b-pane #pool-bar{margin-bottom:9px}.b-pane #pool-bar[hidden]{display:none!important}.b-pane #account-status:empty{display:none}
+.b-back{width:27px;height:29px;font-size:19px;color:var(--ink-mute)}.b-pane #model-policy{border:0;background:transparent;padding:0;margin:8px 0 0;max-width:none}.b-pane .group{max-width:none}.b-model-add-list{display:grid;gap:3px;max-height:170px;overflow:auto;border:1px solid var(--hairline);border-radius:8px;margin:2px 0 12px;padding:4px}.b-model-add-list[hidden]{display:none}.b-model-add-list button{text-align:left;padding:6px 8px;font-size:12px;color:var(--ink-dim);border-radius:6px}.b-model-add-list button:hover{background:var(--panel-2)}.b-minor-btn{border:1px solid var(--hairline);padding:6px 10px;border-radius:7px;font-size:12px;color:var(--ink-dim)}.b-minor-btn:hover{background:var(--panel-2)}.b-pane .model-order{margin:4px 0 14px;max-height:none}.b-pane .model-order li{display:flex;align-items:center;flex-wrap:wrap;gap:5px;border:1px solid var(--hairline);border-radius:8px;margin-bottom:7px;padding:7px 8px}.b-pane .model-order li>span{flex:1;min-width:120px;overflow:hidden;text-overflow:ellipsis;font-size:12px}.b-pane .model-order .dialog-btn{min-width:29px;padding:4px}.b-inline-model-options{width:100%;padding:10px;background:var(--panel-2);border-radius:8px}.b-inline-fields{display:grid;grid-template-columns:90px minmax(0,1fr);gap:8px;align-items:center}.b-inline-model-options .dialog-btn{margin-top:8px}.b-inline-model-options label{font-size:11px;color:var(--ink-mute)}.b-pane #executor-permissions{font-size:12px;margin:8px 0}.b-pane #model-status{margin:5px 0}.b-pane .dialog-actions{margin-top:10px}
+.b-right-actions{display:flex;justify-content:flex-end;gap:8px}.b-error-text{font-size:11.5px;color:var(--red)}.b-pane details{font-size:12px}.b-pane #b-browser-start{margin-top:8px}
+#account-actions #refresh-accounts,#account-actions #account-preferences{display:none!important}#account-actions #connect-account{font-size:22px}#account-actions #connect-account[hidden]{display:none}.admin-header-right{display:flex!important}.toast-container{top:auto;bottom:15px;left:auto;right:15px;transform:none;width:min(330px,calc(100vw - 30px));align-items:stretch}.toast{min-width:0;max-width:100%}#state{display:none!important}.open-local{display:none!important} .b-obsolete{display:none!important}
+@media(max-width:720px){.admin-main{padding:18px 13px 30px}.b-layout{grid-template-columns:minmax(170px,.78fr) minmax(0,1.35fr);gap:9px}.b-detail{padding:14px 12px}.b-exec{padding:0 6px}.b-exec-view{font-size:11px}.b-pane .model-order li>span{min-width:100px}}
+@media(max-width:530px){.b-layout{grid-template-columns:1fr}.b-sidebar{gap:5px}.b-executors{grid-template-columns:repeat(2,minmax(0,1fr))}.b-detail{height:470px}.b-account-row{min-height:60px}.b-exec{min-width:0}}
+@media(max-width:420px){.b-executors{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){.b-exec,.b-account-row{transition:none}}
+/* Open the dedicated browser profile from either web state. */
+.b-web-action{display:flex;justify-content:center;margin:10px 0 4px}
+.b-web-connected:not([hidden])~.b-web-action{justify-content:flex-start}
+.b-web-center{padding-bottom:16px}
+.b-web-primary.is-opening:before{content:"";display:inline-block;width:12px;height:12px;border:1.6px solid currentColor;border-right-color:transparent;border-radius:50%;margin-right:7px;vertical-align:-2px;animation:b-refresh-spin .85s linear infinite}
+@media(prefers-reduced-motion:reduce){.b-web-primary.is-opening:before{animation-duration:2s}}
+
+
+
+/* Single-row title, modal configuration, and per-pane scrolling. */
+.b-pagehead{margin-bottom:14px}.b-detail{overflow:hidden}.b-pane{overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:thin}.b-layout{align-items:start}
+.b-main-header{display:flex;gap:8px;align-items:center;min-height:38px;flex:none}.b-main-header h2{flex:0 1 auto;min-width:0;max-width:42%;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.b-status-dot{flex:none;width:7px;height:7px;border-radius:50%;background:#a1a1aa;display:inline-block;align-self:center}.b-status-dot.ready{background:var(--mint)}.b-status-dot.error{background:var(--red)}
+.b-header-actions{display:flex;align-items:center;margin-left:auto;gap:4px;min-width:0}.b-icon-btn{flex:none}.b-header-refresh svg{height:17px;width:17px}.b-header-refresh.loading svg{animation:b-refresh-spin .85s linear infinite}.b-header-refresh:disabled{cursor:wait;opacity:.72}
+@keyframes b-refresh-spin{to{transform:rotate(360deg)}}
+.b-config-trigger{display:flex;align-items:center;gap:4px;padding:5px 6px;height:30px;border-radius:7px;font-size:11.5px;color:var(--ink-mute);white-space:nowrap}.b-config-trigger:hover:not(:disabled){background:var(--panel-2);color:var(--ink)}.b-config-trigger:disabled{opacity:.38;cursor:not-allowed}.b-config-trigger[hidden]{display:none!important}.b-config-trigger svg{width:16px;height:16px;flex:none}.b-minor-load{font-size:11px;color:var(--ink-mute)}.b-minor-load[hidden]{display:none}
+#b-native-panel[hidden],#b-web-panel[hidden],#b-web-disconnected[hidden],#b-web-connected[hidden],#b-web-session-menu[hidden],#b-folder-panel[hidden],#b-folder-input-wrap[hidden]{display:none!important}
+.b-web-panel{min-height:240px}.b-web-center{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:15px;padding:39px 15px}.b-web-center svg{width:36px;height:36px;color:var(--ink-mute)}.b-web-center span{color:var(--ink-mute);font-size:12px}.b-web-primary{padding:9px 17px;border-radius:8px;background:var(--ink);color:var(--panel);font-size:12px}.b-web-primary:hover{opacity:.88}.b-web-primary:disabled{opacity:.45}
+.b-web-session{display:flex;align-items:center;gap:12px;padding:12px 10px;border:1px solid var(--hairline);border-radius:9px}.b-web-browser-icon{font-size:20px;color:var(--ink-mute)}.b-web-session-body{display:grid;gap:3px;min-width:0;flex:1}.b-web-session-body strong{font-size:13px}.b-web-session-body span{font-size:11.5px;color:var(--ink-mute)}.b-web-more{width:29px;height:29px;color:var(--ink-mute);border-radius:7px}.b-web-more:hover{background:var(--panel-2)}.b-web-session-menu{border:1px solid var(--hairline);border-radius:8px;padding:4px;display:grid;gap:3px;margin:7px 0}.b-web-session-menu button{min-height:33px;text-align:left;padding:7px;font-size:12px}.b-web-quick{display:flex;gap:8px;align-items:center;margin-top:16px}.b-web-quick button{flex:1}
+.b-model-dialog{position:fixed;inset:0;max-height:min(75vh,690px);max-width:min(520px,calc(100vw - 28px));width:520px;margin:auto;border:1px solid var(--hairline);border-radius:13px;padding:0;background:var(--panel);color:var(--ink);box-shadow:0 25px 70px rgba(0,0,0,.17);overflow:hidden}.b-model-dialog:not([open]){display:none!important}.b-model-dialog::backdrop{background:rgba(20,21,25,.36);backdrop-filter:blur(2px)}.b-dialog-inner{max-height:min(75vh,690px);overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin;padding:19px 21px 22px}.b-dialog-header{position:sticky;top:-19px;z-index:5;background:var(--panel);display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 0 12px;border-bottom:1px solid var(--hairline-soft);margin-bottom:15px;min-height:40px}.b-dialog-header h2{font-size:15px;font-weight:650}.b-model-dialog #model-policy{border:0;min-height:0;background:none;margin:0;padding:0;max-width:none}.b-model-dialog .model-order{display:grid;gap:8px;list-style:none;padding:0;margin:10px 0 20px}.b-model-dialog .model-order li{display:flex;align-items:center;flex-wrap:wrap;gap:5px;border:1px solid var(--hairline);border-radius:9px;padding:8px;min-width:0}.b-model-dialog .model-order li>span{flex:1;min-width:115px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px}.b-model-dialog .model-order button{width:28px;min-width:28px;height:28px;padding:2px;border-radius:6px;color:var(--ink-mute)}.b-model-dialog .model-order button:hover:not(:disabled){background:var(--panel-2);color:var(--ink)}.b-model-dialog .b-model-add-list{max-height:min(215px,35vh);overflow-y:auto;overflow-x:hidden;margin-bottom:12px}.b-model-dialog .b-inline-model-options{width:100%;margin-top:8px;padding:12px;background:var(--panel-2);border-radius:8px}.b-model-dialog .b-inline-fields{display:grid;grid-template-columns:minmax(68px,1fr) minmax(120px,1.4fr);gap:10px}.b-model-dialog .b-inline-fields .input{max-width:100%;min-width:0}.b-model-dialog #executor-permissions{border-top:1px solid var(--hairline-soft);padding-top:18px;display:flex;justify-content:space-between;gap:14px;align-items:center}.b-model-dialog #executor-permissions[hidden]{display:none}.b-model-dialog #executor-permissions .input{max-width:55%}.b-model-dialog #model-status:empty{display:none}
+.b-sidebar{position:relative}.b-folder{display:grid;place-items:center;flex:none;width:25px;height:28px;color:var(--ink-mute);border-radius:6px}.b-folder svg{width:16px;height:16px}.b-folder:hover{background:var(--panel-2)}.b-folder-panel{position:absolute;left:100%;top:0;width:min(315px,calc(100vw - 34px));padding:13px;border:1px solid var(--hairline);border-radius:10px;background:var(--panel);box-shadow:var(--shadow-md);z-index:200}.b-folder-title{display:flex;align-items:center;justify-content:space-between;gap:12px}.b-folder-title strong{font-size:12px}.b-folder-title button{width:25px;height:25px;font-size:17px;color:var(--ink-mute)}.b-folder-value{padding:9px 0;overflow-wrap:anywhere;color:var(--ink-mute);font-size:11px}.b-folder-actions{display:flex;justify-content:flex-end;gap:10px;padding-top:5px}.b-folder-actions button{font-size:11px;color:var(--ink-dim);padding:6px 9px;border-radius:7px}.b-folder-actions button:hover{background:var(--panel-2)}.b-folder-panel input{width:100%;min-width:0;border:1px solid var(--hairline);border-radius:7px;padding:9px;font-size:11px}.b-folder-panel [role=status]{font-size:11px;color:var(--red);overflow-wrap:anywhere}
+@media(max-width:800px){.b-dialog-inner{padding:15px}.b-model-dialog .b-inline-fields{grid-template-columns:1fr}.b-detail{padding:15px}.b-folder-panel{left:0;top:100%}.b-config-trigger{font-size:11px}}
+@media(max-width:530px){.b-model-dialog{max-height:82vh}.b-dialog-inner{max-height:82vh}.b-main-header h2{max-width:38%}.b-folder-panel{width:min(315px,calc(100vw - 26px))}}
+@media(prefers-reduced-motion:reduce){.b-header-refresh.loading svg{animation-duration:1.5s}}
+
+
+/* Compact header and stable modal geometry. */
+.b-status-dot{font-size:0!important;line-height:0}
+.b-main-header h2{flex:0 1 auto}
+.b-star.loading svg{animation:b-refresh-spin .85s linear infinite;fill:none;stroke-width:2}
+.b-star.loading{pointer-events:none;opacity:.65}
+.b-minor-load{color:var(--ink-mute);font-size:11px;white-space:nowrap}.b-minor-load.b-save-error{color:var(--red)}
+.b-model-dialog #model-policy{min-width:0}
+.b-dialog-inner{scrollbar-gutter:stable}
+.b-web-panel{overflow-y:auto;scrollbar-width:thin}
+.b-web-session-menu[hidden]{display:none!important}
+.b-model-dialog #model-order li{min-width:0}
+.b-inline-model-options .dialog-btn{display:none}
+@media(prefers-reduced-motion:reduce){.b-star.loading svg,.b-header-refresh.loading svg{animation-duration:1.8s}}
+
+
+/* In-dialog scrolling for long catalogs and narrow host webviews. */
+.b-model-dialog{max-height:min(84vh,760px)}
+.b-dialog-inner{max-height:min(84vh,760px);overflow-y:auto;overscroll-behavior:contain}
+.b-detail{overflow:hidden}.b-pane{overflow-y:auto;overflow-x:hidden;scrollbar-width:thin}
+.b-web-session{min-width:0}.b-web-quick{flex-wrap:wrap}
+@media(max-width:520px){.b-model-dialog{width:calc(100vw - 18px);max-width:calc(100vw - 18px)}.b-dialog-inner{max-height:82vh;padding:14px}}
+
+
+/* Compact folder picker popover; no oversized dialog. */
+.b-sidebar{max-height:calc(100vh - 96px);overflow-y:auto;overflow-x:visible;scrollbar-width:thin}
+.b-folder-panel{max-height:min(300px,65vh);overflow-y:auto;overflow-wrap:anywhere}
+.b-model-dialog .b-model-add-list{overscroll-behavior:contain}
+@media(max-width:530px){.b-sidebar{max-height:270px}.b-folder-panel{position:fixed;left:12px;top:12px!important;max-width:calc(100vw - 24px);z-index:1100}}
+
+
+/* Fixed overlay prevents path picker being clipped by executor groups. */
+.b-sidebar{overflow:visible;max-height:none}.b-folder-panel{position:fixed;left:12px;top:12px;max-width:calc(100vw - 24px);z-index:1200}
+@media(max-width:530px){.b-sidebar{max-height:none;overflow:visible}.b-folder-panel{position:fixed}}
+
+  </style>
+</head>
+<body>
+  <header class="admin-header">
+    <div class="admin-header-inner">
+      <div class="admin-brand-wrap"><span class="admin-brand">管<span class="tick">·</span>家</span></div>
+      <div class="admin-header-right"><span id="host" class="admin-header-version"></span></div>
+    </div>
+  </header>
+  <main class="admin-main">
+    <div class="b-pagehead"><h1 class="page-title" id="page-title">连接与账号</h1></div>
+    <div id="page-heading" hidden><select id="backend" class="input" aria-label="当前执行者"><option value="">请选择</option></select><span id="executor-state" hidden></span></div>
+    <p id="status" class="quiet" role="status"></p><div id="state" hidden></div>
+    <a id="open-local" hidden></a>
+    <div class="b-layout">
+      <aside class="b-sidebar" aria-label="执行者">
+        <h2>网页</h2><div id="web-cards" class="b-executors"></div>
+        <h2>本机</h2><div id="cli-cards" class="b-executors"></div>
+        <div id="b-folder-panel" class="b-folder-panel" hidden>
+          <div class="b-folder-title"><strong id="b-folder-title">安装目录</strong><button id="b-folder-close" type="button" aria-label="关闭目录设置">×</button></div>
+          <p id="b-folder-auto" class="b-folder-value">自动查找中…</p>
+          <div class="b-folder-actions"><button id="b-folder-scan" type="button">重新查找</button><button id="b-folder-edit" type="button">更改目录</button></div>
+          <div id="b-folder-input-wrap" hidden><input id="b-folder-input" type="text" spellcheck="false" placeholder="安装根目录或主程序路径" aria-label="安装根目录"><div class="b-folder-actions"><button id="b-folder-cancel" type="button">取消</button><button id="b-folder-save" type="button">保存</button></div></div>
+          <p id="b-folder-feedback" role="status" hidden></p>
+        </div>
+      </aside>
+      <section class="b-detail" aria-label="账号管理和配置">
+        <section data-view="accounts" class="b-pane" id="b-accounts-pane">
+          <div class="b-pane-head b-main-header">
+            <h2 id="b-selected-name">选择执行者</h2><span id="b-connection-status" class="b-status-dot" role="img" aria-label="未连接" title="未连接"></span>
+            <div class="b-header-actions">
+              <span id="b-load-indicator" class="b-minor-load" role="status" hidden>正在加载</span>
+              <button id="b-probe-one" type="button" class="b-icon-btn b-header-refresh" aria-label="刷新执行者状态" title="刷新执行者状态">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.6-4.6M4 4v5h5M4 13a8 8 0 0 0 14.6 4.6M20 20v-5h-5"/></svg>
+              </button>
+              <button id="b-open-config" type="button" class="b-config-trigger" aria-label="模型配置" title="模型配置">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.1" fill="var(--panel)"/><circle cx="15" cy="17" r="2.1" fill="var(--panel)"/></svg><span>模型配置</span>
+              </button>
+            </div>
+          </div>
+          <button id="b-error" class="b-error" type="button" hidden></button>
+          <div class="b-rule"></div>
+          <div id="b-native-panel">
+            <div class="b-section-head"><h3>账号池</h3><div id="account-actions">
+              <button id="refresh-accounts" hidden disabled>刷新</button><button id="account-preferences" hidden disabled>账号偏好</button>
+              <button id="connect-account" type="button" class="b-icon-btn" aria-label="添加账号" title="添加账号" hidden><span id="connect-label" hidden>新增</span>＋</button>
+            </div></div>
+            <p id="browser-account" class="quiet" hidden></p>
+            <div id="settings"><div class="pool-bar" id="pool-bar"><div id="filter-bar" class="filter-bar" aria-label="账号状态"></div><span id="account-status" class="quiet"></span></div><div id="account-list"></div></div>
+          </div>
+          <div id="b-web-panel" class="b-web-panel" hidden>
+            <div id="b-web-disconnected" class="b-web-center">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-5 5-5 13 0 18M12 3c5 5 5 13 0 18"/></svg>
+              <span id="b-web-message">浏览器未连接</span>
+            </div>
+            <div id="b-web-connected" class="b-web-connected" hidden>
+              <div class="b-web-session">
+                <span class="b-web-browser-icon" aria-hidden="true">◉</span>
+                <div class="b-web-session-body"><strong id="b-web-browser-name">专用浏览器</strong><span id="b-web-login-state">浏览器已连接</span></div>
+              </div>
+            </div>
+            <div class="b-web-action"><button id="b-browser-start" type="button" class="b-web-primary">打开浏览器</button></div>
+            <p class="quiet">网页执行者沿用站点当前的模型设置，此处无需单独配置。</p>
+          </div>
+        </section>
+        <dialog id="b-model-dialog" class="b-model-dialog" aria-labelledby="b-dialog-title">
+          <div class="b-dialog-inner">
+            <div class="b-dialog-header"><h2 id="b-dialog-title">配置模型</h2><span id="b-save-state" class="b-minor-load" role="status" hidden></span><button id="b-add-model" type="button" class="b-minor-btn">＋ 添加</button></div>
+            <div id="model-policy" class="group" hidden>
+              <div id="b-model-add-list" class="b-model-add-list" hidden></div><select id="model" class="input" hidden disabled><option value="">添加模型</option></select>
+              <ol id="model-order" class="model-order" aria-label="配置模型顺序"></ol>
+              <div class="settings-row checks b-obsolete" hidden><label><input id="enabled" type="checkbox">启用</label><label><input id="global-default" type="checkbox">默认脚手架</label></div>
+              <div id="executor-permissions" class="settings-row" hidden><label for="executor-access">权限</label><select id="executor-access" class="input"></select></div>
+              <p id="model-status" class="quiet" role="status"></p>
+            </div>
+            <button id="refresh" type="button" hidden disabled>刷新目录</button>
+          </div>
+        </dialog>
+        <section data-view="preferences" hidden>
+          <div id="session-access" hidden><p id="scope-status"></p><div id="executors"></div><button id="save-access">保存授权</button></div>
+          <span id="inventory-count"></span><button id="probe">扫描</button><details id="probe-details" hidden><summary id="probe-summary"></summary><ul id="probe-paths"></ul></details>
+        </section>
+      </section>
+    </div>
+  </main>
+  <dialog id="account-preferences-dialog" class="modal" aria-labelledby="preferences-title">
+    <h2 class="modal-title" id="preferences-title">账号偏好</h2>
+    <div class="dialog-body">
+      <label for="preference-scope" class="dialog-field"><span class="dialog-label">应用范围</span><select class="input" id="preference-scope"><option value="global">全局</option><option value="session">当前对话</option><option value="inherit">当前对话沿用全局</option></select></label>
+      <label for="preferred" class="dialog-field"><span class="dialog-label">首选</span><select class="input" id="preferred"></select></label>
+      <label class="check"><input id="auto-rotate" class="cb" type="checkbox">额度用完后自动轮换</label>
+    </div>
+    <div class="dialog-actions"><button class="dialog-btn" data-close="account-preferences-dialog">取消</button><button id="save-account-preferences" class="dialog-btn dialog-btn-primary">保存</button></div>
+  </dialog>
+  <dialog id="account-dialog" class="modal" aria-labelledby="account-title">
+    <h2 class="modal-title" id="account-title">编辑账号</h2>
+    <div class="dialog-body" id="account-editor">
+      <select id="quota-account" hidden aria-label="当前编辑账号"></select>
+      <label for="account-nickname" class="dialog-field"><span class="dialog-label">昵称</span><input class="input" id="account-nickname" maxlength="80"></label>
+      <label for="account-note" class="dialog-field"><span class="dialog-label">备注</span><input class="input" id="account-note" maxlength="240"></label>
+    </div>
+    <div class="dialog-actions"><button id="remove-account" class="dialog-btn" hidden>移出账号池</button><button class="dialog-btn" data-close="account-dialog">取消</button><button id="save-account" class="dialog-btn dialog-btn-primary">保存</button></div>
+  </dialog>
+  <dialog id="login-dialog" class="modal" aria-labelledby="login-title">
+    <h2 class="modal-title" id="login-title">新增账号</h2>
+    <div class="dialog-body" id="login-controls">
+      <label for="login-provider" class="dialog-field" hidden><span class="dialog-label">登录平台</span><select class="input" id="login-provider"></select></label>
+      <label for="login-nickname" class="dialog-field"><span class="dialog-label">昵称</span><input class="input" id="login-nickname" maxlength="80" placeholder="可选"></label>
+      <button id="add-account" class="dialog-btn dialog-btn-primary">生成授权链接</button>
+      <div class="dialog-actions" id="login-link-actions" hidden>
+        <a id="login-url" class="dialog-btn dialog-btn-primary" target="_blank" rel="noopener noreferrer">打开授权</a>
+        <button id="copy-login-url" class="dialog-btn">复制链接</button>
+      </div>
+      <input id="login-link-text" class="input" type="text" readonly autocomplete="off" spellcheck="false" aria-label="授权链接" hidden>
+      <div class="dialog-actions">
+        <button id="check-login" class="dialog-btn" hidden>立即检查</button>
+        <button id="retry-login-save" class="dialog-btn" hidden>重试保存</button>
+        <span id="login-expiry" class="quiet" hidden></span>
+      </div>
+    </div>
+    <p id="login-status" class="quiet space" role="status"></p>
+    <div class="dialog-actions"><button id="cancel-login" class="dialog-btn" hidden>取消登录</button><button id="close-login" class="dialog-btn">关闭</button></div>
+  </dialog>
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
+  <script>
+    const names = Object.create(null);
+    const backend = document.querySelector("#backend");
+    const model = document.querySelector("#model");
+    const status = document.querySelector("#status");
+    const modelStatus = document.querySelector("#model-status");
+    const refresh = document.querySelector("#refresh");
+    const settingsPanel = document.querySelector("#settings");
+    const enabled = document.querySelector("#enabled");
+    const globalDefault = document.querySelector("#global-default");
+    const executorAccess = document.querySelector("#executor-access");
+    const modelOrder = document.querySelector("#model-order");
+    let chosenModels = [];
+    let modelOptions = new Map();
+    // 每次变更立即冻结不可变快照，避免 280ms 防抖窗口内切执行器时读到已被清空的实时状态
+    let pendingSave=null, saveTimer=null, saveChain=Promise.resolve();
+    function captureSaveSnapshot(){
+      return {backend:backend.value,allowedModels:[...chosenModels],
+        modelOptions:Object.fromEntries(chosenModels.filter(id=>modelOptions.has(id)).map(id=>[id,{...modelOptions.get(id)}])),
+        access:executorAccess.value};
+    }
+    function markSaveState(kind,message){
+      const el=document.querySelector('#b-save-state');if(!el)return;
+      el.hidden=false;
+      el.textContent=kind==='saving'?'保存中…':kind==='saved'?'已保存':kind==='pending'?'待保存':(message||'保存失败');
+      el.classList.toggle('b-save-error',kind==='error');
+    }
+    function scheduleAutoSave(){
+      pendingSave=captureSaveSnapshot();
+      clearTimeout(saveTimer);
+      saveTimer=setTimeout(()=>void flushModelSave(),280);
+      markSaveState('pending');
+    }
+    function flushModelSave(){
+      clearTimeout(saveTimer);saveTimer=null;
+      saveChain=saveChain.then(async()=>{
+        const snapshot=pendingSave;
+        if(!snapshot||!snapshot.backend)return;
+        pendingSave=null;
+        markSaveState('saving');
+        try{
+          const result=await call('settings','guanjia_executor_settings',{
+            backend:snapshot.backend,rankedModels:true,allowedModels:snapshot.allowedModels,
+            modelOptions:snapshot.modelOptions,...(snapshot.access?{access:snapshot.access}:{})
+          });
+          if(snapshot.backend===backend.value){
+            settings=result.settings||settings;
+            currentPolicy=result;
+            renderModelOrder();
+            markSaveState('saved');
+          }
+        }catch(error){
+          if(!pendingSave)pendingSave=snapshot;
+          markSaveState('error',error.message);
+          showToast((error.message||'自动保存失败')+'，更改已保留','error');
+        }
+      });
+      return saveChain;
+    }
+
+    const catalogCapabilities = new Map();
+    const effortLabels = {disabled: "关闭", enabled: "开启", minimal: "最小", low: "低",
+      medium: "中", high: "高", xhigh: "极高", max: "最大"};
+    const preferred = document.querySelector("#preferred");
+    const rotate = document.querySelector("#auto-rotate");
+    const accountStatus = document.querySelector("#account-status");
+    const quotaAccount = document.querySelector("#quota-account");
+    const refreshAccounts = document.querySelector("#refresh-accounts");
+    const accountPreferences = document.querySelector("#account-preferences");
+    const preferencesDialog = document.querySelector("#account-preferences-dialog");
+    const preferenceScope = document.querySelector("#preference-scope");
+    const accountDialog = document.querySelector("#account-dialog");
+    const filterBar = document.querySelector("#filter-bar");
+    const host = document.querySelector("#host");
+    const probe = document.querySelector("#probe");
+    const probeDetails = document.querySelector("#probe-details");
+    const probeSummary = document.querySelector("#probe-summary");
+    const probePaths = document.querySelector("#probe-paths");
+    const sessionAccess = document.querySelector("#session-access");
+    const executors = document.querySelector("#executors");
+    const saveAccess = document.querySelector("#save-access");
+    const scopeStatus = document.querySelector("#scope-status");
+    const accountList = document.querySelector("#account-list");
+    const accountEditor = document.querySelector("#account-editor");
+    const nickname = document.querySelector("#account-nickname");
+    const note = document.querySelector("#account-note");
+    const saveAccount = document.querySelector("#save-account");
+    const loginControls = document.querySelector("#login-controls");
+    const loginNickname = document.querySelector("#login-nickname");
+    const addAccount = document.querySelector("#add-account");
+    const loginUrl = document.querySelector("#login-url");
+    const loginLinkActions = document.querySelector("#login-link-actions");
+    const copyLoginUrl = document.querySelector("#copy-login-url");
+    const loginLinkText = document.querySelector("#login-link-text");
+    const checkLogin = document.querySelector("#check-login");
+    const retryLoginSave = document.querySelector("#retry-login-save");
+    const loginExpiry = document.querySelector("#login-expiry");
+    const cancelLogin = document.querySelector("#cancel-login");
+    const loginStatus = document.querySelector("#login-status");
+    const inventoryCount = document.querySelector("#inventory-count");
+    const connectLabel = document.querySelector("#connect-label");
+    const modelPolicy = document.querySelector("#model-policy");
+    const connectAccount = document.querySelector("#connect-account");
+    const loginDialog = document.querySelector("#login-dialog");
+    const loginTitle = document.querySelector("#login-title");
+    const loginProvider = document.querySelector("#login-provider");
+    const closeLogin = document.querySelector("#close-login");
+    const saveAccountPreferences = document.querySelector("#save-account-preferences");
+    const removeAccount = document.querySelector("#remove-account");
+    const stateRegion = document.querySelector("#state");
+    const executorState = document.querySelector("#executor-state");
+    const isLocal = location.protocol === "http:" && location.hostname === "127.0.0.1";
+    const reopenHint = "请从当前 Qoder 会话重新打开「管家设置」。";
+    document.body.classList.toggle("embedded", !isLocal);
+    const localKey = isLocal ? location.hash.slice(1) : "";
+    const pending = new Map();
+    let nextId = 0;
+    let generation = 0;
+    let rows = [];
+    let selection = {};
+    let settings = {};
+    let currentPolicy = null;
+    let accountSelection = false;
+    let accountRows = [];
+    let loginJob = null;
+    let initialized = false;
+    let curFilter = "all";
+    let accountBusy = false;
+    let rowFocus = null;
+    let accountEditorFocus = null;
+    const refreshing = new Set();
+    // 就绪状态是全局唯一事实源：init / session-access / probe 都写这里，三处 UI 同源渲染
+    let readinessRows = [];
+    let executorRows = [];
+    let accessState = {allowed: null};
+    let currentPage = "accounts";
+    let stateKnown = false;
+    const NOTCH_COLORS = ["var(--notch-1)", "var(--notch-2)", "var(--notch-3)", "var(--notch-4)", "var(--notch-5)", "var(--notch-6)"];
+    const STATUS_LABEL = {active: "正常", exhausted: "用完", cooling: "限流", invalid: "需登录", disabled: "停用", unverified: "待核实"};
+    const STATE_WORD = {ready: "就绪", unverified: "待核实", blocked: "不可用"};
+    const ICONS = {
+      refresh: '<path d="M20 11a8 8 0 0 0-14.6-4.6"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14.6 4.6"/><path d="M20 20v-5h-5"/>',
+      edit: '<path d="m4 20 4.5-1 9.5-9.5-3.5-3.5L5 15.5z"/><path d="m13.5 5.5 3.5 3.5"/>',
+      star: '<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/>',
+    };
+
+    function esc(value) {
+      return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
+
+    function showToast(message, type = "success") {
+      const el = document.createElement("div");
+      el.className = `toast toast-${type}`;
+      el.innerHTML = `<div class="toast-icon"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3">${type === "error" ? '<path d="m6 6 12 12M6 18 18 6"/>' : '<path d="m4 12 5 5L20 6"/>'}</svg></div><div class="toast-content">${esc(message)}</div>`;
+      document.querySelector("#toast-container").append(el);
+      setTimeout(() => el.remove(), type === "error" ? 6000 : 3000);
+    }
+
+    function openDialog(dialog) {
+      if (!dialog.open) dialog.showModal();
+    }
+
+    document.querySelectorAll("[data-close]").forEach(button => button.addEventListener("click", () => {
+      document.getElementById(button.dataset.close).close();
+    }));
+    document.querySelectorAll("dialog").forEach(dialog => dialog.addEventListener("click", event => {
+      const rect = dialog.getBoundingClientRect();
+      if (event.target === dialog && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) dialog.close();
+    }));
+    document.querySelectorAll("[data-page]").forEach(button => button.addEventListener("click", () => setPage(button.dataset.page)));
+
+    function setPage(page) {
+      currentPage = "accounts";
+      document.querySelector("#page-title").textContent = "连接与账号";
+      document.title = "管家 · 连接与账号";
+      document.querySelector("#b-model-add-list").hidden = true;
+      const dialog = document.querySelector("#b-model-dialog");
+      if (page === "models") { if (!dialog.open) dialog.showModal(); }
+      else if (dialog.open) dialog.close();
+      renderSidebar();
+    }
+
+    function notify(method, params = {}) {
+      window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+    }
+
+    function request(method, params, timeout = 25000) {
+      const id = ++nextId;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error("宿主响应超时"));
+        }, timeout);
+        pending.set(id, message => {
+          clearTimeout(timer);
+          if (message.error) reject(new Error(message.error.message || "宿主请求失败"));
+          else resolve(message.result);
+        });
+        window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+      });
+    }
+
+    function payload(result) {
+      if (result?.structuredContent) return result.structuredContent;
+      return JSON.parse(result?.content?.find(block => block.type === "text")?.text || "{}");
+    }
+
+    let embeddedKey = "";
+    async function call(action, name, args = {}) {
+      if (isLocal) {
+        if (!localKey) throw new Error("面板链接不完整。" + reopenHint);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), action === "models" ? 45000 :
+          (action === "init" || action === "login") ? 8000 : 25000);
+        try {
+          const response = await fetch("/api", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Guanjia-Key": localKey },
+            body: JSON.stringify({ action, args }), signal: controller.signal,
+          }).catch(() => { throw new Error("无法连接本机管家。" + reopenHint); });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.detail || data.error || "面板请求失败");
+          return data;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      const result = await request("tools/call", name && !(embeddedKey && action === "settings")
+        ? { name, arguments: args }
+        : { name: "guanjia_picker_action", arguments: {key: embeddedKey, action, args} },
+        action === "models" ? 45000 : args.operation === "copy-link" ? 8000 : undefined);
+      const data = payload(result);
+      if (result.isError) throw new Error(data.detail || data.error || "面板请求失败");
+      return data;
+    }
+
+    async function show(result) {
+      if (initialized) return;
+      if (!Array.isArray(result?.backends)) throw new Error("未收到管家配置。" + reopenHint);
+      initialized = true;
+      selection = result.selection || {};
+      for (const row of result.executors || []) names[row.id] = row.label || row.id;
+      host.textContent = names[result.host] || result.host || "本机";
+      host.title = "当前宿主";
+      if (!isLocal && result.panelUrl) {
+        embeddedKey = new URL(result.panelUrl).hash.slice(1);
+        const openLocal = document.querySelector("#open-local");
+        openLocal.href = result.panelUrl;
+        openLocal.hidden = false;
+      }
+      backend.replaceChildren();
+      for (const value of result.backends) backend.add(new Option(names[value] || value, value));
+      if (isLocal || embeddedKey) {
+        try {
+          loginJob = (await call("login", "", {operation: "active"})).job;
+        } catch (error) {
+          status.textContent = error.message;
+        }
+      }
+      backend.disabled = false;
+      backend.value = loginJob?.backend || selection.backend || (result.backends.includes(result.host) ? result.host : "")
+        || result.executors?.find(row => row.installed)?.id || result.backends[0] || "";
+      showExecutors(result);
+      for (const entry of result.readiness || []) if (entry.state === 'ready') probed.add(entry.id);
+      renderReadiness(result.readiness || []);
+      setPage("accounts");
+      renderSidebar();
+      if (loginJob) {
+        loginControls.hidden = false;
+        loginTitle.textContent = names[loginJob.backend] || loginJob.backend;
+        loginDialog.showModal();
+        await showLogin(loginJob);
+      }
+      if (backend.value && !currentPolicy) await loadModels();
+    }
+
+    function showExecutors(result) {
+      for (const product of result.executors || []) {
+        names[product.id] = product.label || product.id;
+        catalogCapabilities.set(product.id, product.catalogCapabilities || {});
+      }
+      executorRows = result.executors || [];
+      accessState = {allowed: Array.isArray(result.sessionAllowed) ? result.sessionAllowed : null};
+      sessionAccess.hidden = !(isLocal || embeddedKey);
+      saveAccess.disabled = false;
+      paintScopeStatus();
+      inventoryCount.textContent = `已发现 ${executorRows.filter(row => row.installed).length} / ${executorRows.length} 个脚手架`;
+      buildExecutors();
+      paintExecutorStates();
+    }
+
+    function paintScopeStatus() {
+      scopeStatus.textContent = accessState.allowed == null
+        ? "全局默认：未单独限制，允许全部执行者。"
+        : `全局默认：仅允许 ${accessState.allowed.length} 个执行者。`;
+      scopeStatus.hidden = !scopeStatus.textContent;
+    }
+
+    function buildExecutors() {
+      executors.replaceChildren();
+      for (const row of executorRows) {
+        const line = document.createElement("div");
+        line.className = "exec-row";
+        line.dataset.id = row.id;
+        const pick = document.createElement("label");
+        pick.className = "exec-pick";
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.className = "cb";
+        check.value = row.id;
+        check.checked = accessState.allowed ? accessState.allowed.includes(row.id)
+          : row.installed;
+        const name = document.createElement("span");
+        name.className = "exec-name";
+        name.textContent = names[row.id] || row.id;
+        pick.append(check, name);
+        const state = document.createElement("span");
+        state.className = "exec-state";
+        const reason = document.createElement("p");
+        reason.className = "exec-reason";
+        const act = document.createElement("p");
+        act.className = "exec-act";
+        const note = document.createElement("p");
+        note.className = "exec-note";
+        line.append(pick, state, reason, act, note);
+        executors.append(line);
+      }
+    }
+
+    function stateTone(state) {
+      return state === "ready" ? "ok" : state === "unverified" ? "warn" : state === "blocked" ? "bad" : "";
+    }
+
+    function paintExecutorStates() {
+      for (const line of executors.querySelectorAll(".exec-row")) {
+        const id = line.dataset.id;
+        const product = executorRows.find(row => row.id === id);
+        const entry = readinessRows.find(row => row.id === id);
+        const state = entry?.state || "unknown";
+        const dot = document.createElement("span");
+        dot.className = "dot " + stateTone(state);
+        const word = document.createElement("span");
+        word.textContent = STATE_WORD[state] || "未知";
+        line.querySelector(".exec-state").replaceChildren(dot, word);
+        const alert = state === "unverified" || state === "blocked";
+        const reason = line.querySelector(".exec-reason");
+        reason.textContent = alert ? (entry?.reason || "") : "";
+        reason.hidden = !reason.textContent;
+        const act = line.querySelector(".exec-act");
+        act.replaceChildren();
+        if (alert && entry?.userAction) {
+          const label = document.createElement("b");
+          label.textContent = "下一步";
+          act.append(label, document.createTextNode(" · " + entry.userAction));
+        }
+        act.hidden = !act.childNodes.length;
+        // 依赖事实只在就绪原因未覆盖时补充，避免同一行重复表达
+        const note = line.querySelector(".exec-note");
+        const dep = product ? (product.installed ? (product.dependenciesReady ? "" : "依赖待配置") : "未发现安装") : "";
+        const covered = !dep || (entry?.reason || "").includes(dep)
+          || (dep === "未发现安装" && /安装|未检测到/.test(entry?.reason || ""));
+        note.textContent = covered ? "" : dep;
+        note.hidden = !note.textContent;
+      }
+    }
+
+    function renderExecutorState() {
+      const id = backend.value;
+      if (!id || !stateKnown) { executorState.hidden = true; return; }
+      const entry = readinessRows.find(row => row.id === id);
+      const state = entry?.state || "unknown";
+      const dot = document.createElement("span");
+      dot.className = "dot " + stateTone(state);
+      const word = document.createElement("span");
+      word.textContent = STATE_WORD[state] || "未知";
+      executorState.replaceChildren(dot, word);
+      executorState.setAttribute("aria-label", `${names[id] || id}：${word.textContent}`);
+      executorState.hidden = false;
+    }
+
+    // 下一步优先当前选中执行者，无选中才回落全局第一条
+    function nextStep() {
+      const pending = readinessRows.filter(row => row.state !== "ready" && row.userAction);
+      return pending.find(row => row.id === backend.value) || pending[0] || null;
+    }
+
+    function nextStepHtml() {
+      const step = nextStep();
+      if (!step) return "";
+      return `<button type="button" class="state-next" data-next="${esc(step.id)}" aria-label="下一步：${esc(step.userAction)}，前往设置处理 ${esc(names[step.id] || step.id)}"><span class="dot ${stateTone(step.state)}"></span><span><b>下一步</b> · ${esc(step.userAction)}</span></button>`;
+    }
+
+    function stateRowHtml(entry) {
+      const act = entry.userAction ? `<p class="state-act"><b>下一步</b> · ${esc(entry.userAction)}</p>` : "";
+      return `<li class="state-row"><span class="dot ${stateTone(entry.state)}"></span><div class="state-body"><p class="state-head"><span class="state-name">${esc(names[entry.id] || entry.id)}</span><span class="state-word">${esc(STATE_WORD[entry.state] || "未知")}</span></p>${entry.reason ? `<p class="state-reason">${esc(entry.reason)}</p>` : ""}${act}</div></li>`;
+    }
+
+    function renderReadiness(entries) {
+      if (Array.isArray(entries)) {readinessRows=entries;stateKnown=true;}
+      renderExecutorState();paintExecutorStates();
+      stateRegion.hidden=true;stateRegion.replaceChildren();renderSidebar();
+    }
+
+    stateRegion.addEventListener("click", event => {
+      const button = event.target.closest("[data-next]");
+      if (!button) return;
+      const id = button.dataset.next;
+      setPage("preferences");
+      const line = executors.querySelector(`.exec-row[data-id="${CSS.escape(id)}"]`);
+      if (!line) return;
+      line.scrollIntoView({block: "center"});
+      line.querySelector("input")?.focus({preventScroll: true});
+    });
+
+    // 保存授权后立刻用后端重算的全量状态刷新三处 UI；拿不到状态就如实说明，不假装同步
+    async function applyAccess(result) {
+      let readiness = Array.isArray(result?.readiness) ? result.readiness : null;
+      let allowed = Array.isArray(result?.sessionAllowed) ? result.sessionAllowed : null;
+      if (!readiness || !allowed) {
+        try {
+          const init = await call("init");
+          readiness = readiness || (Array.isArray(init?.readiness) ? init.readiness : null);
+          allowed = allowed || (Array.isArray(init?.sessionAllowed) ? init.sessionAllowed : null);
+          if (Array.isArray(init?.executors)) {
+            executorRows = init.executors;
+            for (const row of init.executors) names[row.id] = row.label || row.id;
+          }
+        } catch {}
+      }
+      if (allowed) {
+        accessState.allowed = allowed;
+        for (const input of executors.querySelectorAll("input")) input.checked = allowed.includes(input.value);
+      }
+      if (readiness) readinessRows = readiness;
+      paintScopeStatus();
+      renderReadiness();
+      return Boolean(readiness && allowed);
+    }
+
+    function diagnosticText(row) {
+      const reasons = {
+        credential_missing: "缺少登录凭据", identity_mismatch: "账号身份不符", authentication: "登录状态未核实",
+        credential_expired: "登录已过期", credential_refresh_failed: "凭据续期失败",
+        install: "找不到程序", cli: "CLI 执行失败", cli_option: "CLI 参数不兼容", codec: "认证格式不兼容",
+        timeout: "读取超时", network: "连接失败", response_format: "返回格式不兼容",
+        empty: "未返回模型", version_unknown: "无法读取产品版本",
+      };
+      const message = row?.httpStatus ? `HTTP ${row.httpStatus}` : reasons[row?.reason];
+      return [message, row?.exitCode ? `退出码 ${row.exitCode}` : "",
+        typeof row?.proxy === "boolean" ? (row.proxy ? "已用代理" : "未用代理") : ""].filter(Boolean).join(" · ");
+    }
+
+    function pickAntigravityCell(rows) {
+      if (!rows?.length) return null;
+      // 同组同窗口的多行来自组内不同入口的同一配额，取最低余量反映最紧约束；
+      // 明确禁用只在整窗都禁用时展示为不适用。
+      const usable = rows.filter(row => row.notApplicable !== true);
+      const numeric = usable.filter(row => row.remainingPercent != null && Number.isFinite(Number(row.remainingPercent)));
+      if (numeric.length) return numeric.reduce((left, right) => Number(left.remainingPercent) <= Number(right.remainingPercent) ? left : right);
+      return usable.length ? null : {notApplicable: true};
+    }
+    function antigravityCellText(cell) {
+      if (!cell) return "未返回";
+      return cell.notApplicable === true ? "不适用" : `${Number(cell.remainingPercent)}%`;
+    }
+    function antigravityCellReset(cell) {
+      return cell && cell.notApplicable !== true && cell.nextResetAt
+        ? ` · 重置 ${new Date(cell.nextResetAt).toLocaleString()}` : "";
+    }
+    function antigravityGroupSegments(limits) {
+      const groups = new Map();
+      for (const limit of limits) {
+        if (!limit.group) continue;
+        const name = limit.label || limit.group;
+        const group = groups.get(name) || {name, cells: {}};
+        groups.set(name, group);
+        if (limit.period === "5h" || limit.period === "weekly") (group.cells[limit.period] ||= []).push(limit);
+      }
+      return [...groups.values()].map(group => ({name: group.name,
+        fiveHour: pickAntigravityCell(group.cells["5h"]), weekly: pickAntigravityCell(group.cells.weekly)}));
+    }
+    function antigravityFamilyText(limits) {
+      const groups = new Map();
+      for (const limit of limits) {
+        const family = /claude|gpt/i.test(limit.label) ? "Claude/GPT" : "Gemini";
+        const group = groups.get(family) || {legacy: null, fiveHour: null, weekly: null};
+        if (limit.period === "5h" || limit.period === "weekly") group[limit.period === "5h" ? "fiveHour" : "weekly"] = limit;
+        else {
+          const value = Number(limit.remainingPercent);
+          if (Number.isFinite(value)) group.legacy = Math.min(group.legacy ?? 100, value);
+        }
+        groups.set(family, group);
+      }
+      return [...groups].map(([name, group]) => group.fiveHour || group.weekly
+        ? `${name} · 5 小时 ${antigravityCellText(group.fiveHour)} · 本周 ${antigravityCellText(group.weekly)}`
+        : group.legacy == null ? "" : `${name} ${group.legacy}%`).filter(Boolean).join(" · ");
+    }
+    function quotaText(quota) {
+      const messages = { identity_unknown: "账号身份未核实", authenticated: "登录已核实，余额未知", unsupported: "此配置未接入余额查询",
+        no_plan: "无 Coding Plan 套餐",
+        authentication_required: "登录已失效", unknown: "余额未知" };
+      if (!quota) return "余额尚未查询";
+      const stamp = quota.observedAt || quota.checkedAt;
+      const time = stamp ? ` · ${new Date(stamp).toLocaleString()}` : "";
+      if (quota.status !== "observed") return [messages[quota.status] || messages.unknown, diagnosticText(quota)]
+        .filter(Boolean).join(" · ") + time;
+      if (quota.plans?.length || quota.planBuckets?.length) {
+        return [...(quota.plans || []).map(plan => plan.kind === "daily_card" ? "每日卡" : plan.name),
+          ...(quota.planBuckets || []).filter(bucket => bucket.remaining != null)
+            .map(bucket => `${bucket.remaining.toLocaleString()} ${bucket.unit}`)].join(" · ") + time;
+      }
+      if (quota.limits?.length) {
+        if (backend.value === "antigravity") {
+          const grouped = antigravityGroupSegments(quota.limits);
+          if (grouped.length) {
+            // 上游组行取代旧的分族猜测；台账里没有组归属的行仍按原分族文案保留。
+            const loose = antigravityFamilyText(quota.limits.filter(limit => !limit.group));
+            return [...grouped.map(group =>
+              `${group.name} · 5 小时 ${antigravityCellText(group.fiveHour)}${antigravityCellReset(group.fiveHour)}`
+              + ` · 本周 ${antigravityCellText(group.weekly)}${antigravityCellReset(group.weekly)}`), loose]
+              .filter(Boolean).join(" · ") + time;
+          }
+          return quota.limits.map(limit => {
+            const period = limit.period === "5h" ? "5 小时" : limit.period === "weekly" ? "本周" : "";
+            const value = limit.notApplicable === true ? "不适用"
+              : Number.isFinite(Number(limit.remainingPercent)) ? `${Number(limit.remainingPercent)}%` : "未返回";
+            const reset = limit.nextResetAt ? ` · 重置 ${new Date(limit.nextResetAt).toLocaleString()}` : "";
+            return `${limit.label}${period ? " · " + period : ""} ${value}${reset}`;
+          }).join(" · ") + time;
+        }
+        return quota.limits.map(limit => `${limit.label} ${limit.remainingPercent}%`).join(" · ") + time;
+      }
+      if (quota.creditBuckets?.length) return quota.creditBuckets.map(bucket => `${bucket.label} ${bucket.remainingCredits} 积分`).join(" · ") + time;
+      const amount = quota.remainingCredits != null ? `${quota.remainingCredits} 积分`
+        : quota.remainingQuota != null ? `${quota.remainingQuota} 剩余额度` : "余额未知";
+      const exhausted = quota.exhausted === true ? " · 上游标记额度耗尽"
+        : quota.remainingQuota === 0 && quota.exhausted === false ? " · 上游未标记额度耗尽" : "";
+      return amount + exhausted + time + (quota.nextResetAt ? ` · 重置 ${new Date(quota.nextResetAt).toLocaleString()}` : "");
+    }
+
+    function chosenAccount() {
+      return accountRows.find(account => account.account === quotaAccount.value);
+    }
+
+    function showAccountEditor() {
+      const account = chosenAccount();
+      accountEditor.hidden = !(isLocal || embeddedKey) || !account;
+      saveAccount.hidden = accountEditor.hidden;
+      removeAccount.hidden = accountEditor.hidden || account?.enabled !== false;
+      removeAccount.textContent = "移出账号池";
+      nickname.value = account?.nickname || "";
+      note.value = account?.note || "";
+    }
+
+    function offerRate(offer) {
+      const now = new Date();
+      const clockMinutes = value => {
+        const match = /^(\d{1,2}):(\d{2})$/.exec(value);
+        return match && Number(match[1]) < 24 && Number(match[2]) < 60
+          ? Number(match[1]) * 60 + Number(match[2]) : NaN;
+      };
+      const active = (offer.promotions || []).filter(promo => {
+        if (!Number.isFinite(promo.discount?.multiplier)) return false;
+        const {validFrom, validUntil, daily, timezone} = promo.schedule || {};
+        if (validFrom && !(now >= new Date(validFrom))) return false;
+        if (validUntil && !(now < new Date(validUntil))) return false;
+        if (!daily) return true;
+        try {
+          const local = new Intl.DateTimeFormat("en-GB", {
+            hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: timezone,
+          }).format(now);
+          const minute = clockMinutes(local);
+          return daily.some(window => {
+            const start = clockMinutes(window.start), end = clockMinutes(window.end);
+            return start > end ? minute >= start || minute < end : minute >= start && minute < end;
+          });
+        } catch {
+          return false;
+        }
+      }).sort((a, b) => (b.priority || 0) - (a.priority || 0));
+      return active[0]?.discount.multiplier ?? offer.creditMultiplier;
+    }
+
+    function modelLabel(row) {
+      const rates = [...new Set((row.offers || []).map(offerRate)
+        .filter(rate => typeof rate === "number" && Number.isFinite(rate)))].sort((a, b) => a - b);
+      const rate = rates.length > 1 ? `${rates[0]}–${rates.at(-1)}×` : rates.length ? `${rates[0]}×` : "倍率未知";
+      return `${row.name || row.id} · ${rate}${row.coolingUntil ? " · 冷却中" : ""}`;
+    }
+
+    let inlineModelId = null;
+    function fillInlineSelects(id, row, effSel, winSel) {
+      const efforts = row?.efforts || [];
+      effSel.replaceChildren(new Option(efforts.length ? "产品默认" : "由产品管理", ""),
+        ...efforts.map(level => new Option(effortLabels[level] || level, level)));
+      effSel.disabled = !efforts.length;
+      effSel.value = efforts.includes(modelOptions.get(id)?.effort) ? modelOptions.get(id).effort : "";
+      const count = row?.contextWindow || row?.inputTokenLimit;
+      const formatted = count ? (Array.isArray(count) ? count : [count]).map(v => v.toLocaleString()).join(" / ") : "";
+      const windows = row?.contextWindows || [];
+      winSel.disabled = !windows.length;
+      winSel.replaceChildren(new Option(windows.length ?
+        (formatted ? "产品默认 · " + formatted : "产品默认") : "由产品管理", ""),
+        ...windows.map(size => new Option(size.toLocaleString() + " tokens", String(size))));
+      winSel.value = windows.includes(modelOptions.get(id)?.contextWindow) ? String(modelOptions.get(id).contextWindow) : "";
+    }
+    function buildInlineEditor(id, row) {
+      const holder = document.createElement('div');
+      holder.className = 'b-inline-model-options';
+      holder.dataset.id = id;
+      const container = document.createElement('div');
+      container.className = 'b-inline-fields';
+      const effLabel = document.createElement('label'); effLabel.textContent = '思考档';
+      const eff = document.createElement('select'); eff.className = 'input'; eff.id = 'b-inline-effort';
+      const winLabel = document.createElement('label'); winLabel.textContent = '上下文';
+      const win = document.createElement('select'); win.className = 'input'; win.id = 'b-inline-window';
+      fillInlineSelects(id, row, eff, win);
+      container.append(effLabel, eff, winLabel, win);
+      holder.append(container);
+      const saveInline = () => {
+        const options = {...(eff.value ? {effort: eff.value} : {}), ...(win.value ? {contextWindow: Number(win.value)} : {})};
+        if (Object.keys(options).length) modelOptions.set(id, options); else modelOptions.delete(id);
+        scheduleAutoSave();
+        renderModelOrder();
+      };
+      eff.addEventListener('change', saveInline);
+      win.addEventListener('change', saveInline);
+      return holder;
+    }
+    function renderModelOrder() {
+      const byId = new Map(rows.map(row => [row.id, row]));
+      model.replaceChildren(new Option("添加模型", ""));
+      for (const row of rows) {
+        if (row.selectable !== false && !chosenModels.includes(row.id)) model.add(new Option(modelLabel(row), row.id));
+      }
+      model.disabled = model.options.length < 2;
+      const list = document.querySelector("#b-model-add-list");
+      list.replaceChildren(...[...model.options].filter(opt=>opt.value).map(opt=>{
+        const button=document.createElement("button");button.type="button";button.textContent=opt.textContent;button.dataset.modelId=opt.value;return button;
+      }));
+      modelOrder.replaceChildren();
+      chosenModels.forEach((id, index) => {
+        const row = byId.get(id);
+        const line = document.createElement("li");
+        const label = document.createElement("span");
+        const effort = effortLabels[modelOptions.get(id)?.effort];
+        const windowSize = modelOptions.get(id)?.contextWindow;
+        label.textContent = `${index + 1}. ${row ? (row.name || row.id) + (row.selectable === false ? " · 暂不可派工" : "") : id + " · 未发现"}${effort ? " · " + effort : ""}${windowSize ? " · " + Number(windowSize).toLocaleString() : ""}`;
+        line.append(label);
+        for (const [action, symbol, title, disabled] of [
+          ["up", "↑", "上移", index === 0], ["down", "↓", "下移", index === chosenModels.length - 1],
+          ["settings", "⚙", "设置", !row || row.selectable === false],
+          ["remove", "×", "移除", false],
+        ]) {
+          const button = document.createElement("button");
+          button.className = "dialog-btn";
+          button.type = "button";
+          button.textContent = symbol;
+          button.title = title;
+          button.setAttribute("aria-label", title + " " + (row?.name || id));
+          button.dataset.action = action;
+          button.dataset.index = index;
+          button.disabled = disabled;
+          line.append(button);
+        }
+        if (id === inlineModelId) line.append(buildInlineEditor(id, row));
+        modelOrder.append(line);
+      });
+    }
+
+    function showModelSettings(preferences = settings) {
+      if (pendingSave && pendingSave.backend === backend.value) return;
+      enabled.checked = preferences.enabled !== false;
+      const modes = currentPolicy?.permissionOptions || [];
+      executorAccess.closest(".settings-row").hidden = !modes.length;
+      executorAccess.replaceChildren(...modes.map(mode => new Option(mode.label, mode.id)));
+      executorAccess.value = preferences.access || "full";
+      globalDefault.checked = selection.backend === backend.value;
+      const first = preferences.orderedModels ? preferences.defaultModel
+        : globalDefault.checked ? selection.model : preferences.defaultModel;
+      const allowed = preferences.allowedModels;
+      const initial = first && (!Array.isArray(allowed) || allowed.includes(first)) ? [first] : [];
+      chosenModels = [...new Set([...initial, ...(allowed || [])])];
+      modelOptions = new Map(Object.entries(preferences.modelOptions || {}));
+      renderModelOrder();
+    }
+
+    function accountState(account) {
+      if (account.enabled === false) return "disabled";
+      if (account.loginStatus === "authentication_required") return "invalid";
+      if (account.rateLimitedUntil && Date.parse(account.rateLimitedUntil) > Date.now()) return "cooling";
+      if (account.quota?.exhausted === true || (account.exhaustedUntil && Date.parse(account.exhaustedUntil) > Date.now())) return "exhausted";
+      return ["observed", "previously_used", "browser_confirmed"].includes(account.loginStatus) ? "active" : "unverified";
+    }
+
+    function accountName(account) {
+      return account.account === "default" && account.nickname === "default" ? "本机登录" : account.nickname || account.account;
+    }
+
+    function notchColor(id) {
+      let h = 0;
+      for (const c of String(id)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+      return NOTCH_COLORS[h % NOTCH_COLORS.length];
+    }
+
+    function compactQuota(quota) {
+      if (backend.value === "gemini_web") return "Gemini 额度暂无可靠数据";
+      if (!quota || quota.status !== "observed") return quota?.status === "authentication_required" ? "需登录" : "额度未查询";
+      if (quota.remainingCredits != null) return `${quota.remainingCredits} 积分`;
+      if (quota.remainingQuota != null) return `${quota.remainingQuota} 额度`;
+      if (quota.planBuckets?.length) return quota.planBuckets.filter(x=>x.remaining!=null).slice(0,2).map(x=>`${x.label || "Coding Plan"} ${x.remaining} ${x.unit || ""}`).join(" · ") || "额度未知";
+      if (quota.creditBuckets?.length) return quota.creditBuckets.slice(0,2).map(x=>`${x.label} ${x.remainingCredits} 积分`).join(" · ");
+      if (quota.limits?.length) {
+        if (backend.value==="antigravity") {
+          const grouped=antigravityGroupSegments(quota.limits);
+          if (grouped.length) {
+            // 组行按上游分组展示，不再按选中模型过滤；无组归属的旧台账行沿用分族文案。
+            const loose=antigravityFamilyText(quota.limits.filter(x=>!x.group));
+            return [...grouped.map(group=>`${group.name} · 5 小时 ${antigravityCellText(group.fiveHour)} · 本周 ${antigravityCellText(group.weekly)}`),loose]
+              .filter(Boolean).join(" · ")||"额度未知";
+          }
+        }
+        const selected=chosenModels.length ? chosenModels : settings.allowedModels || [];
+        const filtered=backend.value==="antigravity" ? quota.limits.filter(x=>selected.some(id=>String(x.label).toLowerCase().includes(String(id).toLowerCase()))) : quota.limits.filter(x=>!/^chat_\d+$/i.test(x.label));
+        if (!filtered.length) return "额度未匹配当前模型";
+        if (backend.value==="antigravity") {
+          const legacy=antigravityFamilyText(filtered);
+          if (legacy) return legacy;
+        } else {
+          return filtered.slice(0,2).map(x=>`${x.label} ${x.remainingPercent}%`).join(" · ");
+        }
+      }
+      return "额度未知";
+    }
+    function rowHtml(account) {
+      const name=accountName(account),state=accountState(account);
+      const busy=accountBusy || refreshing.has(`${backend.value}:${account.account}`);
+      return `<div class="acct-row b-account-row" data-id="${esc(account.account)}"><div class="b-account-identity"><div class="b-account-name">${esc(name)} <i class="b-dot ${state==='active'?'ready':state==='invalid'?'error':''}" title="${esc(STATUS_LABEL[state]||'待核实')}"></i></div><p class="b-account-quota" title="${backend.value==='gemini_web'?'Gemini 额度尚无可靠来源':esc(quotaText(account.quota))}">${esc(compactQuota(account.quota))}</p></div><div class="b-account-actions"><details class="b-account-menu"><summary class="row-icon-btn" title="编辑账号" aria-label="编辑账号">···</summary><div class="b-account-menu-panel"><button type="button" data-action="edit">编辑</button><button type="button" data-action="toggle">${account.enabled===false?'启用':'停用'}</button>${account.enabled===false?'<button type="button" data-action="remove">移出账号池</button>':''}</div></details></div></div>`;
+    }
+
+    function focusAccountControl(focus) {
+      if (!focus || focus.backend !== backend.value) return false;
+      const control = accountList.querySelector(
+        `[data-id="${CSS.escape(focus.account)}"] [data-action="${CSS.escape(focus.action)}"]`);
+      if (control && !control.disabled && control.getClientRects().length) {
+        control.focus({preventScroll: true});
+      }
+      return Boolean(control?.disabled);
+    }
+
+    function renderAccounts() {
+      const active = document.activeElement;
+      const focusFilter = filterBar.contains(active) ? active.dataset.filter : null;
+      if (accountList.contains(active) && active.dataset.action) {
+        rowFocus = {backend: backend.value, account: active.closest(".acct-row").dataset.id, action: active.dataset.action};
+      } else if (active !== document.body) {
+        rowFocus = null;
+      }
+      const counts = {all: accountRows.length, active: 0, exhausted: 0, cooling: 0, invalid: 0, unverified: 0, disabled: 0};
+      accountRows.forEach(account => counts[accountState(account)]++);
+      const attention = counts.invalid + counts.unverified + counts.cooling;
+      // 统计与筛选合并为一行：每个 chip 自带计数
+      filterBar.innerHTML = [["all", "全部", counts.all], ["active", "正常", counts.active],
+        ["exhausted", "用完", counts.exhausted], ["attention", "待处理", attention], ["disabled", "停用", counts.disabled]]
+        .map(([key, label, count]) => `<button class="filter-chip${curFilter === key ? " active" : ""}" data-filter="${key}" aria-pressed="${curFilter === key}">${label}<span class="filter-chip-count">${count}</span></button>`).join("");
+      const items = accountRows.filter(account => curFilter === "all" || (curFilter === "attention" ? ["invalid", "unverified", "cooling"].includes(accountState(account)) : accountState(account) === curFilter));
+      if (focusFilter) filterBar.querySelector(`[data-filter="${focusFilter}"]`)?.focus();
+      if (!items.length) {
+        accountList.innerHTML = `<div class="empty-state">${accountRows.length ? "无匹配账号" : "暂无账号"}</div>`;
+        rowFocus = null;
+        return;
+      }
+      document.querySelector('#pool-bar').hidden = accountRows.length <= 6;
+      accountList.innerHTML = `<div class="b-accounts">${items.map(rowHtml).join("")}</div>`;
+      if (rowFocus && !focusAccountControl(rowFocus)) {
+        if (document.activeElement === document.body) filterBar.querySelector(".active")?.focus({preventScroll: true});
+        rowFocus = null;
+      }
+    }
+
+    filterBar.addEventListener("click", event => {
+      const chip = event.target.closest("[data-filter]");
+      if (!chip) return;
+      curFilter = chip.dataset.filter;
+      renderAccounts();
+    });
+
+    accountList.addEventListener("click", event => {
+      const button=event.target.closest("button[data-action]");if(!button)return;
+      const card=button.closest(".acct-row");const account=accountRows.find(row=>row.account===card?.dataset.id);
+      if(!account)return;quotaAccount.value=account.account;
+      card.querySelector(".b-account-menu")?.removeAttribute("open");
+      if(button.dataset.action==="quota")return void queryQuota(account.account);
+      if(button.dataset.action==="toggle")return void editAccount({enabled:account.enabled===false});
+      if(button.dataset.action==="remove" || button.dataset.action==="edit"){
+        accountEditorFocus={backend:backend.value,account:account.account,action:'edit'};showAccountEditor();openDialog(accountDialog);
+      }
+    });
+    accountDialog.addEventListener("close", () => {
+      focusAccountControl(accountEditorFocus);
+      accountEditorFocus = null;
+    });
+    accountList.addEventListener("change", event => {
+      if (event.target.dataset.action !== "toggle") return;
+      quotaAccount.value = event.target.closest(".acct-row").dataset.id;
+      editAccount({enabled: event.target.checked});
+    });
+
+    function showSettings(result, {preserveModelDraft = false, preserveAccountDraft = false} = {}) {
+      const priorPreferred = preferred.value;
+      const priorRotate = rotate.checked;
+      settings = result.settings || {};
+      currentPolicy = result;
+      accountSelection = result.accountSelection === true;
+      const browser = result.replyOnlyExecutor === true;
+      settingsPanel.hidden = browser;
+      document.querySelector("#browser-account").hidden = true;
+      document.querySelector("#account-actions").hidden = document.querySelector('[data-view="accounts"]').hidden;
+      if (!preserveModelDraft) showModelSettings();
+      preferred.replaceChildren(new Option("自动选择", ""));
+      const priorAccount = quotaAccount.value;
+      quotaAccount.replaceChildren();
+      accountRows = result.accounts || [];
+      for (const account of accountRows) {
+        if (account.enabled) preferred.add(new Option(accountName(account), account.account));
+        quotaAccount.add(new Option(accountName(account), account.account));
+      }
+      if (accountRows.some(account => account.account === priorAccount)) quotaAccount.value = priorAccount;
+      const wantedAccount = preserveAccountDraft ? priorPreferred : settings.preferredAccount;
+      preferred.value = accountRows.some(account => account.enabled && account.account === wantedAccount) ? wantedAccount : "";
+      rotate.checked = preserveAccountDraft ? priorRotate : settings.autoRotate !== false;
+      preferred.disabled = rotate.disabled = !accountSelection;
+      accountPreferences.hidden = true;
+      accountPreferences.disabled = false;
+      refreshAccounts.disabled = false;
+      accountStatus.textContent = result.quotaLedgerError ? "额度账本损坏" : "";
+      accountStatus.classList.toggle("is-error", Boolean(result.quotaLedgerError));
+      renderAccounts();
+      if (!accountDialog.open) showAccountEditor();
+      connectAccount.hidden = !(isLocal || embeddedKey) || (!result.browserLogin && !loginJob);
+      connectLabel.textContent = loginJob ? "登录进度" : "新增";
+      connectAccount.disabled = false;
+      loginControls.hidden = !result.browserLogin && !loginJob;
+      showLoginControls(loginJob);
+      addAccount.textContent = "生成授权链接";
+    }
+
+    async function loadModels(force = false, preserveDrafts = false) {
+      await flushModelSave();
+      const product = backend.value;
+      if (executorRows.find(row => row.id === product)?.replyOnlyExecutor) {
+        // No web model request: the site owns active model / reasoning defaults.
+        const request = ++generation;
+        rows = [];
+        chosenModels = [];
+        modelPolicy.hidden = true;
+        try {
+          const policy = await call("settings", "guanjia_executor_settings", {backend: product});
+          if (request === generation && backend.value === product) showSettings(policy);
+        } catch (error) {
+          if (request === generation && backend.value === product) status.textContent = error.message;
+        }
+        return;
+      }
+      const keepDrafts = preserveDrafts && Boolean(currentPolicy);
+      const previousRows = keepDrafts ? rows : [];
+      const thisLoad = ++generation;
+      refreshAccounts.disabled = accountPreferences.disabled = connectAccount.disabled = true;
+      if (!keepDrafts) {
+        model.replaceChildren(new Option("添加模型", ""));
+        rows = [];
+        settings = {};
+        currentPolicy = null;
+        settingsPanel.hidden = true;
+        document.querySelector("#browser-account").hidden = true;
+        chosenModels = [];
+        modelOptions = new Map();
+        modelPolicy.hidden = true;
+      }
+      modelStatus.textContent = "";
+      model.disabled = refresh.disabled = true;
+      if (!backend.value) {
+        status.textContent = "";
+        refresh.disabled = refreshAccounts.disabled = accountPreferences.disabled = connectAccount.disabled = false;
+        return;
+      }
+      status.textContent = "";
+      modelStatus.textContent = "";
+      try {
+        const product = backend.value;
+        const policyRequest = call("settings", "guanjia_executor_settings", { backend: product })
+          .then(policy => {
+            if (thisLoad === generation) {
+              showSettings(policy, {preserveModelDraft: keepDrafts, preserveAccountDraft: keepDrafts});
+              modelPolicy.hidden = false;
+              status.textContent = "";
+            }
+            return policy;
+          }, error => {
+            if (thisLoad === generation && !currentPolicy) status.textContent = error.message;
+            return null;
+          });
+        const capabilities = catalogCapabilities.get(product) || {};
+        const cacheOnly = !force && capabilities.cacheFirst;
+        const readModels = args => call("models", "guanjia_models", { backend: product, ...args })
+          .catch(error => {
+            if (thisLoad === generation) modelStatus.textContent = error.message;
+            return null;
+          });
+        let snapshot = await readModels({refresh: force, ...(cacheOnly ? {cacheOnly: true} : {})});
+        await policyRequest;
+        if (thisLoad !== generation) return;
+        if (snapshot?.needsProbe) {
+          rows = snapshot.models || [];
+          if (currentPolicy) renderModelOrder();
+          modelStatus.textContent = "";
+          snapshot = await readModels({});
+          if (thisLoad !== generation) return;
+        }
+        rows = Array.isArray(snapshot?.models) ? snapshot.models : previousRows;
+        const visibleCapabilities = currentPolicy?.catalogCapabilities || capabilities;
+        if (currentPolicy) {
+          showSettings(currentPolicy, {preserveModelDraft: true, preserveAccountDraft: true});
+          if (!keepDrafts) showModelSettings();
+          else renderModelOrder();
+          if (visibleCapabilities.entitlements && snapshot && !snapshot.refreshFailed) {
+            chosenModels = chosenModels.filter(id => rows.some(row => row.id === id));
+            renderModelOrder();
+          }
+        }
+        if (!snapshot) return;
+        const unknown = snapshot.unknownAccounts ? ` · ${snapshot.unknownAccounts} 个账号未核实` : "";
+        const stamp = snapshot.observedAt ? ` · 更新于 ${new Date(snapshot.observedAt).toLocaleString()}` : "";
+        const selectableCount = rows.filter(row => row.selectable !== false).length;
+        const diagnostic = [...new Set((snapshot.diagnostics || []).filter(row => row.status !== "no_plan")
+          .map(diagnosticText).filter(Boolean))].join(" / ");
+        const unavailable = visibleCapabilities.entitlements && !selectableCount
+          ? (rows.length ? "账号权益已读取，当前 CLI 无可派工模型" : "当前账号没有可派工的模型") : "";
+        modelStatus.textContent = snapshot.refreshFailed ? "模型目录刷新失败" : unavailable || diagnostic || "";
+        refresh.title = `${snapshot.source} · ${selectableCount} 个可派工模型${unknown}${stamp}`;
+      } catch (error) {
+        if (thisLoad === generation) modelStatus.textContent = error.message;
+      } finally {
+        if (thisLoad === generation) {
+          modelPolicy.hidden = !currentPolicy;
+          refresh.disabled = refreshAccounts.disabled = false;
+        }
+      }
+    }
+
+    backend.addEventListener("change", async () => {
+      await flushModelSave();
+      curFilter = "all";
+      renderReadiness();
+      await loadModels();
+    });
+    refreshAccounts.addEventListener("click", async () => {
+      const product = backend.value;
+      refreshAccounts.disabled = true;
+      try {
+        const result = await call("settings", "guanjia_executor_settings", {backend: product});
+        if (product !== backend.value) return;
+        showSettings(result, {preserveModelDraft: true, preserveAccountDraft: true});
+        showToast("账号列表已刷新");
+      } catch (error) {
+        if (product === backend.value) showToast(error.message, "error");
+      } finally {
+        if (product === backend.value) refreshAccounts.disabled = false;
+      }
+    });
+    function showPreferenceScope() {
+      const policy = preferenceScope.value === "global" ? currentPolicy?.globalSettings || settings : settings;
+      preferred.value = accountRows.some(account => account.enabled && account.account === policy.preferredAccount)
+        ? policy.preferredAccount : "";
+      rotate.checked = policy.autoRotate !== false;
+      preferred.disabled = rotate.disabled = preferenceScope.value === "inherit";
+    }
+    preferenceScope.addEventListener("change", showPreferenceScope);
+    accountPreferences.addEventListener("click", () => {
+      preferenceScope.disabled = !(isLocal || embeddedKey);
+      preferenceScope.value = Object.keys(currentPolicy?.sessionAccountPolicy || {}).length ? "session" : "global";
+      showPreferenceScope();
+      openDialog(preferencesDialog);
+    });
+    refresh.addEventListener("click", () => loadModels(true, true));
+    model.addEventListener("change", () => {
+      if (!model.value || chosenModels.includes(model.value)) return;
+      chosenModels.push(model.value);
+      scheduleAutoSave();
+      renderModelOrder();
+    });
+    modelOrder.addEventListener("click", event => {
+      const button = event.target.closest("button[data-action]");
+      if (!button) return;
+      const index = Number(button.dataset.index);
+      const action = button.dataset.action;
+      const id = chosenModels[index];
+      if (action === "settings") {
+        const row = rows.find(model => model.id === id);
+        if (!row) return;
+        inlineModelId = inlineModelId === id ? null : id;
+        renderModelOrder();
+        modelOrder.querySelector('.b-inline-model-options #b-inline-effort')?.focus({preventScroll:true});
+        return;
+      }
+      if (action === "remove") {
+        chosenModels.splice(index, 1);
+        modelOptions.delete(id);
+      }
+      else {
+        const target = index + (action === "up" ? -1 : 1);
+        [chosenModels[index], chosenModels[target]] = [chosenModels[target], chosenModels[index]];
+      }
+      scheduleAutoSave();
+      renderModelOrder();
+      const target = action === "up" ? index - 1 : action === "down" ? index + 1 : index;
+      const line = modelOrder.children[Math.min(target, chosenModels.length - 1)];
+      (line?.querySelector(`button[data-action="${action}"]:enabled`) || line?.querySelector("button:enabled") || model).focus();
+    });
+    executorAccess.addEventListener('change',scheduleAutoSave);
+    saveAccess.addEventListener("click", async () => {
+      saveAccess.disabled = true;
+      try {
+        const allowed = Array.from(executors.querySelectorAll("input:checked"), input => input.value);
+        const synced = await applyAccess(await call("session-access", "", {allowed}));
+        showToast(synced ? "已保存全局授权" : "已保存，状态未刷新", synced ? "success" : "error");
+      } catch (error) {
+        showToast(error.message, "error");
+      } finally {
+        saveAccess.disabled = false;
+      }
+    });
+    connectAccount.addEventListener("click", () => {
+      const product = loginJob?.backend || backend.value;
+      loginTitle.textContent = names[product] || "新增账号";
+      if (!loginJob) {
+        loginStatus.textContent = "";
+        loginNickname.value = "";
+        showLoginControls(null);
+      }
+      openDialog(loginDialog);
+    });
+    closeLogin.addEventListener("click", () => loginDialog.close());
+    async function editAccount(changes) {
+      const product = backend.value;
+      const account = chosenAccount();
+      if (!account || accountBusy || backend.disabled) return;
+      accountBusy = saveAccount.disabled = backend.disabled = true;
+      renderAccounts();
+      try {
+        await call("account", "", {backend: product, account: account.account, ...changes});
+        showSettings(await call("settings", "guanjia_executor_settings", {backend: product}),
+          {preserveModelDraft: true, preserveAccountDraft: true});
+        accountDialog.close();
+        showToast(changes.operation === "remove" ? "已移出账号池" : "账号设置已保存");
+      } catch (error) {
+        showToast(error.message, "error");
+      } finally {
+        accountBusy = saveAccount.disabled = backend.disabled = false;
+        renderAccounts();
+      }
+    }
+    saveAccount.addEventListener("click", () => editAccount({nickname: nickname.value, note: note.value}));
+    removeAccount.addEventListener("click", () => {
+      if (removeAccount.textContent === "确认移出") {
+        editAccount({operation: "remove"});
+      } else {
+        removeAccount.textContent = "确认移出";
+      }
+    });
+
+    async function setPreferred(account) {
+      if (accountBusy || backend.disabled) return;
+      accountBusy = backend.disabled = true;
+      renderAccounts();
+      try {
+        const result = await call("settings", "guanjia_executor_settings", {backend: backend.value,
+          accountScope: Object.keys(currentPolicy?.sessionAccountPolicy || {}).length ? "session" : "global",
+          preferredAccount: settings.preferredAccount === account.account ? null : account.account});
+        showSettings(result, {preserveModelDraft: true});
+        showToast("首选账号已更新");
+      } catch (error) {
+        showToast(error.message, "error");
+      } finally {
+        accountBusy = backend.disabled = false;
+        renderAccounts();
+      }
+    }
+
+    let loginTimer;
+    let loginChecking = false;
+    let queuedLoginAction = null;
+
+    function showLoginControls(job) {
+      const pending = job?.state === "pending";
+      const link = pending && job.loginUrl;
+      loginLinkActions.hidden = !link;
+      loginLinkText.hidden = !link;
+      loginNickname.closest("label").hidden = Boolean(job);
+      const providers = currentPolicy?.loginProviders || [];
+      const previousProvider = loginProvider.value;
+      loginProvider.replaceChildren(...providers.map(provider => new Option(provider.label, provider.id)));
+      if (providers.some(provider => provider.id === previousProvider)) loginProvider.value = previousProvider;
+      loginProvider.closest("label").hidden = Boolean(job) || providers.length < 2;
+      addAccount.hidden = Boolean(job);
+      addAccount.disabled = Boolean(job) || !currentPolicy?.browserLogin;
+      checkLogin.hidden = !job || job.state === "save_failed";
+      retryLoginSave.hidden = job?.state !== "save_failed";
+      cancelLogin.hidden = !pending;
+      loginExpiry.hidden = !pending || !job.expiresAt;
+      if (link) {
+        const url = new URL(job.loginUrl);
+        if (url.protocol !== "https:") throw new Error("授权链接无效");
+        loginUrl.href = url.href;
+        if (loginLinkText.value !== job.loginUrl) loginLinkText.value = job.loginUrl;
+      } else {
+        loginUrl.removeAttribute("href");
+        loginLinkText.value = "";
+      }
+    }
+
+    setInterval(() => {
+      if (loginExpiry.hidden || !loginJob?.expiresAt) return;
+      const seconds = Math.max(0, Math.ceil((loginJob.expiresAt - Date.now()) / 1000));
+      loginExpiry.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+    }, 1000);
+
+    function scheduleLoginCheck(delay = 1500) {
+      clearTimeout(loginTimer);
+      if (loginJob && loginJob.state !== "save_failed") {
+        loginTimer = setTimeout(() => checkLoginProgress(), delay);
+      }
+    }
+
+    async function checkLoginProgress(operation = "status") {
+      if (!loginJob) return;
+      if (loginChecking) {
+        if (operation !== "status") queuedLoginAction = operation;
+        return;
+      }
+      const {id} = loginJob;
+      clearTimeout(loginTimer);
+      loginChecking = true;
+      try {
+        await showLogin(await call("login", "", {operation, id}));
+      } catch (error) {
+        if (loginJob?.id !== id) return;
+        loginStatus.textContent = operation === "retry-save" ? "保存暂时失败，可以重试" : loginJob.state === "connected"
+          ? "已授权，账号列表回读失败" : "查询暂时失败，正在重试";
+        scheduleLoginCheck(4000);
+      } finally {
+        loginChecking = false;
+        if (queuedLoginAction) {
+          const next = queuedLoginAction;
+          queuedLoginAction = null;
+          if (loginJob?.id === id) void checkLoginProgress(next);
+        }
+      }
+    }
+
+    async function showLogin(job) {
+      if (loginJob?.id !== job.id) return;
+      if (loginJob.state !== "pending" && job.state === "pending") return;
+      if (job.state === "lost") {
+        loginJob = null;
+        connectLabel.textContent = "新增";
+        showLoginControls(null);
+        loginStatus.textContent = "找不到此授权。请先刷新账号列表。";
+        return;
+      }
+      loginJob = job;
+      connectLabel.textContent = "登录进度";
+      showLoginControls(job);
+      if (job.state === "pending") {
+        loginStatus.textContent = job.phase === "verifying" ? "正在核验账号…" :
+          job.loginUrl ? "等待授权…" : "正在生成链接…";
+        scheduleLoginCheck();
+        return;
+      }
+      if (job.state === "save_failed") {
+        loginStatus.textContent = job.error || "账号保存失败";
+        return;
+      }
+      if (job.state === "connected") {
+        loginStatus.textContent = "正在确认入池…";
+        let account;
+        try {
+          const policy = await call("settings", "guanjia_executor_settings", {backend: job.backend});
+          account = policy.accounts?.find(row => row.account === job.account);
+          if (!account) throw new Error("账号未出现在列表");
+          if (job.backend === backend.value) {
+            curFilter = "all";
+            const hasDraft = currentPolicy?.backend === job.backend;
+            showSettings(policy, {preserveModelDraft: hasDraft, preserveAccountDraft: hasDraft});
+          }
+          await call("login", "", {operation: "ack", id: job.id});
+          loginJob = null;
+          connectLabel.textContent = "新增";
+          showLoginControls(null);
+          loginStatus.textContent = "";
+          loginDialog.close();
+          showToast(`${accountName(account)} 已添加`);
+          if (job.backend === backend.value) void loadModels(true, true);
+        } catch (error) {
+          loginStatus.textContent = account ? "账号已入池，正在确认" : "已授权，账号列表回读失败";
+          scheduleLoginCheck(4000);
+        }
+        return;
+      }
+      let message = ({failed: job.error || "授权核验失败", expired: job.error || "授权链接已过期",
+        duplicate: "账号已在列表中", cancelled: "登录已取消"})[job.state] || "登录已结束";
+      loginStatus.textContent = message;
+      try {
+        await call("login", "", {operation: "ack", id: job.id});
+      } catch (error) {
+        scheduleLoginCheck(4000);
+        return;
+      }
+      loginJob = null;
+      connectLabel.textContent = "新增";
+      showLoginControls(null);
+      if (!loginDialog.open && job.state !== "cancelled") showToast(message, "error");
+    }
+    checkLogin.addEventListener("click", () => checkLoginProgress());
+    retryLoginSave.addEventListener("click", () => checkLoginProgress("retry-save"));
+    copyLoginUrl.addEventListener("click", async () => {
+      const job = loginJob;
+      const link = loginLinkText.value;
+      if (!job || !link || loginLinkText.hidden || copyLoginUrl.disabled) return;
+      copyLoginUrl.disabled = true;
+      let copied = false;
+      try {
+        copied = (await call("login", "", {operation: "copy-link", id: job.id})).copied === true;
+      } catch {} finally {
+        copyLoginUrl.disabled = false;
+      }
+      if (job.id !== loginJob?.id || link !== loginLinkText.value || loginLinkText.hidden || !loginDialog.open) return;
+      if (copied) {
+        showToast("链接已复制");
+      } else {
+        loginLinkText.focus();
+        loginLinkText.select();
+        showToast("链接已选中，按 Ctrl+C / Cmd+C 复制");
+      }
+    });
+    loginLinkText.addEventListener("focus", () => loginLinkText.select());
+    addAccount.addEventListener("click", async () => {
+      if (backend.disabled || loginJob) return;
+      addAccount.disabled = backend.disabled = true;
+      try {
+        const job = await call("login", "", {operation: "start", backend: backend.value, nickname: loginNickname.value,
+          ...(loginProvider.value ? {provider: loginProvider.value} : {})});
+        loginJob = job;
+        await showLogin(job);
+      } catch (error) {
+        addAccount.disabled = false;
+        loginStatus.textContent = error.message;
+      } finally {
+        backend.disabled = false;
+      }
+    });
+    cancelLogin.addEventListener("click", () => checkLoginProgress("cancel"));
+    async function queryQuota(account) {
+      const product = backend.value;
+      const key = `${product}:${account}`;
+      if (refreshing.has(key)) return;
+      refreshing.add(key);
+      renderAccounts();
+      try {
+        const result = await call("settings", "guanjia_executor_settings", {
+          backend: product, quotaAccount: account,
+        });
+        if (product !== backend.value) return;
+        const observed = result.accounts.find(item => item.account === account);
+        const shown = accountRows.find(item => item.account === account);
+        if (!observed || !shown) return;
+        if (!shown.quota || (observed.quota?.checkedAt || "") >= (shown.quota.checkedAt || "")) {
+          shown.quota = observed.quota;
+          if (result.quotaScope === currentPolicy?.quotaScope) shown.loginStatus = observed.loginStatus;
+        }
+        showToast(quotaText(shown.quota));
+      } catch (error) {
+        if (product === backend.value) showToast(error.message, "error");
+      } finally {
+        refreshing.delete(key);
+        if (product === backend.value) renderAccounts();
+      }
+    }
+    saveAccountPreferences.addEventListener("click", async () => {
+      if (backend.disabled) return;
+      const product = backend.value;
+      saveAccountPreferences.disabled = backend.disabled = true;
+      try {
+        const result = await call("settings", "guanjia_executor_settings", {
+          backend: product, accountScope: preferenceScope.value,
+          ...(preferenceScope.value !== "inherit" ? {preferredAccount: preferred.value || null, autoRotate: rotate.checked} : {}),
+        });
+        showSettings(result, {preserveModelDraft: true});
+        preferencesDialog.close();
+        showToast("账号偏好已保存");
+      } catch (error) {
+        showToast(error.message, "error");
+      } finally {
+        saveAccountPreferences.disabled = backend.disabled = false;
+      }
+    });
+    probe.addEventListener("click", async () => {
+      probe.disabled = true;
+      probeDetails.hidden = false;
+      probeSummary.textContent = "正在核对本机安装路径…";
+      probePaths.replaceChildren();
+      try {
+        const result = await call("probe", "guanjia_probe", { apply: true });
+        const verified = result.paths.filter(row => row.verified).length;
+        probeSummary.textContent = `已核实 ${verified}/${result.paths.length} 项 · 更新 ${result.changed.length} 项`;
+        for (const row of result.paths) {
+          const line = document.createElement("li");
+          const label = row.verified ? (row.source === "explicit" ? "手动配置" : "已核实") : "待核实";
+          line.textContent = `${label} · ${row.key} · ${row.value}`;
+          probePaths.append(line);
+        }
+        const init = await call("init");
+        showExecutors(init);
+        renderReadiness(init.readiness || []);
+        if (result.changed.length && backend.value) await loadModels();
+      } catch (error) {
+        probeSummary.textContent = error.message;
+      } finally {
+        probe.disabled = false;
+      }
+    });
+
+    // Two-pane panel: executor sidebar, detail pane, default-star and session-allow actions.
+    const webCards=document.querySelector("#web-cards"),cliCards=document.querySelector("#cli-cards");
+    let bBusy=false, selectedBackend="", probed=new Set(), bPaths=new Map();
+    const modelCache=new Map(), policyCache=new Map();
+    let activeRefresh=null;
+    function renderSidebar(){
+      if(!webCards)return;
+      selectedBackend=backend.value||selectedBackend;
+      const groups={web:[],cli:[]};
+      for(const row of executorRows){
+        const id=row.id,web=Boolean(row.replyOnlyExecutor),ready=probed.has(id)&&readinessRows.some(r=>r.id===id&&r.state==='ready');
+        const current=selection.backend===id;const allowed=accessState.allowed==null||accessState.allowed.includes(id);
+        groups[web?'web':'cli'].push(`<div class="b-exec ${id===backend.value?'active':''}" data-id="${esc(id)}"><button class="b-exec-view" data-action="view" data-id="${esc(id)}">${esc(names[id]||id)} <i class="b-dot ${ready?'ready':''}" title="${ready?'就绪':'未连接'}"></i></button>${web?'<span class="b-star-space"></span>':`<button class="b-star ${current?'chosen':''}" data-action="default" data-id="${esc(id)}" title="设为默认执行者" aria-pressed="${current}"><svg viewBox="0 0 24 24"><path d="M12 3.7l2.65 5.37 5.93.86-4.29 4.18 1.01 5.9L12 17.22l-5.3 2.79 1.01-5.9-4.29-4.18 5.93-.86z"/></svg></button>`}<button type="button" class="b-folder" data-action="folder" data-id="${esc(id)}" aria-label="${esc(names[id]||id)} 安装目录" title="安装目录"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 6h7l2 2h9v11H3z"/></svg></button><input type="checkbox" class="b-allowed" data-id="${esc(id)}" aria-label="${esc(names[id]||id)} 允许使用（全局）" ${allowed?'checked':''}></div>`);
+      }
+      // Keep rows mounted while changing selection/status: rebuilding on every
+      // click flashes the list and interrupts focused controls.
+      function paintRows(parent,html){
+        const expected=parent===webCards?executorRows.filter(x=>x.replyOnlyExecutor):executorRows.filter(x=>!x.replyOnlyExecutor);
+        const actual=[...parent.querySelectorAll(':scope > .b-exec')];
+        if(actual.length!==expected.length||actual.some((node,i)=>node.dataset.id!==expected[i].id)){
+          parent.innerHTML=html;return;
+        }
+        expected.forEach((row,i)=>{
+          const line=actual[i],active=row.id===backend.value;
+          line.classList.toggle('active',active);
+          const dot=line.querySelector('.b-dot');
+          if(dot)dot.classList.toggle('ready',probed.has(row.id)&&readinessRows.some(x=>x.id===row.id&&x.state==='ready'));
+          const star=line.querySelector('.b-star');
+          if(star){const chosen=selection.backend===row.id;star.classList.toggle('chosen',chosen);star.setAttribute('aria-pressed',String(chosen));}
+          const checked=line.querySelector('.b-allowed');
+          if(checked)checked.checked=accessState.allowed==null||accessState.allowed.includes(row.id);
+        });
+      }
+      paintRows(webCards,groups.web.join(''));paintRows(cliCards,groups.cli.join(''));
+      document.querySelector("#b-selected-name").textContent=names[backend.value]||backend.value||"选择执行者";
+
+      const current=readinessRows.find(r=>r.id===backend.value);
+      const web=Boolean(executorRows.find(r=>r.id===backend.value)?.replyOnlyExecutor);
+      const webConnected=web && ["connected_unverified", "send_receive_ready"].includes(current?.tier);
+      const statusDot=document.querySelector("#b-connection-status");
+      const ready=probed.has(backend.value) && current?.state==='ready';
+      statusDot.textContent="";
+      statusDot.className="b-status-dot"+(ready?" ready":webConnected?"":probed.has(backend.value)?" error":"");
+      statusDot.setAttribute("aria-label",ready?"已验证收发":webConnected?"浏览器已连接，收发待验证":probed.has(backend.value)?"待处理":"未连接");
+      statusDot.title=statusDot.getAttribute("aria-label");
+      const error=document.querySelector("#b-error");
+      error.hidden=!probed.has(backend.value)||current?.state==='ready'||(webConnected&&current?.state==='unverified');
+      error.textContent=current?.reason||"";
+      document.querySelector("#b-native-panel").hidden=web;
+      const webPanel=document.querySelector("#b-web-panel");webPanel.hidden=!web;
+      document.querySelector("#b-web-connected").hidden=!webConnected;
+      document.querySelector("#b-web-disconnected").hidden=webConnected;
+      if(web){
+        document.querySelector("#b-web-message").textContent=current?.reason||"尚未连接浏览器";
+        document.querySelector("#b-web-login-state").textContent=ready?"已验证消息收发":"已连接 · 消息收发待验证";
+      }
+      // The website owns its active model and reasoning settings.
+      document.querySelector("#b-open-config").hidden=web;
+      document.querySelector("#b-open-config").disabled=web;
+    }
+    async function probeB(target=null){
+      if(bBusy||!target)return;
+      bBusy=true;activeRefresh=target;
+      const button=document.querySelector('#b-probe-one');
+      button.classList.add('loading');button.disabled=true;
+      button.setAttribute('aria-busy','true');
+      try{
+        const probeResult=await call('probe','guanjia_probe',{apply:true,backend:target});
+        for(const info of probeResult.paths||[])bPaths.set(info.key,info);
+        const next=await call('init','',{backend:target});
+        for(const row of next.executors||[]){
+          const known=executorRows.find(entry=>entry.id===row.id);
+          if(known)Object.assign(known,row);else executorRows.push(row);
+          names[row.id]=row.label||names[row.id]||row.id;
+        }
+        // 只替换本次探测执行者的就绪行，其他执行者保留已知状态。
+        if(next.readiness?.length)readinessRows=[...readinessRows.filter(row=>!next.readiness.some(entry=>entry.id===row.id)),...next.readiness];
+        probed.add(target);
+        renderSidebar();
+        const matching=executorRows.find(x=>x.id===target);
+        if(matching?.replyOnlyExecutor){
+          // 网站执行者的状态在站点内，读设置只为展示；不探测模型目录。
+          const policy=await call('settings','guanjia_executor_settings',{backend:target});
+          if(backend.value===target)showSettings(policy);
+        }
+      }catch(e){showToast(e.message,'error');}
+      finally{bBusy=false;activeRefresh=null;button.classList.remove('loading');button.disabled=false;button.removeAttribute('aria-busy');}
+    }
+    for(const target of [webCards,cliCards]){
+      target.addEventListener("click",async e=>{
+        const item=e.target.closest("button[data-action]");if(!item)return;const id=item.dataset.id;
+        if(item.dataset.action==='view'){
+          if(backend.value===id)return;
+          await flushModelSave();
+          backend.value=id;setPage('accounts');curFilter='all';
+          if(executorRows.find(x=>x.id===id)?.replyOnlyExecutor){rows=[];modelPolicy.hidden=true;}
+          renderSidebar();
+          const loadStatus=document.querySelector('#b-load-indicator');loadStatus.hidden=false;
+          try{
+            if(executorRows.find(x=>x.id===id)?.replyOnlyExecutor){
+              const policy=await call('settings','guanjia_executor_settings',{backend:id});
+              if(id===backend.value)showSettings(policy);
+            }else await loadModels();
+          }finally{loadStatus.hidden=true;}
+          renderSidebar();
+        }else if(item.dataset.action==='folder'){
+          void openExecutorFolder(id,item);
+        }else if(item.dataset.action==='default'){
+          if(bBusy)return;bBusy=true;
+          const star=target.querySelector(`.b-star[data-id="${id}"]`);
+          star?.classList.add('loading');if(star)star.disabled=true;
+          try{const policy=await call('settings','guanjia_executor_settings',{backend:id});
+            const modelId=policy.settings?.defaultModel||policy.settings?.allowedModels?.[0];
+            if(!modelId)throw new Error('请先配置该执行者的模型');
+            const r=await call('select','guanjia_set_selection',{backend:id,model:modelId});selection=r.selection||selection;
+            renderSidebar();showToast('已设为默认执行者');
+          }catch(err){showToast(err.message,'error');}finally{bBusy=false;if(star){star.classList.remove('loading');star.disabled=false;}}
+        }
+      });
+      target.addEventListener('change',async e=>{
+        if(!e.target.matches('input.b-allowed'))return;
+        const id=e.target.dataset.id,previous=accessState.allowed==null?executorRows.map(x=>x.id):[...accessState.allowed];
+        const next=e.target.checked?[...new Set([...previous,id])]:previous.filter(x=>x!==id);
+        try{const result=await call('session-access','',{allowed:next});accessState.allowed=result.sessionAllowed||next;readinessRows=result.readiness||readinessRows;renderSidebar();}
+        catch(err){accessState.allowed=previous;renderSidebar();showToast(err.message,'error');}
+      });
+    }
+    document.querySelector('#b-open-config').addEventListener('click',()=>{
+      if (document.querySelector('#b-open-config').disabled) return;
+      setPage('models');
+    });
+    document.querySelector('#b-model-dialog').addEventListener('close',async()=>{await flushModelSave();document.querySelector('#b-open-config').focus({preventScroll:true});});
+    document.querySelector('#b-probe-one').addEventListener('click',()=>probeB(backend.value));
+    document.querySelector('#b-error').addEventListener('click',()=>{
+      const row=executorRows.find(r=>r.id===backend.value);
+      if (row?.replyOnlyExecutor) document.querySelector('#b-browser-start')?.focus({preventScroll:true});
+    });
+    const addList=document.querySelector('#b-model-add-list');
+    document.querySelector('#b-add-model').addEventListener('click',()=>{addList.hidden=!addList.hidden});
+    addList.addEventListener('click',e=>{const item=e.target.closest('button[data-model-id]');if(!item)return;model.value=item.dataset.modelId;model.dispatchEvent(new Event('change'));addList.hidden=true});
+    let folderBackend='';
+    const folderPanel=document.querySelector('#b-folder-panel');
+    function closeFolderPanel(){folderPanel.hidden=true;document.querySelector('#b-folder-input-wrap').hidden=true;}
+    function folderKey(id){
+      const row=executorRows.find(entry=>entry.id===id);
+      return (row?.installKeys||[]).find(key=>key!=='GUANJIA_NODE')||'';
+    }
+    async function scanExecutorFolder(id){
+      const key=folderKey(id);
+      const label=document.querySelector('#b-folder-auto');
+      if(!key){label.textContent='此执行者无需指定安装目录';return;}
+      label.textContent='正在查找…';
+      const scan=document.querySelector('#b-folder-scan');scan.disabled=true;
+      try{
+        const result=await call('probe','guanjia_probe',{apply:false,backend:id});
+        for(const row of result.paths||[])bPaths.set(row.key,row);
+        if(id!==folderBackend)return;
+        const entry=bPaths.get(key);
+        label.textContent=entry?.verified?entry.value:'未发现安装目录';
+        document.querySelector('#b-folder-input').value=entry?.verified?entry.value:'';
+      }catch(error){label.textContent='自动查找失败';}
+      finally{scan.disabled=false;}
+    }
+    async function openExecutorFolder(id,anchor){
+      folderBackend=id;
+      folderPanel.hidden=false;
+      document.querySelector('#b-folder-title').textContent=`${names[id]||id} · 安装目录`;
+      document.querySelector('#b-folder-feedback').hidden=true;
+      document.querySelector('#b-folder-input-wrap').hidden=true;
+      const itemRect=anchor.getBoundingClientRect();
+      const popWidth=Math.min(315,innerWidth-24);
+      const x=itemRect.right+popWidth+12<=innerWidth?itemRect.right+8:Math.max(12,itemRect.left-popWidth-8);
+      folderPanel.style.left=Math.max(12,Math.min(innerWidth-popWidth-12,x))+'px';
+      folderPanel.style.top=Math.max(12,Math.min(innerHeight-320,itemRect.top-12))+'px';
+      await scanExecutorFolder(id);
+    }
+    document.querySelector('#b-folder-close').addEventListener('click',closeFolderPanel);
+    document.querySelector('#b-folder-scan').addEventListener('click',()=>void scanExecutorFolder(folderBackend));
+    document.querySelector('#b-folder-edit').addEventListener('click',()=>{
+      document.querySelector('#b-folder-input-wrap').hidden=false;
+      document.querySelector('#b-folder-input').focus();
+    });
+    document.querySelector('#b-folder-cancel').addEventListener('click',()=>document.querySelector('#b-folder-input-wrap').hidden=true);
+    document.querySelector('#b-folder-save').addEventListener('click',async()=>{
+      const key=folderKey(folderBackend),value=document.querySelector('#b-folder-input').value.trim();
+      const feedback=document.querySelector('#b-folder-feedback');feedback.hidden=true;
+      if(!key||!value){feedback.textContent='请指定完整路径';feedback.hidden=false;return;}
+      const button=document.querySelector('#b-folder-save');button.disabled=true;
+      try{
+        await call('manual-path','',{overrides:{[key]:value}});
+        closeFolderPanel();showToast('安装目录已保存');
+      }catch(error){feedback.textContent=error.message||'无法保存安装目录';feedback.hidden=false;}
+      finally{button.disabled=false;}
+    });
+    document.addEventListener('click',event=>{
+      if(!folderPanel.hidden && !event.target.closest?.('#b-folder-panel,.b-folder'))closeFolderPanel();
+    });
+    document.addEventListener('keydown',event=>{
+      if(event.key==='Escape'&&!folderPanel.hidden){closeFolderPanel();event.stopPropagation();}
+    });
+    document.querySelector('#b-browser-start').addEventListener('click',async()=>{
+      const button=document.querySelector('#b-browser-start');
+      const webBackend=backend.value;
+      if(!executorRows.some(row=>row.id===webBackend&&row.replyOnlyExecutor)||button.disabled)return;
+      button.disabled=true;button.classList.add('is-opening');button.setAttribute('aria-busy','true');
+      try{
+        const result=await call('browser-start','',{backend:webBackend});
+        showToast(result.connected?'已在外部浏览器打开':'已打开外部浏览器，请登录后刷新','info');
+        if(result.connected&&backend.value===webBackend)await probeB(webBackend);
+      }catch(err){showToast(err.message||'无法打开外部浏览器','error');}
+      finally{button.disabled=false;button.classList.remove('is-opening');button.removeAttribute('aria-busy');}
+    });
+
+
+    window.addEventListener('beforeunload', () => { void flushModelSave(); });
+
+    if (isLocal) {
+      // 同页粘贴完整链接可能只改变 fragment，hashchange 时整页重载以应用新 key
+      window.addEventListener("hashchange", () => location.reload());
+      call("init").then(show).catch(error => { status.textContent = error.message; });
+    } else if (window.parent === window) {
+      status.textContent = reopenHint;
+    } else {
+      const bootTimer = setTimeout(() => {
+        if (!initialized) status.textContent = "未连接管家。" + reopenHint;
+      }, 7000);
+      window.addEventListener("message", event => {
+        if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
+        const message = event.data;
+        const handler = pending.get(message.id);
+        if (handler) {
+          pending.delete(message.id);
+          handler(message);
+        } else if (message.method === "ui/notifications/tool-result") {
+          clearTimeout(bootTimer);
+          Promise.resolve().then(() => show(payload(message.params))).catch(error => { status.textContent = error.message; });
+        }
+      });
+
+      request("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appInfo: { name: "guanjia-model-picker", version: "__GUANJIA_APP_VERSION__" },
+        appCapabilities: {},
+      }, 7000).then(() => {
+        notify("ui/notifications/initialized");
+        const observer = new ResizeObserver(() => notify("ui/notifications/size-changed", {
+          height: document.documentElement.scrollHeight,
+        }));
+        observer.observe(document.querySelector("main"));
+      }).catch(() => { if (!initialized) status.textContent = "未连接管家。" + reopenHint; });
+    }
+  </script>
+</body>
+</html>

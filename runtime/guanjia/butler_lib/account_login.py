@@ -1,0 +1,411 @@
+"""Coordinate browser authorization launched and verified by CLI adapters."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import SplitResult, urlsplit
+
+from . import accounts
+from .runtime_config import data_dir
+from .storage import file_lock, write_json
+
+_PROFILE_FIELDS = frozenset({
+    "nativeProfile", "loginConfirmed", "identityDigest", "identityLabel", "nickname",
+    "uid", "configSrc", "authSource", "nativeProvider", "nativeModel", "nativeAuthFamily",
+})
+_LOGIN_ERRORS = {
+    "incompatible_version": "当前版本的登录配置无法识别",
+    "link_unavailable": "未能生成授权链接",
+    "authorization_denied": "厂商未完成授权",
+    "authorization_failed": "厂商授权回执无法取得或核验",
+    "identity_unverified": "无法确认 CLI 账号身份",
+    "profile_save_failed": "授权完成，CLI 账号档案保存失败",
+    "pool_save_failed": "授权已核验，账号池写入失败",
+    "launch_failed": "无法启动厂商登录流程",
+    "expired": "授权已超时",
+}
+_FAILURE_PREFIX = "GUANJIA_LOGIN_ERROR="
+
+
+class LoginFailure(ValueError):
+    def __init__(self, code: str, message: str | None = None):
+        self.code = code
+        super().__init__(message or _LOGIN_ERRORS[code])
+
+
+def report_failure(code: str) -> None:
+    print(_FAILURE_PREFIX + code, flush=True)
+
+
+def reported_failure(output: str) -> LoginFailure | None:
+    for line in reversed(output.splitlines()):
+        code = line.strip().removeprefix(_FAILURE_PREFIX)
+        if line.strip().startswith(_FAILURE_PREFIX) and code in _LOGIN_ERRORS:
+            return LoginFailure(code)
+    return None
+
+
+@dataclass(frozen=True)
+class BrowserLogin:
+    launch: Callable[[Path], tuple[list[str], dict]]
+    accept_url: Callable[[SplitResult], bool]
+    confirm: Callable[[Path, str], dict | None]
+    verify_profile_on_exit: bool = False
+    failure_message: Callable[[str], LoginFailure | None] | None = None
+
+    def link_from(self, line: str) -> str | None:
+        for candidate in re.findall(r"https://[^\s<>\x1b]+", line):
+            try:
+                parsed = urlsplit(candidate)
+            except ValueError:
+                continue
+            if parsed.scheme == "https" and self.accept_url(parsed):
+                return candidate
+        return None
+
+    def verify(self, directory: Path, output: str, exit_code: int, had_link: bool) -> dict:
+        if self.verify_profile_on_exit or (exit_code == 0 and had_link):
+            if entry := self.confirm(directory, output):
+                if isinstance(entry, dict) and entry.get("identityDigest"):
+                    return entry
+        if self.failure_message and (failure := self.failure_message(output)):
+            raise failure
+        if exit_code == 0 and (self.verify_profile_on_exit or had_link):
+            raise LoginFailure("identity_unverified")
+        raise LoginFailure("authorization_failed" if had_link else "link_unavailable")
+
+
+class LoginNotFound(ValueError):
+    pass
+
+
+def profile_directory(backend: str, reference: str) -> Path:
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", backend) or not re.fullmatch(r"[a-f0-9]{32}", reference):
+        raise ValueError("账号配置引用无效")
+    root = (data_dir() / "native-accounts").resolve()
+    path = root / backend / reference
+    if path.resolve() != path:
+        raise ValueError("账号目录不能指向其他位置")
+    return path
+
+
+def _enrollment_path(reference: str) -> Path:
+    return data_dir() / "login-enrollments" / (reference + ".json")
+
+
+def _clean_profile(backend: str, reference: str, directory: Path) -> None:
+    try:
+        if directory != profile_directory(backend, reference) or not directory.is_dir():
+            return
+        shutil.rmtree(directory)
+    except (OSError, ValueError):
+        pass
+
+
+def _kill_process_tree(process) -> None:
+    """强杀整个子进程树并 wait 回收，确保 .bin 句柄释放后再清理档案目录。
+
+    Windows 下 terminate() 只杀主进程，CLI 派生的子进程仍占用 native-accounts
+    里的 .bin，导致 rmtree 失败留下锁定孤儿目录。
+    """
+    try:
+        alive = process.poll() is None
+    except OSError:
+        alive = False
+    if alive:
+        killed = False
+        if os.name == "nt":
+            try:
+                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=10, check=False,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                killed = True
+            except OSError:
+                pass
+        if not killed:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=10)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    except OSError:
+        pass
+
+
+def _abandon_profile(backend: str, directory: Path, process) -> None:
+    """取消/失败收尾唯一入口：先杀树释放 .bin 句柄，再幂等删除档案目录。"""
+    _kill_process_tree(process)
+    _clean_profile(backend, directory.name, directory)
+
+
+def recoverable(scope, reference=None):
+    if reference is not None and not re.fullmatch(r"[a-f0-9]{32}", reference):
+        return None
+    paths = [_enrollment_path(reference)] if reference else list(
+        _enrollment_path("").parent.glob("*.json"))
+    for path in reversed(sorted(paths)):
+        if not re.fullmatch(r"[a-f0-9]{32}", path.stem):
+            continue
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if record["scope"] == scope and record["entry"]["nativeProfile"] == path.stem:
+                if profile_directory(record["backend"], path.stem).is_dir():
+                    return path.stem, record
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return None
+
+
+class LoginJobs:
+    def __init__(self, defaults_for=None):
+        self._jobs = {}
+        self._lock = threading.Lock()
+        self._defaults_for = defaults_for
+
+    def _restore(self, scope, reference=None):
+        if not self._defaults_for or not (saved := recoverable(scope, reference)):
+            return None
+        reference, record = saved
+        if existing := self._jobs.get(reference):
+            return reference, existing
+        backend, entry = record["backend"], record["entry"]
+        try:
+            defaults = self._defaults_for(backend)
+        except (KeyError, ValueError):
+            return None
+        job = {"scope": scope, "backend": backend, "state": "save_failed",
+               "phase": "saving", "errorCode": "pool_save_failed",
+               "error": "授权已核验，等待保存", "retainUntil": time.monotonic() + 600,
+               "verified": (defaults, entry)}
+        if provider := record.get("provider"):
+            job["provider"] = provider
+        try:
+            if self._already_saved(backend, defaults, reference):
+                job.update(state="connected", phase="complete", account=reference)
+                job.pop("verified")
+                job.pop("error")
+                job.pop("errorCode")
+        except (OSError, ValueError):
+            pass
+        self._jobs[reference] = job
+        return reference, job
+
+    def start(self, backend, login, defaults, nickname, *, scope=None, provider=None):
+        with self._lock:
+            self._jobs = {key: value for key, value in self._jobs.items()
+                          if value["state"] == "pending" or value["retainUntil"] > time.monotonic()}
+            for reference, job in self._jobs.items():
+                if job["state"] != "pending":
+                    continue
+                if job["scope"] == scope:
+                    if job["backend"] == backend and job.get("provider") == provider:
+                        return self._public(reference, job)
+                    raise ValueError("本面板已有登录请求，请先完成或取消")
+                if job["backend"] == backend:
+                    raise ValueError("此脚手架正在另一个面板登录")
+            if restored := self._restore(scope):
+                reference, job = restored
+                if not job.get("acknowledged"):
+                    if job["backend"] == backend and job.get("provider") in (None, provider):
+                        return self._public(reference, job)
+                    raise ValueError("请先完成或取消此面板的上一次授权")
+            reference = uuid.uuid4().hex
+            directory = profile_directory(backend, reference)
+            directory.mkdir(parents=True, exist_ok=False)
+            job = {"backend": backend, "scope": scope, "directory": directory,
+                   **({"provider": provider} if provider else {})}
+            try:
+                command, env = login.launch(directory)
+                process = subprocess.Popen(command, cwd=directory, env=env,
+                                           stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, ValueError):
+                _clean_profile(backend, reference, directory)
+                failure = LoginFailure("launch_failed")
+                job.update(state="failed", phase="starting", errorCode=failure.code, error=str(failure),
+                           retainUntil=time.monotonic() + 600)
+                self._jobs[reference] = job
+                return self._public(reference, job)
+            job.update(state="pending", phase="starting", process=process,
+                       expiresAt=int((time.time() + 600) * 1000))
+            self._jobs[reference] = job
+        threading.Thread(target=self._watch, args=(reference, job, login, defaults, nickname, directory),
+                         daemon=True).start()
+        return self.status(reference, scope=scope)
+
+    @staticmethod
+    def _public(reference, job):
+        value = {"id": reference, **{key: job[key] for key in (
+            "backend", "provider", "state", "phase", "loginUrl", "expiresAt", "account", "error", "errorCode") if key in job}}
+        return value
+
+    def _watch(self, reference, job, login, defaults, nickname, directory):
+        process = job["process"]
+        timer = threading.Timer(600, self._abort, args=(job, "expired"))
+        timer.daemon = True
+        timer.start()
+        try:
+            output = deque(maxlen=100)
+            with process.stdout:
+                for line in process.stdout:
+                    output.append(line[:8192])
+                    if candidate := login.link_from(line[:8192]):
+                        with self._lock:
+                            if job["state"] == "pending":
+                                job.setdefault("loginUrl", candidate)
+                                job["phase"] = "awaiting_authorization"
+            exit_code = process.wait()
+            with self._lock:
+                if job["state"] != "pending":
+                    return
+                had_link = bool(job.pop("loginUrl", None))
+                if login.verify_profile_on_exit or exit_code == 0 and had_link:
+                    job["phase"] = "verifying"
+            entry = login.verify(directory, "".join(output), exit_code, had_link)
+            with self._lock:
+                if job["state"] != "pending":
+                    return
+                job["phase"] = "saving"
+                entry = {key: value for key, value in entry.items() if key in _PROFILE_FIELDS}
+                entry.update(nativeProfile=reference, loginConfirmed=True,
+                             nickname=nickname or entry.get("identityLabel") or f"网页登录 · {reference[:8]}")
+                job["verified"] = (defaults, entry)
+                self._save(reference, job)
+                job["retainUntil"] = time.monotonic() + 600
+        except LoginFailure as exc:
+            self._abort(job, "expired" if exc.code == "expired" else "failed", failure=exc)
+        except (OSError, ValueError, KeyError, TypeError):
+            self._abort(job, "failed", failure=LoginFailure("identity_unverified"))
+        finally:
+            timer.cancel()
+            if job["state"] not in ("connected", "save_failed"):
+                _abandon_profile(job["backend"], directory, process)
+
+    @staticmethod
+    def _already_saved(backend, defaults, reference):
+        return any(row["account"] == reference and row.get("nativeProfile") == reference
+                   for row in accounts.load_pool(backend, defaults, include_disabled=True))
+
+    def _save(self, reference, job):
+        defaults, entry = job["verified"]
+        try:
+            with file_lock(_enrollment_path(reference).with_suffix(".lock")):
+                record = {key: job[key] for key in ("scope", "backend", "provider") if key in job}
+                write_json(_enrollment_path(reference), {**record, "entry": entry})
+                if not self._already_saved(job["backend"], defaults, reference):
+                    accounts.save_account(job["backend"], defaults, reference, entry, add=True)
+        except accounts.AccountAlreadyConnected:
+            job["state"] = "duplicate"
+            job.pop("verified")
+            try:
+                _enrollment_path(reference).unlink(missing_ok=True)
+            except OSError:
+                pass
+        except (OSError, ValueError):
+            failure = LoginFailure("pool_save_failed")
+            job.update(state="save_failed", phase="saving", error=str(failure), errorCode=failure.code)
+        else:
+            job.update(state="connected", phase="complete", account=reference)
+            job.pop("error", None)
+            job.pop("errorCode", None)
+            job.pop("verified")
+
+    def retry_save(self, reference, *, scope=None):
+        with self._lock:
+            restored = self._restore(scope, reference)
+            job = self._jobs.get(reference) or (restored[1] if restored else None)
+            if not job or job["scope"] != scope:
+                raise LoginNotFound("找不到此登录请求")
+            if job["state"] not in ("save_failed", "connected"):
+                raise ValueError("找不到待保存的账号")
+            if job["state"] == "save_failed":
+                self._save(reference, job)
+                job["retainUntil"] = time.monotonic() + 600
+                if job["state"] == "duplicate":
+                    _clean_profile(job["backend"], reference, profile_directory(job["backend"], reference))
+            return self._public(reference, job)
+
+    def _abort(self, job, state, *, failure=None):
+        with self._lock:
+            if job["state"] != "pending":
+                return
+            job["state"] = state
+            if failure:
+                job.update(error=str(failure), errorCode=failure.code)
+            job["retainUntil"] = time.monotonic() + 600
+            job.pop("loginUrl", None)
+            process = job["process"]
+            directory = job.get("directory")
+        if directory is None:
+            # 非 start 建档的 job 没有目录，只收进程。
+            _kill_process_tree(process)
+        else:
+            _abandon_profile(job["backend"], directory, process)
+
+    def active(self, scope):
+        with self._lock:
+            for reference, job in reversed(self._jobs.items()):
+                if job["scope"] == scope and (job["state"] == "pending"
+                        or (not job.get("acknowledged") and job["retainUntil"] > time.monotonic())):
+                    return self._public(reference, job)
+            if restored := self._restore(scope):
+                reference, job = restored
+                if not job.get("acknowledged"):
+                    return self._public(reference, job)
+        return None
+
+    def acknowledge(self, reference, *, scope=None):
+        with self._lock:
+            restored = self._restore(scope, reference)
+            job = self._jobs.get(reference) or (restored[1] if restored else None)
+            if not job or job["scope"] != scope or job["state"] == "pending":
+                raise ValueError("找不到已结束的登录请求")
+            if job["state"] != "save_failed":
+                _enrollment_path(reference).unlink(missing_ok=True)
+            job["acknowledged"] = True
+        return {"acknowledged": True}
+
+    def idle(self):
+        with self._lock:
+            return all(job["state"] != "pending" and job["retainUntil"] < time.monotonic()
+                       for job in self._jobs.values())
+
+    def status(self, reference, *, cancel=False, scope=None):
+        with self._lock:
+            restored = self._restore(scope, reference)
+            job = self._jobs.get(reference) or (restored[1] if restored else None)
+        if job is None or job["scope"] != scope:
+            raise LoginNotFound("找不到此登录请求")
+        if cancel:
+            self._abort(job, "cancelled")
+        with self._lock:
+            return self._public(reference, job)
+
+    def close(self):
+        with self._lock:
+            jobs = list(self._jobs.values())
+        for job in jobs:
+            self._abort(job, "cancelled")
