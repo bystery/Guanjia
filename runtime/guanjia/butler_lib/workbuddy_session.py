@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 from .backend_runtime import NO_WINDOW, redact, same_path
-from .dispatch_contract import model_config_fact
+from .dispatch_contract import RATE_LIMITED, model_config_fact
 from .storage import write_json
 from .workbuddy_account import identity, token_from_config
 from . import workbuddy_context
@@ -451,8 +451,10 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     structured = next((item for item in errors if isinstance(item, dict)
                        and item.get("category") == "quota"), None)
     if not accepted and not cancelled and structured:
-        receipt.update(error_code="E_QUOTA_EXHAUSTED", quotaObserved=True,
-                       quotaKind="rate_limit" if structured.get("code") in (14003, "14003") else "exhausted",
+        rate_limited = structured.get("code") in (14003, "14003")
+        receipt.update(error_code=RATE_LIMITED if rate_limited else "E_QUOTA_EXHAUSTED",
+                       quotaObserved=True,
+                       quotaKind="rate_limit" if rate_limited else "exhausted",
                        providerErrorCode=structured.get("code"),
                        error=redact(structured.get("message") or "执行者返回结构化额度拒绝"))
         for key in ("retryAt", "retryAfterSeconds"):

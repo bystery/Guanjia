@@ -38,6 +38,18 @@
    执行者、切换账号或权限档。
 3. 对话中直接交办任务；派发回执带完成监视命令，挂后台即可在完成时唤醒主对话。
 
+## v1.1 Web 配置台
+
+- 固定地址 `http://127.0.0.1:18765/`：对话激活插件后可直接打开；也可脱机独立启动
+  `python -m butler_lib.picker_http`——注意须在 `runtime/guanjia` 目录下执行
+  （在仓库根目录等其他位置运行会报 `ModuleNotFoundError: No module named 'butler_lib'`；
+  端口可用环境变量 `GUANJIA_PICKER_PORT` 覆盖）。
+- 用法：先在面板登录账号、勾选各脚手架的模型顺序，然后设置 全局最大并发 MAX
+  （1~100，默认 10）/ 单账号并发 X（默认 2）/ 防风控开关。
+- 配好后主对话直接 `guanjia_dispatch` / `guanjia_workflow` 派单即可，无需再选
+  模型/脚手架/账号。
+- `deepseek_web` / `gemini_web` 为网页直连旁路，不进入队列调度。
+
 ## 行为要点
 
 - 账号均摊：多账号按（在飞数、额度风险、轮转游标）排序选号；派发前按额度

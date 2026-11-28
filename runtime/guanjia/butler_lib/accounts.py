@@ -39,6 +39,11 @@ def _ledger_path() -> Path:
     return data_dir() / "account-ledger.json"
 
 
+def _pool_key(backend: str) -> str:
+    """账号池规范键：产品名（去 _cli 后缀），与统一队列/面板写路径同口径。"""
+    return str(backend).removesuffix("_cli")
+
+
 def _read_pools() -> dict:
     try:
         state = json.loads(_pool_path().read_text(encoding="utf-8-sig"))
@@ -46,6 +51,13 @@ def _read_pools() -> dict:
         return {}
     if not isinstance(state, dict):
         raise ValueError("账号池必须是 JSON 对象")
+    # 池键归一（读侧迁移）：历史数据曾以 *_cli 形态写池（如 codex_cli），而统一
+    # 队列/面板按产品名读池——产品键缺失时把别名键原地迁移为产品键（写路径随后
+    # 持久化归一结果）；产品键已在则以产品键为准，别名键弃用不合并（防重复账号）。
+    for key in [k for k in state if isinstance(k, str) and k.endswith("_cli")]:
+        product = key.removesuffix("_cli")
+        if product and product not in state:
+            state[product] = state.pop(key)
     return state
 
 
@@ -88,7 +100,8 @@ def _normalize_entry(backend: str, entry: dict) -> dict:
 def _pool_entries(state: dict, backend: str, defaults: list | None) -> list:
     # 回填必须用调用方提供的 default_pool()；native_accounts_only 后端该方法返回
     # []（主控契约），此处绝不自行伪造 {"account": "default"} 默认主机通道。
-    items = state.get(backend, defaults if defaults is not None else [])
+    canonical = _pool_key(backend)
+    items = state.get(canonical, defaults if defaults is not None else [])
     if not isinstance(items, list):
         raise ValueError(f"{backend} 的账号池必须是列表")
     entries = []
@@ -101,7 +114,7 @@ def _pool_entries(state: dict, backend: str, defaults: list | None) -> list:
         if "enabled" in entry and type(entry["enabled"]) is not bool:
             raise ValueError(f"{backend} 的账号启用状态必须为布尔值")
         names.add(name)
-        entries.append(_normalize_entry(backend, dict(entry)))
+        entries.append(_normalize_entry(canonical, dict(entry)))
     return entries
 
 
@@ -137,7 +150,7 @@ def save_account(backend: str, defaults: list, account: str, changes: dict, *, a
             entry.update(changes)
         else:
             raise ValueError("账号不存在")
-        state[backend] = pool
+        state[_pool_key(backend)] = pool
         write_json(path, state)
 
 
@@ -149,7 +162,7 @@ def remove_account(backend: str, defaults: list, account: str) -> None:
         entry = next((row for row in pool if row["account"] == account), None)
         if not entry or entry.get("enabled") is not False:
             raise ValueError("请先停用该账号，再从账号池移除")
-        state[backend] = [row for row in pool if row is not entry]
+        state[_pool_key(backend)] = [row for row in pool if row is not entry]
         write_json(path, state)
 
 

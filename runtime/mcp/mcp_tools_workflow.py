@@ -23,6 +23,7 @@ import routes
 from butler_lib import dag, session_access
 from butler_lib.backends import get_backend
 from butler_lib.dag import Dag, normalize_plan
+from butler_lib.dispatch_queue import DIRECT_WEB_BACKENDS as _WEB_DIRECT_BACKENDS
 from butler_lib.path_security import realpath as _realpath, within as _within
 from butler_lib.storage import STATE_FILENAME, file_lock
 from butler_lib.tool_errors import ToolError as _ToolError
@@ -86,20 +87,37 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
             return {"ok": False, "error": "E_BAD_PLAN",
                     "detail": "taskId 不合法（须为 1-64 位字母/数字/下划线/连字符）: %r"
                               % (t.get("id"),)}
-        backend = routes.backend_name(t.get("backend"))
-        if backend is None:
-            return {"ok": False, "error": "E_UNKNOWN_BACKEND", "detail": t.get("backend")}
-        if error := routes.validate_options(t, backend):
-            return {"ok": False, "error": error, "detail": t.get("id")}
+        raw_backend = t.get("backend")
+        if raw_backend is not None and not isinstance(raw_backend, str):
+            return {"ok": False, "error": "E_BAD_BACKEND",
+                    "detail": "task[%s].backend 必须是字符串；省略即由统一队列自动分配"
+                              % t.get("id")}
+        backend = (routes.backend_name(raw_backend)
+                   if isinstance(raw_backend, str) and raw_backend.strip() else None)
+        if backend is not None and backend not in _WEB_DIRECT_BACKENDS:
+          # 显式点名 CLI 执行者是旧契约的残留意图，必须可见地拒绝并指引回队列，
+          # 绝不静默丢弃 backend 转队列（任务级显式意图要如实反馈，点名哪个任务）。
+            return {"ok": False, "error": "E_BACKEND_QUEUE_HINT",
+                    "detail": ("task[%s] 显式指定了 CLI 执行者 %s：省略 backend 即由统一队列"
+                               "自动分配执行者与账号（仅网页咨询显式传 deepseek_web / gemini_web）"
+                               % (t.get("id"), raw_backend))}
         managed = t.get("managedSession", False)
         if type(managed) is not bool:
             return {"ok": False, "error": "E_BAD_MANAGED_MODE", "detail": t.get("id")}
-        if managed or t.get("expectedReply") is not None:
-            adapter = get_backend(backend)
-            if (not adapter.managed_run or t.get("fallbackBackend") or t.get("fallback_backends")
-                    or t.get("effort") not in (None, "product_default", *adapter.managed_efforts)):
-                return {"ok": False, "error": "E_MANAGED_OPTIONS", "detail": t.get("id")}
-        t["backend"] = backend
+        if backend is None:
+          # 队列任务：执行者未定——validate_options/适配器能力校验移交 runner 出槽
+          # 后（routes.execute 复核全量契约）；backend 键从任务中移除，runner 以
+          # "无 backend" 识别队列订单（交付闸照常适用，统一队列只调度 CLI）。
+            t.pop("backend", None)
+        else:
+            if error := routes.validate_options(t, backend):
+                return {"ok": False, "error": error, "detail": t.get("id")}
+            if managed or t.get("expectedReply") is not None:
+                adapter = get_backend(backend)
+                if (not adapter.managed_run or t.get("fallbackBackend") or t.get("fallback_backends")
+                        or t.get("effort") not in (None, "product_default", *adapter.managed_efforts)):
+                    return {"ok": False, "error": "E_MANAGED_OPTIONS", "detail": t.get("id")}
+            t["backend"] = backend
         t_cwd = str(t.get("cwd") or "").strip()
   # 生效 cwd：task 自带 cwd 优先（相对则以顶层真实 cwd 为基准），否则顶层
         eff_raw = routes.anchor_path(t_cwd, top_real) if t_cwd else top_real
@@ -132,14 +150,18 @@ def _expected_deliverables_violations(plan: dict) -> list[str]:
     直接给 expectedArtifacts 亦可）。判定口径与 runner build_task_order 的
     运行时最后防线共用同一个 task_missing_deliverable——把"提交成功、
     运行期 40ms 炸 E_NO_EXPECTED_ARTIFACTS"提前到提交即拒，拒单不建 stateDir。
-    前置条件：plan 已过 normalize_plan + _prepare_workflow_plan（backend 已是
-    规范名，未知执行者/空 goal 由 E_UNKNOWN_BACKEND / E_EMPTY_GOAL 前置把关，
-    此处不重复判定）。返回违规任务 id 列表（空 = 通过）。"""
+    前置条件：plan 已过 normalize_plan + _prepare_workflow_plan（队列任务无
+    backend 键，按 CLI 执行者对待——统一队列只调度 CLI 脚手架，交付闸照常适用；
+    显式 CLI 执行者已由 E_BACKEND_QUEUE_HINT 前置拒绝，此处不重复判定）。
+    返回违规任务 id 列表（空 = 通过）。"""
     from butler_lib.mcp_workflow_runner import task_missing_deliverable
-    return [str(t.get("id")) for t in plan["tasks"]
-            if not get_backend(t["backend"]).reply_only
-            and str(t.get("goal") or "").strip()
-            and task_missing_deliverable(t)]
+    violations = []
+    for t in plan["tasks"]:
+        backend = t.get("backend")
+        reply_only = bool(backend) and get_backend(backend).reply_only
+        if not reply_only and str(t.get("goal") or "").strip() and task_missing_deliverable(t):
+            violations.append(str(t.get("id")))
+    return violations
 
 
 def _validate_resume_plan_paths(plan: dict, roots: list) -> str | None:
@@ -425,10 +447,14 @@ def _tool_workflow_resume(args: dict) -> dict:
         if not isinstance(task, dict):
             return {"accepted": False, "error": "E_BACKEND_ARCHIVED_OR_UNKNOWN",
                     "detail": "plan.tasks 条目必须是 object", "isError": True}
-        if routes.backend_name(task.get("backend")) is None:
+        raw_backend = task.get("backend")
+        if isinstance(raw_backend, str) and raw_backend.strip() \
+                and routes.backend_name(raw_backend) is None:
+          # 显式 backend 不在当前支持列表：历史计划照旧如实拒绝（不猜测改派）。
+          # 无 backend 的队列任务合法（Module C），续跑出槽时由队列分配执行者。
             return {"accepted": False, "error": "E_BACKEND_ARCHIVED_OR_UNKNOWN",
                     "detail": "task[%s] 的执行者不在当前支持列表: %s"
-                              % (task.get("id"), task.get("backend")), "isError": True}
+                              % (task.get("id"), raw_backend), "isError": True}
         _check_workflow_task_access(task)
     if srv.WORKFLOW_RUNNER_PY is None:
         return _workflow_runner_missing()

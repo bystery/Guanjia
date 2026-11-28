@@ -22,7 +22,7 @@ from .account_login import BrowserLogin, LoginFailure, profile_directory
 from .dispatch_contract import AccountBinding, DispatchReceipt, ExecutionProfile
 from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, ModelDiscovery, NODE, NO_WINDOW,
                               attach_facts, merge_attachments, run_driver, same_path)
-from .dispatch_contract import (NOT_SENT, QUOTA_EXHAUSTED, UNKNOWN, derive_facts,
+from .dispatch_contract import (NOT_SENT, QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN, derive_facts,
                                 merge_config_facts, model_config_fact, normalize_model_id,
                                 not_sent_refusal)
 from .zcode_guard import guarded_run_driver
@@ -379,7 +379,8 @@ def _quota_receipt(result: dict) -> dict:
     exhausted, limited = bool(codes & _QUOTA_CODES), bool(codes & _RATE_CODES)
     if not exhausted and not limited:
         return result
-    return {**result, "error_code": QUOTA_EXHAUSTED, "quotaObserved": True,
+    return {**result, "quotaObserved": True,
+            "error_code": QUOTA_EXHAUSTED if exhausted else RATE_LIMITED,
             "quotaKind": "exhausted" if exhausted else "rate_limit",
             "dispatchState": NOT_SENT if result.get("requestAccepted") is False else UNKNOWN}
 

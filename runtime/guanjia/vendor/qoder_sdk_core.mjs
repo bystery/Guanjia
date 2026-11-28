@@ -1,9 +1,10 @@
 // qoder_sdk_core.mjs — Qoder SDK NDJSON control-protocol execution core (single copy).
 //
-// Shared by the two product adapters qoder_sdk_qodercn.mjs / qoder_sdk_workcn.mjs.
-// Product differences (CLI launch shape, credential store, SDK version env) live in
-// the adapters via a small profile + two spawn seams; execution/session/protocol
-// logic is maintained ONLY here.
+// Shared by the product adapters qoder_sdk_qodercn.mjs / qoder_sdk_workcn.mjs /
+// qoder_sdk_qoder.mjs. Product differences (CLI launch shape, credential store,
+// SDK version env, openapi base, language) live in the adapters via a small
+// profile + two spawn seams; execution/session/protocol logic is maintained
+// ONLY here.
 //
 // SDK mode (NOT -p, NOT --serve):
 //   spawn <CLI> --print --output-format stream-json --input-format stream-json
@@ -64,11 +65,15 @@ import { StringDecoder } from 'string_decoder';
 const DEFAULT_MODEL = 'qfmodel'; // UNVERIFIED price class: unknown
 
 // Refresh expired device token via Qoder openapi (native fetch: refresh_token
-// never lands in a temp file or shell command line).
-async function refreshQoderToken(refreshToken) {
+// never lands in a temp file or shell command line). apiBase comes from the
+// product adapter profile; absence keeps the historical CN default so existing
+// profiles behave byte-identically.
+const DEFAULT_API_BASE = 'https://openapi.qoder.com.cn';
+
+async function refreshQoderToken(refreshToken, apiBase) {
   let text;
   try {
-    const resp = await fetch('https://openapi.qoder.com.cn/api/v1/deviceToken/refresh', {
+    const resp = await fetch(`${apiBase || DEFAULT_API_BASE}/api/v1/deviceToken/refresh`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refresh_token: refreshToken }),
@@ -89,8 +94,10 @@ async function refreshQoderToken(refreshToken) {
 }
 
 export class QoderSDKCore {
-  // profile: { defaultCli, authProfile, identityLabel, sdkVersion } — supplied by
-  // the product adapter; everything else below is product-independent.
+  // profile: { defaultCli, authProfile, identityLabel, sdkVersion, apiBase,
+  // language } — supplied by the product adapter; everything else below is
+  // product-independent. apiBase: openapi origin for deviceToken refresh
+  // (default CN); language: QODER_AGENT_SDK_LANGUAGE value (default zh-CN).
   constructor(config, profile) {
     this._profile = profile;
     this.cliPath = config.cliPath || profile.defaultCli;
@@ -170,7 +177,7 @@ export class QoderSDKCore {
   }
 
   _refreshDeviceToken(refreshToken) {
-    return refreshQoderToken(refreshToken);
+    return refreshQoderToken(refreshToken, this._profile.apiBase);
   }
 
   async start() {
@@ -233,7 +240,7 @@ export class QoderSDKCore {
         ...(this.configDir ? {QODERCN_CONFIG_DIR: this.configDir, QODER_CONFIG_DIR: this.configDir} : {}),
         ...(this._nativeProfile ? {} : {QODER_AGENT_SDK_ENTRYPOINT: 'sdk-ts'}),
         QODER_AGENT_SDK_VERSION: this._profile.sdkVersion,
-        QODER_AGENT_SDK_LANGUAGE: 'zh-CN',
+        QODER_AGENT_SDK_LANGUAGE: this._profile.language || 'zh-CN',
         ...(this._payloadFile ? {QODER_SDK_AUTH_PAYLOAD_FILE: this._payloadFile} : {}),
       },
       stdio: ['pipe', 'pipe', 'pipe'],

@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="google" content="notranslate">
+  <meta name="application-name" content="guanjia-model-picker">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>管家 · 执行者与会话设置</title>
   <!-- UI adapted from dengyie/zcode2api frontend (AGPL-3.0); modified 2026-11-07. -->
@@ -296,6 +297,14 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
 .b-sidebar{overflow:visible;max-height:none}.b-folder-panel{position:fixed;left:12px;top:12px;max-width:calc(100vw - 24px);z-index:1200}
 @media(max-width:530px){.b-sidebar{max-height:none;overflow:visible}.b-folder-panel{position:fixed}}
 
+/* v1.1 队列配置：全局并发入口、单账号并发/防风控、网页直连徽标。 */
+.b-queue-max{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--ink-mute);white-space:nowrap}
+.b-queue-max .input{width:64px;height:28px;padding:0 6px;text-align:center}
+.b-dot.warn{background:var(--amber)}
+.b-exec .badge{flex:none}
+#b-queue-settings{display:grid;gap:10px}
+#b-max-account-in-flight{max-width:120px}
+
   </style>
 </head>
 <body>
@@ -306,7 +315,7 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
     </div>
   </header>
   <main class="admin-main">
-    <div class="b-pagehead"><h1 class="page-title" id="page-title">连接与账号</h1></div>
+    <div class="b-pagehead"><h1 class="page-title" id="page-title">连接与账号</h1><label class="b-queue-max" id="b-max-concurrency-wrap" hidden><span>全局最大并发 MAX</span><input id="b-max-concurrency" class="input" type="number" min="1" max="100" step="1" aria-label="全局最大并发 MAX"></label></div>
     <div id="page-heading" hidden><select id="backend" class="input" aria-label="当前执行者"><option value="">请选择</option></select><span id="executor-state" hidden></span></div>
     <p id="status" class="quiet" role="status"></p><div id="state" hidden></div>
     <a id="open-local" hidden></a>
@@ -369,6 +378,14 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
               <ol id="model-order" class="model-order" aria-label="配置模型顺序"></ol>
               <div class="settings-row checks b-obsolete" hidden><label><input id="enabled" type="checkbox">启用</label><label><input id="global-default" type="checkbox">默认脚手架</label></div>
               <div id="executor-permissions" class="settings-row" hidden><label for="executor-access">权限</label><select id="executor-access" class="input"></select></div>
+              <div id="b-queue-settings" class="b-inline-model-options" hidden>
+                <div class="b-inline-fields">
+                  <label for="b-max-account-in-flight">单账号并发数</label>
+                  <input id="b-max-account-in-flight" class="input" type="number" min="1" step="1" aria-label="单账号并发数">
+                </div>
+                <label class="check" for="b-anti-risk"><input id="b-anti-risk" class="cb" type="checkbox">防风控保护</label>
+                <p id="b-anti-risk-hint" class="quiet" hidden>已启用错峰发车 + 2次→7m→15m→60m→1d 阶梯冷却 + 单槽复探测</p>
+              </div>
               <p id="model-status" class="quiet" role="status"></p>
             </div>
             <button id="refresh" type="button" hidden disabled>刷新目录</button>
@@ -439,7 +456,14 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
     function captureSaveSnapshot(){
       return {backend:backend.value,allowedModels:[...chosenModels],
         modelOptions:Object.fromEntries(chosenModels.filter(id=>modelOptions.has(id)).map(id=>[id,{...modelOptions.get(id)}])),
-        access:executorAccess.value};
+        access:executorAccess.value,queuePatch:captureQueuePatch()};
+    }
+    // 队列草稿只在用户改动过（queueDirty）时进快照：模型顺序调整不连带重写队列配置
+    function captureQueuePatch(){
+      if(!queueDirty||!backend.value)return null;
+      const flight=Number(document.querySelector('#b-max-account-in-flight').value);
+      return {scaffolds:{[backend.value]:{maxAccountInFlight:Number.isInteger(flight)&&flight>=1?flight:2,
+        antiRiskControl:document.querySelector('#b-anti-risk').checked}}};
     }
     function markSaveState(kind,message){
       const el=document.querySelector('#b-save-state');if(!el)return;
@@ -469,6 +493,17 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
             settings=result.settings||settings;
             currentPolicy=result;
             renderModelOrder();
+          }
+          if(snapshot.queuePatch){
+            const saved=await call('queue-config','guanjia_queue_config',{patch:snapshot.queuePatch});
+            const config=saved&&saved.config;
+            if(config){
+              queueMax=Number.isFinite(Number(config.maxConcurrency))?config.maxConcurrency:queueMax;
+              queueScaffolds=(config.scaffolds&&typeof config.scaffolds==='object')?config.scaffolds:queueScaffolds;
+            }
+            queueDirty=false;
+          }
+          if(snapshot.backend===backend.value){
             markSaveState('saved');
           }
         }catch(error){
@@ -534,7 +569,14 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
     const isLocal = location.protocol === "http:" && location.hostname === "127.0.0.1";
     const reopenHint = "请从当前 Qoder 会话重新打开「管家设置」。";
     document.body.classList.toggle("embedded", !isLocal);
-    const localKey = isLocal ? location.hash.slice(1) : "";
+    // 本机面板密钥：占位符必须落在【值位置】——picker_http 按字节把带引号的
+    // 面板密钥占位符替换为 JSON 字符串字面量，所以先以字面量给 window
+    // 属性赋值、再读同一属性（属性名不带引号，字节替换碰不到它）。裸链接
+    // （GET / 注入）下即为真实密钥；嵌入宿主（resources/read 不替换密钥）保留
+    // 字面量，但 isLocal=false 根本不读它。旧 #key 链接仍兼容：注入密钥优先，
+    // hash 回退。
+    window.__GUANJIA_PANEL_KEY__ = "__GUANJIA_PANEL_KEY__";
+    const localKey = isLocal ? (window.__GUANJIA_PANEL_KEY__ || location.hash.slice(1)) : "";
     const pending = new Map();
     let nextId = 0;
     let generation = 0;
@@ -551,6 +593,9 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
     let rowFocus = null;
     let accountEditorFocus = null;
     const refreshing = new Set();
+    // 队列总览缓存（v1.1）：账号行徽标与并发配置的展示源；总览拿不到时按
+    // “今天的样子”渲染（无徽标、控件隐藏），不阻塞面板
+    let queueRows = new Map(), queueScaffolds = {}, queueMax = null, queueDirty = false;
     // 就绪状态是全局唯一事实源：init / session-access / probe 都写这里，三处 UI 同源渲染
     let readinessRows = [];
     let executorRows = [];
@@ -687,6 +732,14 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
       renderReadiness(result.readiness || []);
       setPage("accounts");
       renderSidebar();
+      // 队列状态：init 摘要先即时上屏，随后以 queue-overview 的权威配置为准
+      if (result.queue && Number.isFinite(Number(result.queue.maxConcurrency))) {
+        queueMax = result.queue.maxConcurrency;
+        paintQueueMaxInput();
+      } else if (result.queueUnavailable && !status.textContent) {
+        status.textContent = result.queueUnavailable;
+      }
+      void refreshQueueOverview();
       if (loginJob) {
         loginControls.hidden = false;
         loginTitle.textContent = names[loginJob.backend] || loginJob.backend;
@@ -1105,6 +1158,27 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
       chosenModels = [...new Set([...initial, ...(allowed || [])])];
       modelOptions = new Map(Object.entries(preferences.modelOptions || {}));
       renderModelOrder();
+      paintQueueControls();
+    }
+
+    // 单账号并发/防风控的展示值取自队列配置（queue-config 的 scaffolds 行）；
+    // executor_policy 里的 maxAccountInFlight 只是镜像，不作为展示源
+    function paintQueueControls(){
+      const row=(typeof executorRows==='object'&&executorRows?executorRows.find(r=>r.id===backend.value):null)||{};
+      const scaffold=(typeof queueScaffolds==='object'&&queueScaffolds?queueScaffolds[backend.value]:null)||{};
+      document.querySelector('#b-queue-settings').hidden=queueMax==null||row.replyOnlyExecutor===true;
+      document.querySelector('#b-max-account-in-flight').value=Number(scaffold.maxAccountInFlight)>=1?scaffold.maxAccountInFlight:2;
+      const anti=document.querySelector('#b-anti-risk');
+      anti.checked=scaffold.antiRiskControl===true;
+      document.querySelector('#b-anti-risk-hint').hidden=!anti.checked;
+      queueDirty=false;
+    }
+
+    function paintQueueMaxInput(){
+      const wrap=document.querySelector('#b-max-concurrency-wrap');
+      const input=document.querySelector('#b-max-concurrency');
+      wrap.hidden=queueMax==null;
+      if(queueMax!=null)input.value=queueMax;
     }
 
     function accountState(account) {
@@ -1154,10 +1228,32 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
       }
       return "额度未知";
     }
+    function fmtQueueClock(seconds){
+      const total=Math.max(0,Math.floor(Number(seconds)||0));
+      return `${Math.floor(total/60)}:${String(total%60).padStart(2,"0")}`;
+    }
+    // 队列总览行 → 账号行徽标；无队列行且未停用的账号（网页账号等）保持今天的
+    // 展示不变。停用判定取池侧 enabled 与队列行的并集并最优先：queue_overview 对
+    // 没有 accountStates 记录的账号默认 status=ACTIVE（dispatch_queue 的
+    // astate.get("status") or "ACTIVE"），停用账号会被误标绿色"队列中"，因此
+    // 池侧 enabled=false 一票否决，先于冷却/试探/队列分支。
+    function queueBadge(row, account){
+      const disabled=account?.enabled===false||(row&&(row.status==="DISABLED"||row.enabled===false));
+      if(!row)return disabled?{label:"停用",badge:"badge-disabled",tone:"",title:"账号已停用",clear:false}:null;
+      const reason=typeof row.cooldownReason==="string"?row.cooldownReason:"";
+      if(disabled)return {label:"停用",badge:"badge-disabled",tone:"",title:reason||"账号已停用",clear:false};
+      if(row.status==="COOLDOWN")return {label:`冷却中 剩余 ${fmtQueueClock(row.cooldownRemainingS)}`,badge:"badge-cooling",tone:"warn",
+        title:reason||"账号冷却中",clear:true};
+      if(row.status==="PROBING")return {label:"恢复试探中",badge:"badge-cooling",tone:"warn",title:reason||"账号恢复试探中",clear:true};
+      return {label:`队列中 ×${Number(row.inFlight)||0}`,badge:"badge-active",tone:"ready",
+        title:reason||"账号在队列中可用",clear:row.lastProbeOk===false};
+    }
     function rowHtml(account) {
       const name=accountName(account),state=accountState(account);
-      const busy=accountBusy || refreshing.has(`${backend.value}:${account.account}`);
-      return `<div class="acct-row b-account-row" data-id="${esc(account.account)}"><div class="b-account-identity"><div class="b-account-name">${esc(name)} <i class="b-dot ${state==='active'?'ready':state==='invalid'?'error':''}" title="${esc(STATUS_LABEL[state]||'待核实')}"></i></div><p class="b-account-quota" title="${backend.value==='gemini_web'?'Gemini 额度尚无可靠来源':esc(quotaText(account.quota))}">${esc(compactQuota(account.quota))}</p></div><div class="b-account-actions"><details class="b-account-menu"><summary class="row-icon-btn" title="编辑账号" aria-label="编辑账号">···</summary><div class="b-account-menu-panel"><button type="button" data-action="edit">编辑</button><button type="button" data-action="toggle">${account.enabled===false?'启用':'停用'}</button>${account.enabled===false?'<button type="button" data-action="remove">移出账号池</button>':''}</div></details></div></div>`;
+      const queue=queueBadge(queueRows.get(`${backend.value}/${account.account}`)||null, account);
+      const dotTone=queue?queue.tone:(state==='active'?'ready':state==='invalid'?'error':'');
+      const dotTitle=queue?queue.title:(STATUS_LABEL[state]||'待核实');
+      return `<div class="acct-row b-account-row" data-id="${esc(account.account)}"><div class="b-account-identity"><div class="b-account-name">${esc(name)} <i class="b-dot ${dotTone}" title="${esc(dotTitle)}"></i>${queue?` <span class="badge ${queue.badge}" title="${esc(queue.title)}">${esc(queue.label)}</span>`:''}</div><p class="b-account-quota" title="${backend.value==='gemini_web'?'Gemini 额度尚无可靠来源':esc(quotaText(account.quota))}">${esc(compactQuota(account.quota))}</p></div><div class="b-account-actions">${queue&&queue.clear?'<button type="button" class="b-minor-btn" data-action="clear-cooldown" title="清零冷却并立即复探">解除冷却并重探</button>':''}<details class="b-account-menu"><summary class="row-icon-btn" title="编辑账号" aria-label="编辑账号">···</summary><div class="b-account-menu-panel"><button type="button" data-action="edit">编辑</button><button type="button" data-action="toggle">${account.enabled===false?'启用':'停用'}</button>${account.enabled===false?'<button type="button" data-action="remove">移出账号池</button>':''}</div></details></div></div>`;
     }
 
     function focusAccountControl(focus) {
@@ -1213,6 +1309,7 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
       if(!account)return;quotaAccount.value=account.account;
       card.querySelector(".b-account-menu")?.removeAttribute("open");
       if(button.dataset.action==="quota")return void queryQuota(account.account);
+      if(button.dataset.action==="clear-cooldown")return void clearCooldown(account);
       if(button.dataset.action==="toggle")return void editAccount({enabled:account.enabled===false});
       if(button.dataset.action==="remove" || button.dataset.action==="edit"){
         accountEditorFocus={backend:backend.value,account:account.account,action:'edit'};showAccountEditor();openDialog(accountDialog);
@@ -1440,6 +1537,42 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
       (line?.querySelector(`button[data-action="${action}"]:enabled`) || line?.querySelector("button:enabled") || model).focus();
     });
     executorAccess.addEventListener('change',scheduleAutoSave);
+    document.querySelector('#b-max-account-in-flight').addEventListener('change',()=>{
+      const input=document.querySelector('#b-max-account-in-flight');
+      const flight=Number(input.value);
+      if(!Number.isInteger(flight)||flight<1){
+        showToast('单账号并发数必须是 ≥1 的整数','error');
+        const saved=(typeof queueScaffolds==='object'&&queueScaffolds?queueScaffolds[backend.value]:null)||{};
+        input.value=Number(saved.maxAccountInFlight)>=1?saved.maxAccountInFlight:2;
+        return;
+      }
+      queueDirty=true;scheduleAutoSave();
+    });
+    document.querySelector('#b-anti-risk').addEventListener('change',()=>{
+      const anti=document.querySelector('#b-anti-risk');
+      document.querySelector('#b-anti-risk-hint').hidden=!anti.checked;
+      queueDirty=true;scheduleAutoSave();
+    });
+    document.querySelector('#b-max-concurrency').addEventListener('change',async()=>{
+      const input=document.querySelector('#b-max-concurrency');
+      const value=Number(input.value);
+      if(!Number.isInteger(value)||value<1||value>100){
+        showToast('全局最大并发 MAX 必须是 1..100 的整数','error');
+        input.value=queueMax!=null?queueMax:'';return;
+      }
+      input.disabled=true;
+      try{
+        const saved=await call('queue-config','guanjia_queue_config',{patch:{maxConcurrency:value}});
+        const config=saved&&saved.config;
+        if(config){
+          queueMax=Number.isFinite(Number(config.maxConcurrency))?config.maxConcurrency:value;
+          queueScaffolds=(config.scaffolds&&typeof config.scaffolds==='object')?config.scaffolds:queueScaffolds;
+        }
+        paintQueueMaxInput();
+        showToast('全局最大并发已保存');
+      }catch(error){showToast(error.message,'error');}
+      finally{input.disabled=false;}
+    });
     saveAccess.addEventListener("click", async () => {
       saveAccess.disabled = true;
       try {
@@ -1708,6 +1841,34 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
         if (product === backend.value) renderAccounts();
       }
     }
+    async function refreshQueueOverview(){
+      try{
+        const result=await call('queue-overview','guanjia_queue_overview',{});
+        queueRows=new Map((Array.isArray(result&&result.accounts)?result.accounts:[]).map(item=>[`${item.backend}/${item.account}`,item]));
+        const config=(result&&typeof result.config==='object'&&result.config)||{};
+        queueMax=Number.isFinite(Number(config.maxConcurrency))?config.maxConcurrency:null;
+        queueScaffolds=(config.scaffolds&&typeof config.scaffolds==='object')?config.scaffolds:{};
+      }catch(error){
+        // 总览拿不到就不显示队列徽标与并发控件（保持既有展示）；用户主动操作
+        // 的失败另有 toast 报错，这里不阻塞面板
+        queueRows=new Map();queueScaffolds={};queueMax=null;
+      }
+      paintQueueMaxInput();
+      renderAccounts();
+    }
+    async function clearCooldown(account){
+      const product=backend.value;
+      if(accountBusy||backend.disabled)return;
+      accountBusy=backend.disabled=true;
+      renderAccounts();
+      try{
+        const result=await call('clear-cooldown','guanjia_queue_clear_cooldown',{backend:product,account:account.account});
+        showToast(result.ok?`复探通过：${result.status||'恢复可用'}`:`复探未通过：${result.reason||result.status||'账号仍在冷却'}`,
+          result.ok?"success":"error");
+        await refreshQueueOverview();
+      }catch(error){showToast(error.message,"error");}
+      finally{accountBusy=backend.disabled=false;renderAccounts();}
+    }
     saveAccountPreferences.addEventListener("click", async () => {
       if (backend.disabled) return;
       const product = backend.value;
@@ -1764,7 +1925,7 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
       for(const row of executorRows){
         const id=row.id,web=Boolean(row.replyOnlyExecutor),ready=probed.has(id)&&readinessRows.some(r=>r.id===id&&r.state==='ready');
         const current=selection.backend===id;const allowed=accessState.allowed==null||accessState.allowed.includes(id);
-        groups[web?'web':'cli'].push(`<div class="b-exec ${id===backend.value?'active':''}" data-id="${esc(id)}"><button class="b-exec-view" data-action="view" data-id="${esc(id)}">${esc(names[id]||id)} <i class="b-dot ${ready?'ready':''}" title="${ready?'就绪':'未连接'}"></i></button>${web?'<span class="b-star-space"></span>':`<button class="b-star ${current?'chosen':''}" data-action="default" data-id="${esc(id)}" title="设为默认执行者" aria-pressed="${current}"><svg viewBox="0 0 24 24"><path d="M12 3.7l2.65 5.37 5.93.86-4.29 4.18 1.01 5.9L12 17.22l-5.3 2.79 1.01-5.9-4.29-4.18 5.93-.86z"/></svg></button>`}<button type="button" class="b-folder" data-action="folder" data-id="${esc(id)}" aria-label="${esc(names[id]||id)} 安装目录" title="安装目录"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 6h7l2 2h9v11H3z"/></svg></button><input type="checkbox" class="b-allowed" data-id="${esc(id)}" aria-label="${esc(names[id]||id)} 允许使用（全局）" ${allowed?'checked':''}></div>`);
+        groups[web?'web':'cli'].push(`<div class="b-exec ${id===backend.value?'active':''}" data-id="${esc(id)}"><button class="b-exec-view" data-action="view" data-id="${esc(id)}">${esc(names[id]||id)} <i class="b-dot ${ready?'ready':''}" title="${ready?'就绪':'未连接'}"></i></button>${web?'<span class="badge badge-disabled" title="网页直连执行者，不进入队列调度">网页直连（不入队列）</span><span class="b-star-space"></span>':`<button class="b-star ${current?'chosen':''}" data-action="default" data-id="${esc(id)}" title="设为默认执行者" aria-pressed="${current}"><svg viewBox="0 0 24 24"><path d="M12 3.7l2.65 5.37 5.93.86-4.29 4.18 1.01 5.9L12 17.22l-5.3 2.79 1.01-5.9-4.29-4.18 5.93-.86z"/></svg></button>`}<button type="button" class="b-folder" data-action="folder" data-id="${esc(id)}" aria-label="${esc(names[id]||id)} 安装目录" title="安装目录"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 6h7l2 2h9v11H3z"/></svg></button><input type="checkbox" class="b-allowed" data-id="${esc(id)}" aria-label="${esc(names[id]||id)} 允许使用（全局）" ${allowed?'checked':''}></div>`);
       }
       // Keep rows mounted while changing selection/status: rebuilding on every
       // click flashes the list and interrupts focused controls.
@@ -1831,6 +1992,7 @@ body{background:var(--bg)}.admin-header{background:rgba(255,255,255,.9);position
         if(next.readiness?.length)readinessRows=[...readinessRows.filter(row=>!next.readiness.some(entry=>entry.id===row.id)),...next.readiness];
         probed.add(target);
         renderSidebar();
+        void refreshQueueOverview();
         const matching=executorRows.find(x=>x.id===target);
         if(matching?.replyOnlyExecutor){
           // 网站执行者的状态在站点内，读设置只为展示；不探测模型目录。

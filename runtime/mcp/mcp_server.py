@@ -10,7 +10,9 @@
 - mcp_tools_workflow：多任务工作流（workflow/workflow_resume）
 
 本模块保留：bootstrap、TOOLS 注册表、JSON-RPC stdio 帧，以及跨工具共享助手
-（会话归属/run 定位与可见性/允许根/分离启动）。工具模块在调用时
+（会话归属/run 定位与可见性/允许根/分离启动）；另内联注册嵌入面板队列三工具
+（guanjia_queue_config / guanjia_queue_overview / guanjia_queue_clear_cooldown，
+实现直连 picker_actions，主对话不可见）。工具模块在调用时
 `import mcp_server` 晚绑定共享助手——无循环导入。
 """
 from __future__ import annotations
@@ -93,7 +95,6 @@ if BASE_DIR is None:
 
 import routes  # noqa: E402
 from butler_lib import accounts, executor_policy, managed_cli, runtime_config, session_access, setup_probe  # noqa: E402
-from butler_lib.backends import get_backend  # noqa: E402
 from butler_lib.tool_errors import ToolError as _ToolError
 from butler_lib.jsonrpc import response as _resp, serve  # noqa: E402
 from butler_lib.picker_http import LocalPicker  # noqa: E402
@@ -526,8 +527,9 @@ def _check_session_access(*values) -> None:
     for value in values:
         backend = routes.backend_name(value)
         if backend and (error := session_access.denial(backend)):
-            raise _ToolError(error, f"未获准使用 {backend}：请在管家配置面板"
-                                    f"（guanjia_model_picker）勾选该执行者并保存全局授权后重试")
+            raise _ToolError(error, f"未获准使用 {backend}：请在管家 Web 配置面板"
+                                    f"（http://127.0.0.1:18765/，端口可用环境变量 "
+                                    f"GUANJIA_PICKER_PORT 覆盖）勾选该执行者并保存全局授权后重试")
 
 
 def _session_allowed() -> list | None:
@@ -559,8 +561,41 @@ from mcp_tools_query import (  # noqa: E402
     _tool_monitor, _tool_observe_lost, _tool_ack)
 from mcp_tools_account import (  # noqa: E402
     _tool_models, _tool_set_selection, _tool_executor_settings, _tool_picker_models,
-    _tool_picker, _tool_picker_action, _tool_probe, _tool_prepare_project)
+    _tool_picker, _tool_picker_action, _tool_probe, _tool_prepare_project,
+    picker_actions)
 from mcp_tools_workflow import _tool_workflow, _tool_workflow_resume  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# 嵌入面板队列工具（缺陷 M8）：model_picker.html 在嵌入宿主模式按工具名直发
+# tools/call（call(action, name, args) → {name, arguments: args}），队列三个
+# 动作的名字在此注册。实现与 HTTP 面板（picker_http 的 /api）同源——都调
+# picker_actions 里同一批动作函数，不另起一套逻辑；scope 对这三个动作无效
+# （机器全局语义），与 picker_http.main 的 picker_actions(None) 一致。
+# 主对话不可见：进 _HIDDEN_TOOLS，不进 tools/list（C.1 工具面减负）。
+# ---------------------------------------------------------------------------
+
+def _panel_queue_action(name: str, values: dict) -> dict:
+    if not isinstance(values, dict):
+        raise _ToolError("E_PANEL_INPUT_INVALID", "无效的面板操作参数")
+    try:
+        return picker_actions(None)[name](values)
+    except ValueError as exc:
+        # 面板动作的 ValueError 都是带中文指引的用户校验，如实透传（与
+        # mcp_tools_account._tool_picker_action 同语义），不落"管家内部错误"。
+        raise _ToolError("E_PANEL_INPUT_INVALID", str(exc)) from exc
+
+
+def _tool_queue_config(args: dict) -> dict:
+    return _panel_queue_action("queue-config", args)
+
+
+def _tool_queue_overview(args: dict) -> dict:
+    return _panel_queue_action("queue-overview", args)
+
+
+def _tool_queue_clear_cooldown(args: dict) -> dict:
+    return _panel_queue_action("clear-cooldown", args)
 
 
 def _schema(properties: dict, required: list) -> dict:
@@ -587,55 +622,54 @@ _RESULT_DETAIL_DESC = ("默认 summary 含完整原生回复；compact 只回预
 TOOLS = [
     {
         "name": "guanjia_status",
-        "description": ("检查当前工作区的执行者授权（全局）、可用性与近期派工；派工前确认环境或排障时用。"
-                        "cwd 可省略：省略时按 runs 根范围统计近期派工（不按工作区收窄），"
-                        "journal/reconcile 视图跳过。"),
+        "description": ("查询统一派工队列的可用性与水位：能否派（available/reason）、并发上限、"
+                        "排队长度、占用/空闲槽位、冷却账号数。派工前确认环境或排障时用。"
+                        "cwd 仅兼容保留（队列是全局资源，不再按工作区收窄）；"
+                        "detail=full 保留旧版全量诊断视图（执行者就绪/在飞/journal/对账）。"),
         "inputSchema": _schema(
             {"cwd": {"type": "string", "description": _QUERY_CWD_DESC},
              "ownerSessionId": {"type": "string", "description": _OWNER_DESC},
              "detail": {"type": "string", "enum": ["brief", "summary", "full"],
-                        "description": ("默认 brief：一屏可读的版本/就绪执行者/默认选择/在飞计数与结论；"
-                                        "summary：精简的就绪/账号/近期派工视图；full 返回全量诊断字段")}},
+                        "description": ("缺省返回队列最小水位视图（available/maxConcurrency/"
+                                        "queueLength/busySlots/idleSlots/queuedTasks/"
+                                        "coolingAccounts/directWebBackends/reason）；"
+                                        "full 返回旧版全量诊断字段，供排障")}},
             []),
     },
     {
         "name": "guanjia_dispatch",
-        "description": ("委托完整任务，立即返回 runId。使用已授权的工作目录和已保存的执行者。"
+        "description": ("委托任务给统一队列，立即返回 runId；无需选择执行者/模型/账号，"
+                        "账号与模型在 Web 面板配置（http://127.0.0.1:18765/，"
+                        "端口可用环境变量 GUANJIA_PICKER_PORT 覆盖）。"
                         "有 completionMonitor 时，派工后必须立即把它挂成宿主后台任务；"
                         "后台任务退出通知唤醒主会话后读 guanjia_result。"
-                        "续聊传 continueFrom，并同时传回上轮回执里的 cwd/backend 与新目标。"
+                        "续聊传 continueFrom，并同时传回上轮回执里的 cwd 与新目标"
+                        "（上一轮的执行者与账号由队列自动钉住，无需传回）。"
                         "附件纪律：除一眼可答的简单问答外，必须把相关材料以模型可读格式"
                         "（.txt/.md/.pdf 等，代码/报告先合并成纯文本）的绝对路径传入 attachments——"
                         "只给 goal 文字，执行者看不到本地文件内容；给网页执行者的材料不要用"
                         " zip/压缩包（能上传但模型读不到包内内容，只看到文件名）。"
                         "回执回显 taskId 与 ownerSessionId（后续查询/确认沿用 ownerSessionId）；"
-                        "订单已定账号时给 account 与该账号在途任务数 accountInFlight，"
-                        "自动选号时这两个字段可能延迟，回执先给 accountSelection=pending，"
-                        "稍后用 guanjia_status 核对，不要据此重派。"
+                        "账号由队列出槽时才分配：回执的 account/backend 可能延迟"
+                        "（accountSelection=pending），稍后用 guanjia_result 核对，不要据此重派。"
                         "expectedReply 仅用于控制类短回复的全文相等验收；正文任务改用 "
                         "acceptance 的 reply_contains/reply_non_empty 与 expectedArtifacts。"),
         "inputSchema": _schema(
             {
-                "backend": {"type": "string", "description": "执行者产品名",
-                            "enum": sorted(set(routes.BACKENDS) | set(routes.BACKENDS.values()))},
+                "backend": {"type": "string",
+                            "description": "可选直连旁路：留空即走统一队列自动分配；仅当显式点名网页咨询时传 deepseek_web 或 gemini_web",
+                            "enum": ["deepseek_web", "gemini_web"]},
                 "goal": {"type": "string", "description": "任务目标。网页咨询执行者会收到 goal；projectContext 会自动并入 goal。"},
-                "model": {"type": "string", "description": "首选执行者的原生模型名，取 guanjia_models 列出的已核实模型"},
-                "account": {"type": "string", "description": "本轮固定使用的已配置账号，可省略"},
-                "effort": {"type": "string", "description": "思考强度，缺省继承产品默认"},
                 "contextWindow": {"type": "integer", "description": "原生产品确认支持的上下文窗口"},
                 "access": {"type": "string", "enum": list(executor_policy.ACCESS_MODES), "description": "单次派工的执行权限档"},
-                "fallbackBackend": {"type": "string", "enum": sorted(name for name in routes.BACKENDS
-                                                                        if not get_backend(name).reply_only),
-                                    "description": "确认首选额度耗尽且未接单时使用的备用执行者"},
                 "expectedReply": {"type": "string", "description": ("仅用于管理型控制/短回复任务的精确原生回复验收："
                     "strip 后与执行者完整回复全文相等（不是报告类型标签，也不是包含匹配）。"
                     "正文/内容型报告改用 acceptance 的 reply_contains/reply_non_empty，"
                     "文件交付用 expectedArtifacts；失配报错带 expected/got 前 160 字。")},
-                "managedSession": {"type": "boolean", "description": "支持的 CLI 默认开启，可续聊和停止；显式 false 或指定备用执行者时可走一次性派工"},
+                "managedSession": {"type": "boolean", "description": "支持的 CLI 默认开启，可续聊和停止"},
                 "continueFrom": {"type": "string", "description": ("最新已结束的管家轮次 runId；续聊必须同时传回该轮回执里的 "
-                    "cwd 与 backend——省略或与上轮不一致会因作用域不一致被拒，"
-                    "报错会列出每个字段的请求值 vs 上轮值，并给出修正建议"
-                    "（省略 account / 传回上轮 cwd/backend）")},
+                    "cwd 与新目标——上轮的执行者与账号由统一队列自动钉住（账号冷却/停用会在"
+                    "提交时明确拒绝并给出预计恢复时刻），不要传 backend/account。")},
                 "conversationId": {"type": "string", "description": "网页继续对话：已记录的会话 URL/标识（仅网页执行者；CLI 续聊用 continueFrom）"},
                 "targetId": {"type": "string", "description": "网页继续对话：可选，已记录标签页 targetId；省略则按 conversationId 重连原标签页"},
                 "ownerSessionId": {"type": "string", "description": _DISPATCH_OWNER_DESC},
@@ -746,9 +780,12 @@ TOOLS = [
                 "ownerSessionId": {"type": "string", "description": _OWNER_DESC},
                 "plan": {"type": "object",
                          "description": ("工作流计划 {original_request, plan_revision, maxParallel?, "
-                                         "tasks:[{id, backend, goal, deps, stage, outputs, "
-                                         "acceptance?, allowedPaths?, projectContext?, model?, effort?, fallbackBackend?}]}，"
-                                         "必含非空 tasks 数组。maxParallel 为 1–16 的整数（默认 1 串行）；"
+                                         "tasks:[{id, backend?, goal, deps, stage, outputs, "
+                                         "acceptance?, allowedPaths?, projectContext?}]}，"
+                                         "必含非空 tasks 数组。tasks 节点无需 backend/model——"
+                                         "省略 backend 即由统一队列自动分配执行者与账号；"
+                                         "仅 deepseek_web/gemini_web 显式直连网页咨询。"
+                                         "maxParallel 为 1–16 的整数（默认 1 串行）；"
                                          "大于 1 时各任务须有绝对工作目录且同阶段目录不重叠，"
                                          "共享目录的修改任务自动隔离到独立 workcopies 副本")},
                 "cwd": {"type": "string",
@@ -792,8 +829,31 @@ TOOLS = [
         "inputSchema": _schema(
             {"key": {"type": "string"}, "action": {"type": "string",
               "enum": ["init", "session-access", "account", "login", "settings",
-                       "manual-path", "browser-start"]}, "args": {"type": "object"}},
+                       "manual-path", "browser-start",
+                       "queue-config", "queue-overview", "clear-cooldown"]}, "args": {"type": "object"}},
             ["key", "action", "args"]),
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "guanjia_queue_config",
+        "description": "仅供配置面板调用：读取或写入统一队列配置（全局最大并发与各脚手架并发/防风控）。",
+        "inputSchema": _schema(
+            {"patch": {"type": "object", "description": "缺省读取；提供时写入（如 {maxConcurrency} 或 {scaffolds:{...}}）"}},
+            []),
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "guanjia_queue_overview",
+        "description": "仅供配置面板调用：读取队列总览（各账号状态/冷却/在途与全局配置）。",
+        "inputSchema": _schema({}, []),
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "guanjia_queue_clear_cooldown",
+        "description": "仅供配置面板调用：解除指定账号冷却并立即复探。",
+        "inputSchema": _schema(
+            {"backend": {"type": "string"}, "account": {"type": "string"}},
+            ["backend", "account"]),
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
@@ -886,6 +946,9 @@ _TOOL_HANDLERS = {
     "guanjia_model_picker": _tool_picker,
     "guanjia_picker_models": _tool_picker_models,
     "guanjia_picker_action": _tool_picker_action,
+    "guanjia_queue_config": _tool_queue_config,
+    "guanjia_queue_overview": _tool_queue_overview,
+    "guanjia_queue_clear_cooldown": _tool_queue_clear_cooldown,
     "guanjia_status": _tool_status,
     "guanjia_dispatch": _tool_dispatch,
     "guanjia_result": _tool_result,
@@ -942,23 +1005,38 @@ def _tools_call(params) -> dict:
     return result
 
 
+# 主对话可见面收窄（Module C）：执行者/模型/账号的选择已整体移交统一队列与
+# README 面板，这些配置类工具不再出现在 tools/list。HANDLERS 保持完整——
+# 面板 HTTP 服务与内部调用仍走同一注册表。
+_HIDDEN_TOOLS = frozenset({
+    "guanjia_model_picker", "guanjia_picker_models", "guanjia_picker_action",
+    "guanjia_executor_settings", "guanjia_probe", "guanjia_models",
+    "guanjia_set_selection",
+    # 嵌入面板队列工具（M8）：只供 model_picker.html 嵌入模式 tools/call
+    # 调用，不进主对话 tools/list。
+    "guanjia_queue_config", "guanjia_queue_overview", "guanjia_queue_clear_cooldown",
+})
+
+
 def _tools_for_host():
+    tools = [tool for tool in TOOLS if tool["name"] not in _HIDDEN_TOOLS]
     if runtime_config.host_id() != "antigravity":
-        return TOOLS
+        return tools
     visible = {"guanjia_dispatch", "guanjia_result", "guanjia_wait", "guanjia_events",
                "guanjia_ack", "guanjia_stop", "guanjia_workflow"}
-    fields = {"goal", "cwd", "backend", "model", "effort", "account", "access",
+    fields = {"goal", "cwd", "backend", "access",
               "ownerSessionId", "continueFrom", "expectedArtifacts", "acceptance"}
     result = []
-    for tool in TOOLS:
+    for tool in tools:
         name = tool["name"]
         if name not in visible:
             continue
         if name == "guanjia_dispatch":
             schema = tool["inputSchema"]
             properties = {key: value for key, value in schema["properties"].items() if key in fields}
-            properties["backend"] = {"type": "string", "description": "执行者产品名"}
-            tool = {**tool, "description": "委托任务给外部执行者，立即返回 runId。",
+            properties["backend"] = {"type": "string",
+                                     "description": "可选直连旁路：留空即走统一队列自动分配；仅当显式点名网页咨询时传 deepseek_web 或 gemini_web"}
+            tool = {**tool, "description": "委托任务给统一队列，立即返回 runId；无需选择执行者/模型/账号。",
                     "inputSchema": {**schema, "properties": properties}}
         result.append(tool)
     return result
@@ -997,6 +1075,29 @@ def _handle(req: dict):
     return _resp(rid, None, {"code": -32601, "message": "Method not found", "data": method})
 
 
+def _start_fixed_panel():
+    """MCP 启动即拉起固定端口 Web 配置台（默认 http://127.0.0.1:18765/，
+    GUANJIA_PICKER_PORT 可覆盖；README 入口）。
+
+    固定端口已被一个健康的管家面板占用 → 复用（attach_or_create 返回代理，
+    close() 为 no-op，不 crash 本服务）；被无关进程占用 → 如实上报日志，
+    MCP 服务照常运行（面板可用 python -m butler_lib.picker_http 独立拉起）。
+    面板动作与 MCP 工具共用 picker_actions(None)（机器全局语义）。"""
+    from butler_lib import picker_http
+    try:
+        # 端口不传固定值：attach_or_create 内部走 picker_http._panel_port
+        # （显式入参 > GUANJIA_PICKER_PORT > 固定 18765），环境变量覆盖才能生效；
+        # 传死 PANEL_PORT 常量会把环境变量短路（缺陷 M7）。
+        picker, reused = picker_http.LocalPicker.attach_or_create(
+            PICKER_PAGE, picker_actions(None))
+    except (OSError, RuntimeError, ValueError) as exc:
+        _log("panel startup failed:", type(exc).__name__, exc)
+        return None
+    _local_pickers[_connection_scope] = picker
+    _log("panel at %s%s" % (picker.url, "（复用既有实例）" if reused else ""))
+    return picker.url
+
+
 def main() -> int:
     _log("started base=%s runs=%s pid=%s" % (BASE_DIR, _runs_root(), os.getpid()))
     try:
@@ -1004,6 +1105,7 @@ def main() -> int:
             setup_probe.run(apply=True)
         except OSError as exc:
             _log("installation probe:", type(exc).__name__)
+        _start_fixed_panel()
         return serve(_handle, _log)
     finally:
         for picker in _local_pickers.values():

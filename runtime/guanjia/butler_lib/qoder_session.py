@@ -54,7 +54,7 @@ def attach_partial_receipt(run_dir: Path, receipt: dict) -> dict:
 def auth_fingerprint(auth_dir: str, product: str) -> str:
     """凭据指纹：auth 文件 + Local State 的内容摘要（不解密、不外传）。
     凭据更新/账号轮换 → 指纹变化 → 续聊 fail-closed（E_MANAGED_ACCOUNT_CHANGED）。"""
-    auth_file = "auth.v1.dat" if product == "qoder_cn" else "auth-v2.dat"
+    auth_file = {"qoder_cn": "auth.v1.dat", "qoder": "auth.v1.dat"}.get(product, "auth-v2.dat")
     digest = hashlib.sha256()
     for name in (auth_file, "Local State"):
         digest.update(name.encode())

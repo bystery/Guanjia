@@ -416,27 +416,63 @@ def _ensure_work_copy(task: dict, ctx: dict, iso_map: dict, plan: dict,
             {"task": tid, "path": str(dest), "seed": str(seed)})
 
 
+def _queued_order_base(goal: str, cwd: str) -> dict:
+    """backend 未定任务的订单骨架：与 routes.build_order 同一 runId/promptFile
+    布局，backend 置 None；butler 与队列派工路径（mcp_tools_dispatch._build_queue_order）
+    同形，带 model/free_evidence None 占位——routes._notify 会读 butler.model，
+    缺键会让每单执行完在通知阶段 KeyError。队列出槽时补齐
+    backend/account/projectInstructionsFile 并重渲染 prompt。"""
+    import routes
+    from butler_lib import parent_chain
+    rid = "w-butler-" + uuid.uuid4().hex
+    return {
+        "runId": rid,
+        "turnId": f"turn-{rid}",
+        "requestId": f"req-{rid}",
+        "round": 1,
+        "cwd": str(Path(cwd).resolve()),
+        "promptFile": str(routes.runs_root() / rid / f"order-prompt-{rid}.md"),
+        "childReportsFile": parent_chain.child_reports_path(Path(cwd), rid),
+        "backend": None,
+        "butler": {"nl": goal, "goal": goal, "mode": "default_auto", "model": None,
+                   "free_evidence": None, "sessions": 1,
+                   "review_requested": False, "tag": "workflow"},
+    }
+
+
 def build_task_order(task: dict, plan: dict, default_cwd: str | None = None,
                      extra_context: str = "") -> dict:
     """Build and persist an order for one workflow task.
 
     extra_context：上游完整交接，追加到 goal 之后。追加而非
     前置/替换，保证原 goal 逐字保留；reply_only 网页执行者只发 goal，故交接必须
-    进 goal 才能到达网页复核。无 extra_context 时 goal 原样（兼容旧调用）。"""
+    进 goal 才能到达网页复核。无 extra_context 时 goal 原样（兼容旧调用）。
+    task.backend 缺省 → 走统一派工队列（order.backend=None，由队列出槽补齐）；
+    续聊任务（managedSession/nativeSessionId，需接续特定原生会话）必须显式
+    指定 backend，队列只分配新任务；expectedReply 是交付声明（精确回复验收）
+    而非续聊意图，声明它的任务照常入统一队列（订单按单任务队列口径带
+    managedSession 落账，见下方 managed 标记）。"""
     import routes
     from butler_lib import dispatch_template, managed_cli, project_rules
     from butler_lib.backends import get_backend
 
     backend = routes.backend_name(task.get("backend"))
+    if backend is None and task.get("backend"):
+        raise ValueError("E_UNKNOWN_BACKEND: %s" % task.get("backend"))
     goal = str(task.get("goal") or "")
     if extra_context:
         goal = goal + "\n\n" + extra_context
     cwd = str(task.get("cwd") or plan.get("cwd") or default_cwd or "").strip()
-    if backend is None:
-        raise ValueError("E_UNKNOWN_BACKEND: %s" % task.get("backend"))
     if not cwd:
         raise ValueError("E_MISSING_CWD: task[%s] 无 cwd（task/plan 顶层均未提供）"
                          % task.get("id"))
+  # 入队门槛只认续聊/接续原生会话的字段（managedSession/nativeSessionId），
+  # 与单任务 dispatch 口径一致（仅显式 managedSession 或 continueFrom 触发钉住）。
+  # expectedReply 是交付声明（精确回复验收）而非续聊意图，声明它的新任务照常
+  # 入统一队列（mcp_tools_workflow 提交闸推荐 expectedReply 由此重新成立）。
+    if backend is None and (task.get("managedSession") or task.get("nativeSessionId")):
+        raise ValueError("E_QUEUE_MANAGED_WITHOUT_BACKEND: task[%s] 续聊/管理会话任务"
+                         "必须显式指定执行者后端（统一队列只分配新任务）" % task.get("id"))
   # 防御纵深：cwd 相对时以 plan.cwd（次选 default_cwd）为基准 join，再
   # Path.resolve()，保证校验路径=执行路径（routes.build_order 以 runner 进程 cwd
   # 为基准，直接传相对路径会错位）。resolve() 顺带把已存在前缀的 junction/symlink
@@ -449,7 +485,9 @@ def build_task_order(task: dict, plan: dict, default_cwd: str | None = None,
 
   # 组订单：runId/order 骨架沿用 routes.build_order（runId 语义与 journal/
   # receipt 一致）；requestId 自动生成；promptFile 每任务唯一（<taskId>-<runId>）。
-    order = routes.build_order(backend, goal, Path(cwd), nl=goal, tag="workflow")
+  # backend 未定任务骨架本地构造（无 decider 元数据），队列出槽时补齐。
+    order = (routes.build_order(backend, goal, Path(cwd), nl=goal, tag="workflow")
+             if backend is not None else _queued_order_base(goal, cwd))
     order["requestId"] = "req-mcpwf-" + uuid.uuid4().hex[:8]
     order["goal"] = goal
     order["taskId"] = task.get("id")
@@ -488,11 +526,19 @@ def build_task_order(task: dict, plan: dict, default_cwd: str | None = None,
         order["attachments"] = list(attachments)
     if order.get("projectContext") is None and plan.get("projectContext"):
         order["projectContext"] = plan["projectContext"]
-    rules = project_rules.path_for(Path(cwd), backend)
-    if rules.is_file() and rules.resolve().is_relative_to(Path(cwd)):
-        order["projectInstructionsFile"] = rules.name
+    if backend is not None:
+      # 项目规则按执行者产品规则文件定位；backend 未定任务由队列出槽时补齐
+      #（dispatch_queue._prepare_order 与 dispatch 直派同一逻辑）。
+        rules = project_rules.path_for(Path(cwd), backend)
+        if rules.is_file() and rules.resolve().is_relative_to(Path(cwd)):
+            order["projectInstructionsFile"] = rules.name
     if task.get("reportChildren") is True:
         order["reportChildren"] = True
+  # managed 订单标记：managedSession 显式声明，或声明了 expectedReply 精确回复
+  # 验收（routes.validate_order_contract 要求 expectedReply 必须
+  # managedSession=true，否则 E_BAD_EXPECTED_REPLY；与单任务队列口径一致——
+  # 队列订单默认管理型会话）。这只是订单落账标记，不构成入队门槛：
+  # 声明 expectedReply 的新任务已在上面放行入统一队列。
     if task.get("managedSession") or order.get("expectedReply") is not None:
         scope = plan.get("sessionScope") or ""
         owner = scope.removeprefix("owner:") if scope.startswith("owner:") else None
@@ -502,8 +548,9 @@ def build_task_order(task: dict, plan: dict, default_cwd: str | None = None,
         raise ValueError(errors[0]["code"])
   # CLI workflow dependencies advance only after task checks pass.
   # 最后防线（提交闸前置，见 task_missing_deliverable）：错误必须可操作——
-  # 带任务 id 与修法；裸错误码会让 40ms 失败无从下手。
-    if goal.strip() and not get_backend(backend).reply_only \
+  # 带任务 id 与修法；裸错误码会让 40ms 失败无从下手。backend 未定任务必落
+  # CLI 执行者（网页执行者不入队），交付声明同样必查。
+    if goal.strip() and (backend is None or not get_backend(backend).reply_only) \
             and task_missing_deliverable(task):
         raise ValueError(
             "E_NO_EXPECTED_ARTIFACTS: task[%s] 未声明任何可验收交付"
@@ -557,7 +604,9 @@ def _persist_chain_result(chain, order: dict) -> str | None:
 
     写失败不炸任务：业务验收以内存 chain 为准继续走（_chain_to_task_result），
     只把错误记入返回 result 的 chain_persist_error 字段，绝不静默伪造落账成功。
-    返回 None=落账成功；非 None=错误描述。"""
+    返回 None=落账成功；非 None=错误描述。调用方契约：所有终态路径（含取消/
+    拒单/异常）必须先合成终态 chain 再调本函数——无 runId/无 chain 时不落账
+    也不算错误（仅组单失败等 run 目录尚未创建的场景）。"""
     run_id = str(order.get("runId") or "")
     if not run_id or not isinstance(chain, dict):
         return None  # 无 runId/无 chain（异常路径）不落账也不算错误
@@ -566,6 +615,111 @@ def _persist_chain_result(chain, order: dict) -> str | None:
         routes.write_json(routes.runs_root() / run_id / "chain-result.json", {**chain, "runId": run_id})
     except Exception as exc:
         return "E_CHAIN_PERSIST_FAILED: %s: %s" % (type(exc).__name__, exc)
+
+
+def _mark_task_queue_state(state_dir, task_id: str, run_id: str, position) -> None:
+    """节点排队标记（**加法字段**，不改编排器状态机词表）：tasks[<id>].queueWait
+    = {"state": "queued", "position", "runId", "updatedAt"}；出槽/收尾清除（None）。
+    编排器是状态文件的单写者且在 executor 运行窗内不写盘（串行同步调用/并行
+    as_completed 等待），此处读-合并-写只与其它排队任务的同类标记并发，用文件锁
+    互斥；任务终态落账时编排器以内存副本整体覆盖，标记随之自清。position=None
+    表示清除。写失败只报 stderr（观察辅助信号，不影响排队本身）。"""
+    path = Path(state_dir) / "orchestrator-state.json"
+    try:
+        from butler_lib.storage import file_lock
+        with file_lock(path.with_suffix(".queue-wait.lock")):
+            state = json.loads(path.read_text(encoding="utf-8"))
+            row = ((state.get("tasks") or {}).get(task_id)
+                   if isinstance(state, dict) and isinstance(state.get("tasks"), dict) else None)
+            if not isinstance(row, dict):
+                return
+            if position is None:
+                row.pop("queueWait", None)
+            else:
+                row["queueWait"] = {"state": "queued", "position": int(position),
+                                    "runId": run_id,
+                                    "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S",
+                                                               time.localtime())}
+            import routes
+            routes.write_json(path, state)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write("E_WORKFLOW_QUEUE_MARK_FAILED: %s: %s\n"
+                         % (type(exc).__name__, exc))
+
+
+def _run_queued_task(task: dict, ctx: dict, plan: dict, default_cwd, ledger: dict) -> dict:
+    """backend 未定任务：组单后交统一派工队列（dispatch_queue.run_queued）排队/
+    出槽/派发。workcopy 隔离不适用（_isolation_groups 跳过无 backend 任务，
+    iso_map 恒不含此类任务）；取消沿用 run 目录 cancel-request.json 通道；节点
+    排队标记写 queueWait 加法字段（见 _mark_task_queue_state）。链结果落盘与
+    任务结果组装与直派路径同源，且**所有终态（取消/拒单/异常/正常）都先落
+    chain-result.json 再返回**：取消/拒单合成单任务 runner 同款终态链
+    （mcp_dispatch_runner._cancelled_chain / _refused_chain），异常合成
+    E_RUNNER_EXCEPTION 链——run 目录在组单时已创建，任何提前 return 不落账
+    都会让 guanjia_result / 恢复补账对该 run 恒 unknown（终态落盘纪律与
+    mcp_dispatch_runner.main 一致）。组单失败发生在 run 目录落盘之前
+    （build_task_order 校验先于 mkdir），无 runId 无账可落，不在其列。"""
+    import routes
+    from butler_lib import dispatch_queue, mcp_dispatch_runner
+    handoff = _handoff_text(task, ctx, ledger)
+    try:
+        order = build_task_order(task, plan, default_cwd, extra_context=handoff)
+    except Exception as exc:  # 组单失败 = 任务 failed，不炸整条工作流（与直派同口径）
+        return {"submitted": False, "verified": False, "artifacts": [],
+                "error": "E_ORDER_BUILD_FAILED: %s: %s" % (type(exc).__name__, exc)}
+    run_id = str(order.get("runId") or "")
+    run_dir = Path(order["promptFile"]).parent
+    state_dir = ctx.get("state_dir")
+
+    def _mark(position) -> None:
+        if state_dir:
+            _mark_task_queue_state(state_dir, str(task.get("id")), run_id, position)
+
+    result = None
+    try:
+        chain = dispatch_queue.run_queued(
+            order, run_dir, routes.execute,
+            cancel_requested=lambda: (run_dir / "cancel-request.json").is_file(),
+            on_launch=lambda: _mark(None),
+            on_wait=_mark)
+    except Exception as exc:
+      # 队列等待/出槽/执行层抛错：与单任务 runner 同纪律，合成 E_RUNNER_EXCEPTION
+      # 终态链走统一落账出口，异常原貌留痕（traceback），不吞不伪造成功。
+        chain = {"accepted": False, "error": "E_RUNNER_EXCEPTION",
+                 "one_line_report": "runner 执行异常：%s: %s" % (type(exc).__name__, exc),
+                 "traceback": traceback.format_exc(limit=8)}
+        result = {"submitted": False, "verified": False, "artifacts": [],
+                  "error": "E_EXECUTION_UNKNOWN: %s: %s" % (type(exc).__name__, exc),
+                  "run_id": run_id}
+    finally:
+        _mark(None)  # 取消/拒单/异常路径也要清排队标记（launch 路径已清，幂等）
+    state = chain.get("state") if isinstance(chain, dict) else None
+    if result is None and state == "cancelled":
+      # 排队中被取消：合成单任务 runner 同款取消终态链（receipt
+      # dispatchState=cancelled，未发送已定态），任务结果按既有取消语义返回。
+        chain = mcp_dispatch_runner._cancelled_chain(order)
+        result = {"submitted": False, "verified": False, "artifacts": [],
+                  "error": "E_CANCELLED_BEFORE_SEND", "run_id": run_id}
+    if result is None and state == "refused":
+      # 从未受理且自愈被拒：合成 not_sent 终态链；错误码/说明取自拒单原貌。
+        result = {"submitted": False, "verified": False, "artifacts": [],
+                  "error": str(chain.get("error_code") or "E_QUEUE_REFUSED"),
+                  "detail": chain.get("error"), "run_id": run_id}
+        chain = mcp_dispatch_runner._refused_chain(order, chain.get("error_code"),
+                                                   chain.get("error"))
+    if result is None:
+        result = _chain_to_task_result(chain, order)
+    persist_err = _persist_chain_result(chain, order)
+    if persist_err:
+  # 落账失败不炸任务：业务验收以内存 chain 为准；错误上报供对账
+        result["chain_persist_error"] = persist_err
+    if result.get("verified"):
+  # 仅 verified 结果作为下游交接源（依赖门保证下游只见 verified 上游）
+        payload = _chain_result_payload(chain, run_id)
+        with ledger["lock"]:
+            ledger["results"][str(task.get("id"))] = payload
+            ledger["completed_at"][str(task.get("id"))] = time.time()
+    return result
 
 
 def make_workflow_executor(plan: dict, default_cwd: str | None = None, ledger: dict | None = None):
@@ -585,9 +739,13 @@ def make_workflow_executor(plan: dict, default_cwd: str | None = None, ledger: d
 
     def executor(task: dict, ctx: dict) -> dict:
         backend = task.get("backend") or ctx.get("backend")
-        if routes.backend_name(backend) is None:
+        if backend and routes.backend_name(backend) is None:
             return {"submitted": False, "verified": False, "artifacts": [],
                     "error": "E_UNKNOWN_BACKEND: %s" % backend}
+        if not backend:
+          # backend 未定任务走统一派工队列（出槽时由队列分配 CLI 执行者与账号）；
+          # 显式 backend（含网页执行者）保持直派路径不变。
+            return _run_queued_task(task, ctx, plan, default_cwd, ledger)
   # 惰性工作副本（先于交接，cwd 改写后两者同口径）；副本路径异常按任务
         # 失败处理，不炸整条工作流
         try:
@@ -606,9 +764,16 @@ def make_workflow_executor(plan: dict, default_cwd: str | None = None, ledger: d
         try:
             chain = routes.execute(order)
         except Exception as exc:
+          # 执行层抛错：与队列路径/单任务 runner 同纪律，先合成 E_RUNNER_EXCEPTION
+          # 终态链落盘再返回（run 目录已在，不落账 guanjia_result 恒 unknown）。
+            chain = {"accepted": False, "error": "E_RUNNER_EXCEPTION",
+                     "one_line_report": "runner 执行异常：%s: %s" % (type(exc).__name__, exc),
+                     "traceback": traceback.format_exc(limit=8)}
+            persist_err = _persist_chain_result(chain, order)
             return {"submitted": False, "verified": False, "artifacts": [],
                     "error": "E_EXECUTION_UNKNOWN: %s: %s" % (type(exc).__name__, exc),
-                    "run_id": str(order.get("runId") or "")}
+                    "run_id": str(order.get("runId") or ""),
+                    **({"chain_persist_error": persist_err} if persist_err else {})}
         persist_err = _persist_chain_result(chain, order)
         result = _chain_to_task_result(chain, order)
         if persist_err:

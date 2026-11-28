@@ -10,14 +10,33 @@ AUTH_OVERRIDES = (
     "QODER_SDK_AUTH_PAYLOAD_FILE", "QODER_AGENT_SDK_ENTRYPOINT",
 )
 
+# 站点/环境覆写变量：宿主环境一旦携带就会劫持隔离子进程的 CLI 站点与环境选择，
+# 一律显式剥离。依据国际版 qoder-worker-runtime.obf.mjs 1.1.79-hotfix.18 对
+# process.env 的直读证据：
+#   QODERCLI_SITE    — 启动期站点选择（"cn"===env.QODERCLI_SITE?"cn":"global"，
+#                      命中 cn 时按 QODERCN_CONFIG_DIR_NAME 解析配置目录）；
+#   QODER_ENV        — 环境选择（daily/test/prod，n2() 直读，决定端点走向）；
+#   QODER_SITES_ROOT — 站点资源根覆写（宿主非法值直接抛 SITES_ROOT_INVALID）。
+SITE_OVERRIDES = ("QODERCLI_SITE", "QODER_ENV", "QODER_SITES_ROOT")
 
-def profile_env(directory: Path) -> dict:
-    env = {key: value for key, value in os.environ.items() if key.upper() not in AUTH_OVERRIDES}
-    return {**env, "QODERCN_CONFIG_DIR": str(directory), "QODER_CONFIG_DIR": str(directory)}
+
+def _host_env() -> dict:
+    return {key: value for key, value in os.environ.items()
+            if key.upper() not in AUTH_OVERRIDES and key.upper() not in SITE_OVERRIDES}
 
 
-def metadata_env(directory: Path | None = None) -> dict:
-    base = profile_env(directory) if directory else os.environ
+def profile_env(directory: Path, product: str | None = None) -> dict:
+    env = _host_env()
+    env.update(QODERCN_CONFIG_DIR=str(directory), QODER_CONFIG_DIR=str(directory))
+    if product == "qoder" and directory is not None:
+        # A.2.3 隔离：国际版 CLI 在 QODER_CONFIG_DIR 缺失的分支会回退 os.homedir()
+        # 解析 ~/.qoder，注入 HOME 指向账号隔离目录兜底（仅 qoder_cli 需要）。
+        env["HOME"] = str(directory)
+    return env
+
+
+def metadata_env(directory: Path | None = None, product: str | None = None) -> dict:
+    base = profile_env(directory, product) if directory else _host_env()
     inherited_host = {
         "ELECTRON_RUN_AS_NODE", "NODE_PATH", "QODER_NODE_RUNTIME", "QODER_PLUGIN_ROOT",
         "QODER_PLUGIN_DATA", "QODER_PRODUCT_ID", "QODER_AGENT_SDK_DAEMON",
@@ -66,5 +85,8 @@ def identity_digest_matches(expected, identity) -> bool:
     return any(identity_digest(value) == expected for value in identity_values(identity))
 
 
-def accept_url(url) -> bool:
-    return url.netloc == "qoder.cn" and url.path == "/device/selectAccounts"
+def accept_url(url, product: str = "qoder_cn") -> bool:
+    """登录回调 URL 校验：dashboard 域按产品区分（intl Qoder = qoder.com），
+    授权端点路径 /device/selectAccounts 一致。缺省 qoder.cn 兼容既有调用。"""
+    netloc = {"qoder": "qoder.com"}.get(product, "qoder.cn")
+    return url.netloc == netloc and url.path == "/device/selectAccounts"

@@ -221,6 +221,32 @@ def _watchdog(run_dir: Path, order: dict, out_path: Path, started: float,
         return
 
 
+def _cancelled_chain(order: dict) -> dict:
+    """排队等待期间被取消的终态 chain：未发送、已定态（cancelled），
+    恢复/观察侧按既有取消语义收口，不会误判失联。"""
+    return {
+        "runId": order.get("runId"), "requestId": order.get("requestId"),
+        "backend": order.get("backend"), "order": order,
+        "accepted": False, "error": "E_CANCELLED_BEFORE_SEND",
+        "receipt": {"accepted": False, "dispatchState": "cancelled",
+                    "error_code": "E_CANCELLED_BEFORE_SEND",
+                    "error": "任务在统一派工队列等待期间被取消，未发送任何执行者"},
+        "processCleanup": {"by": "dispatch_queue", "kind": "cancelled"},
+    }
+
+
+def _refused_chain(order: dict, error_code, error) -> dict:
+    """队列拒单（从未受理且自愈被拒）的终态 chain：not_sent 明确未发送。"""
+    return {
+        "runId": order.get("runId"), "requestId": order.get("requestId"),
+        "backend": order.get("backend"), "order": order,
+        "accepted": False, "error": error_code or "E_QUEUE_REFUSED",
+        "receipt": {"accepted": False, "dispatchState": "not_sent",
+                    "error_code": error_code or "E_QUEUE_REFUSED",
+                    "error": error or "统一队列拒收该任务"},
+    }
+
+
 def main(argv: list) -> int:
     if len(argv) != 2:
         sys.stderr.write("usage: python -m butler_lib.mcp_dispatch_runner "
@@ -250,16 +276,46 @@ def main(argv: list) -> int:
     except Exception as exc:
         sys.stderr.write("E_RUNNER_PID_WRITE_FAILED: %r\n" % (exc,))
 
-    started = time.time()
     stop_watchdog = threading.Event()
-    threading.Thread(target=_watchdog,
-                     args=(order_path.parent, order, out_path, started, stop_watchdog),
-                     name="guanjia-runner-watchdog", daemon=True).start()
+
+    def _start_watchdog() -> None:
+        """看门狗延迟起点：正常派工在 execute 前启动；排队派工由
+        dispatch_queue.run_queued 在出槽后回调——排队期无活动证据文件，
+        提前启动会把纯等待误判成空闲超时。"""
+        threading.Thread(target=_watchdog,
+                         args=(order_path.parent, order, out_path, time.time(),
+                               stop_watchdog),
+                         name="guanjia-runner-watchdog", daemon=True).start()
 
     try:
         try:
-            chain = routes.execute(order)
+            if order.get("backend") in (None, ""):
+              # 统一队列路径：backend 未定的订单由队列分配执行者与账号，
+              # 出槽后才补齐订单并启动看门狗。取消以 run 目录的
+              # cancel-request.json 为准（与原生取消同一通道）。
+                from butler_lib import dispatch_queue
+                chain = dispatch_queue.run_queued(
+                    order, order_path.parent, routes.execute,
+                    cancel_requested=lambda:
+                        (order_path.parent / "cancel-request.json").is_file(),
+                    on_launch=_start_watchdog)
+                if isinstance(chain, dict) and chain.get("state") == "cancelled":
+                    chain = _cancelled_chain(order)
+                elif isinstance(chain, dict) and chain.get("state") == "refused":
+                    chain = _refused_chain(order, chain.get("error_code"),
+                                           chain.get("error"))
+            else:
+                _start_watchdog()
+                chain = routes.execute(order)
         except Exception as exc:  # 执行层崩溃也要落 chain-result，不留永久 running
+          # 队列模式补一刀排队条目回收（run_queued 等待期已自清理，这里兜住
+          # 更早/更晚的窗口）；runner 即将退出，无自愈复活风险。
+            if order.get("backend") in (None, ""):
+                try:
+                    from butler_lib import dispatch_queue
+                    dispatch_queue.cancel(str(order.get("runId") or ""))
+                except Exception as cleanup_exc:
+                    sys.stderr.write("E_QUEUE_CLEANUP_FAILED: %r\n" % (cleanup_exc,))
             chain = {
                 "accepted": False,
                 "error": "E_RUNNER_EXCEPTION",

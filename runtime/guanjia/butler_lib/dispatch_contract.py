@@ -81,6 +81,8 @@ class DispatchReceipt(TypedDict):
     facts: NotRequired[dict]
 
 QUOTA_EXHAUSTED = "E_QUOTA_EXHAUSTED"
+# 平台 429/高频限流：Class B（鉴权/风控）语义，走防风控阶梯，严禁记模型额度耗尽。
+RATE_LIMITED = "E_RATE_LIMITED"
 MODEL_COOLING = "E_MODEL_COOLING"
 BACKEND_UNAVAILABLE = "E_BACKEND_UNAVAILABLE"
 # 已发送但终态未在本地观察窗内证实；不是站点失败，禁止自动重发。

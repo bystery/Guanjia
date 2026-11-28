@@ -1,6 +1,9 @@
 import { pathToFileURL } from 'node:url';
 import { QoderSDKAdapter as QoderCN } from '../vendor/qoder_sdk_qodercn.mjs';
 import { QoderSDKAdapter as QoderWork } from '../vendor/qoder_sdk_workcn.mjs';
+import { QoderSDKAdapter as QoderIntl } from '../vendor/qoder_sdk_qoder.mjs';
+
+const ADAPTERS = { qoder_cn: QoderCN, qoderwork_cn: QoderWork, qoder: QoderIntl };
 
 function requestModels(adapter, fetchStrategy, uid) {
   const id = adapter._sendControl('get_models', { fetchStrategy, ...(uid ? { uid } : {}) });
@@ -35,8 +38,8 @@ export function modelRows(models) {
 }
 
 async function main(config) {
-  const cn = config.product === 'qoder_cn';
-  const Adapter = cn ? QoderCN : QoderWork;
+  const Adapter = ADAPTERS[config.product];
+  if (!Adapter) throw new Error(`Unknown Qoder product: ${config.product}`);
   const adapter = new Adapter({
     cliPath: config.command.join('|'), cwd: config.cwd, configDir: config.profile || config.cwd,
     nativeProfile: Boolean(config.profile), authDir: config.authDir,

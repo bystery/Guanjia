@@ -497,8 +497,9 @@ def _notify(chain: dict, task_dir: Path, accepted: bool) -> dict:
             "consumed": False,
             "source": "butler-entry",
             "cwd": str(task_dir),
-            "payload": {"backend": (chain.get("receipt") or {}).get("backend", chain["order"]["backend"]),
-                        "model": (chain.get("receipt") or {}).get("requestedModel", chain["order"]["butler"]["model"])},
+            "payload": {"backend": (chain.get("receipt") or {}).get("backend", (chain.get("order") or {}).get("backend")),
+                        "model": (chain.get("receipt") or {}).get("requestedModel",
+                                   (chain.get("order") or {}).get("butler", {}).get("model"))},
         }
         write_json(ndir / f"{nid}.json", notif)
         with j.open("a", encoding="utf-8") as f:

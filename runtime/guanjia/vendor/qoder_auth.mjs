@@ -3,9 +3,22 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+// Desktop-snapshot credential envelope per product: Electron safeStorage v10
+// file name inside authDir (目录一律由账号池条目提供，本模块从不拼宿主路径).
+const AUTH_FILES = { qoder_cn: 'auth.v1.dat', qoderwork_cn: 'auth-v2.dat', qoder: 'auth.v1.dat' };
+
+// Device-token refresh endpoint per product (intl Qoder openapi lives on
+// qoder.sh); unknown products have no defined endpoint and fail loudly.
+const REFRESH_URLS = {
+  qoder_cn: 'https://openapi.qoder.com.cn/api/v1/deviceToken/refresh',
+  qoderwork_cn: 'https://openapi.qoder.com.cn/api/v1/deviceToken/refresh',
+  qoder: 'https://openapi.qoder.sh/api/v1/deviceToken/refresh',
+};
+
 function readStore(product, authDir) {
   if (typeof authDir !== 'string' || !authDir.trim()) return null;
-  const authFile = product === 'qoder_cn' ? 'auth.v1.dat' : 'auth-v2.dat';
+  const authFile = AUTH_FILES[product];
+  if (!authFile) throw new Error(`Unknown Qoder product credential store: ${product}`);
   const base = authDir;
   try {
     const state = JSON.parse(readFileSync(join(base, 'Local State'), 'utf8'));
@@ -52,9 +65,11 @@ export function isExpired(value) {
   return Number.isFinite(until) && until <= Date.now();
 }
 
-export async function refreshSnapshot(value, request = fetch) {
+export async function refreshSnapshot(product, value, request = fetch) {
   if (typeof value.refreshToken !== 'string' || !value.refreshToken) return null;
-  const response = await request('https://openapi.qoder.com.cn/api/v1/deviceToken/refresh', {
+  const refreshUrl = REFRESH_URLS[product];
+  if (!refreshUrl) throw new Error(`Unknown Qoder product refresh endpoint: ${product}`);
+  const response = await request(refreshUrl, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ refresh_token: value.refreshToken }), redirect: 'error',
     signal: AbortSignal.timeout(8000),
@@ -79,7 +94,7 @@ export async function checkDesktopSnapshot(product, authDir, expected, refresh) 
   if (isExpired(store.value)) {
     if (!refresh) return {status: 'authentication_required', reason: 'credential_expired'};
     try {
-      const updated = await refreshSnapshot(store.value);
+      const updated = await refreshSnapshot(product, store.value);
       if (!updated) return {status: 'authentication_required', reason: 'credential_expired'};
       const iv = randomBytes(12);
       const cipher = createCipheriv('aes-256-gcm', store.cipherKey, iv);

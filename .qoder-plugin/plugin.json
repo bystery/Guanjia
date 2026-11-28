@@ -1,7 +1,7 @@
 {
   "name": "guanjia-qoder-cn",
-  "version": "0.8.4",
-  "displayName": "管家 · Qoder CN 适配",
+  "version": "1.1.0",
+  "displayName": "管家 · 多执行者统一队列",
   "description": "多执行者任务委托与结果查询；独立的委托策略和工具使用说明。",
   "author": {
     "name": "bystery"

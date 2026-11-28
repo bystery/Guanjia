@@ -43,6 +43,8 @@ function nativeAuth(directory, runtime, wasmPath) {
 async function quota({ product, authDir, nativeProfile, cliRuntime, wasmPath,
                        desktopSnapshotCheck, desktopIdentityDigest, refreshSnapshot }) {
   if (desktopSnapshotCheck) return checkDesktopSnapshot(product, authDir, desktopIdentityDigest, refreshSnapshot);
+  // Quota endpoints live on the product openapi origin (intl Qoder: qoder.sh).
+  const openapiBase = product === 'qoder' ? 'https://openapi.qoder.sh' : 'https://openapi.qoder.com.cn';
   let auth;
   try {
     auth = nativeProfile ? nativeAuth(nativeProfile, cliRuntime, wasmPath) : readQoderAuth(product, authDir);
@@ -54,7 +56,7 @@ async function quota({ product, authDir, nativeProfile, cliRuntime, wasmPath,
   if (desktopIdentityDigest && qoderIdentity(auth) !== desktopIdentityDigest) {
     return {status: 'identity_unknown', reason: 'identity_mismatch'};
   }
-  const fetchUsage = path => fetch('https://openapi.qoder.com.cn' + path, {
+  const fetchUsage = path => fetch(openapiBase + path, {
     headers: { authorization: 'Bearer ' + token },
     signal: AbortSignal.timeout(5000),
     redirect: 'error',

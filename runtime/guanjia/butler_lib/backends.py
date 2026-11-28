@@ -1,9 +1,10 @@
 """Explicit registrations for the native executor adapters."""
-from . import backend_antigravity, backend_browser, backend_qoder, backend_workbuddy, backend_zcode
+from . import backend_antigravity, backend_browser, backend_codex, backend_qoder, backend_workbuddy, backend_zcode
 
 REGISTRY = {
     **backend_workbuddy.BACKENDS,
     **backend_qoder.BACKENDS,
+    **backend_codex.BACKENDS,
     **backend_antigravity.BACKENDS,
     **backend_zcode.BACKENDS,
     **backend_browser.BACKENDS,

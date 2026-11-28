@@ -9,24 +9,27 @@ description: 在使用管家 MCP 派工、编排工作流、查询结果、续�
 
 ## 派工与工作流
 
-- **独立任务**：用 `guanjia_dispatch`，提供清楚的 `goal` 和已授权的 `cwd`。多项互不干扰的任务可并行调用。
+- **先看水位再派工**：`guanjia_status`（缺省即队列水位）确认 `available`、`maxConcurrency`、`queueLength`、`idleSlots`、`coolingAccounts`；`available:false` 时按 `reason` 的唯一动作处理（通常是打开面板完成账号登录），不要盲目连派。
+- **派发不选执行者**：`guanjia_dispatch` / `guanjia_workflow` 直接派发，**不传 `model`/`effort`/`account`/`backend`**——执行者、模型、账号由统一队列自动分配并交错轮转；显式传 CLI 执行者名会被拒（`E_BACKEND_QUEUE_HINT`）。唯一例外：网页咨询显式传 `backend="deepseek_web"` 或 `"gemini_web"` 直连。
+- **配置入口在面板**：账号、模型、并发上限（MAX）、防风控等全部在 README 面板（http://127.0.0.1:18765/）配置，主对话不代做账号/模型选择。
+- **独立任务**：用 `guanjia_dispatch`，提供清楚的 `goal` 和已授权的 `cwd`。多项互不干扰的任务可并行调用（队列按并发上限自动排队）。
 - **附件纪律（硬规则）**：除一眼可答的简单问答外，派工必须把相关文件（源码、报告、数据）以绝对路径传 `attachments`——只写 goal 文字，执行者看不到本地文件内容。goal 里引用了文件路径却零附件时回执会带 warning：补附件重派，不要裸派。
 - **并行与工作副本**：需要并行时显式填写 `plan.maxParallel`（1–16）。**同阶段共享目录的修改任务会自动隔离到独立工作副本（`workcopies`），避免互相覆盖。**
-- **网页咨询与附件**：网页执行者（如 DeepSeek、Gemini）通过 `guanjia_dispatch` 发起，`attachments` 仅限已授权材料的绝对路径。给网页执行者发材料**一律用模型可读格式**（.txt/.md/.pdf 等；代码/报告先合并成纯文本，用 `===== 路径 =====` 分隔符拼接，单文件 ≤250KB、≤10 个）；zip/压缩包能上传但模型读不到内容（只见文件名），仅当"文件本身就是交付物"时才传。文本类材料原生上传失败时插件会自动回退为正文内联（≤96KB/8 文件），无需手工改写。
-- **工作流编排**：有依赖的计划用 `guanjia_workflow`，在 `plan.tasks` 中用 `deps` 表达依赖。
+- **网页咨询与附件**：网页执行者（DeepSeek/Gemini）需显式 `backend="deepseek_web"|"gemini_web"`，`attachments` 仅限已授权材料的绝对路径。给网页执行者发材料**一律用模型可读格式**（.txt/.md/.pdf 等；代码/报告先合并成纯文本，用 `===== 路径 =====` 分隔符拼接，单文件 ≤250KB、≤10 个）；zip/压缩包能上传但模型读不到内容（只见文件名），仅当"文件本身就是交付物"时才传。文本类材料原生上传失败时插件会自动回退为正文内联（≤96KB/8 文件），无需手工改写。
+- **工作流编排**：有依赖的计划用 `guanjia_workflow`，在 `plan.tasks` 中用 `deps` 表达依赖；`tasks` 节点同样无需 backend/model。
 
-## 账号轮转与在飞上限
+## 账号与队列水位
 
-- **账号轮转（autoRotate 缺省开启）**：不传 `account` 即整池按（在飞数↑, 额度风险↑, 轮转游标）均摊选号，多账号并行派工**不需要**也不应该手动指定账号；`preferredAccount` 仅在 `autoRotate:false` 时粘滞生效；显式 `account=` 才固定账号——此时其他账号闲置是预期，不是故障。
-- **派发前预检**：全部启用账号额度耗尽 → 派工直接拒绝（`E_QUOTA_PRECHECK`），按回执 detail 换执行者 / 等恢复 / 打开管家设置刷新额度；部分账号耗尽 → 回执带 warning，轮转会自动避开耗尽账号，照常派工。
-- **在飞水位看 `guanjia_status`**：缺省 `brief` 已给全局在飞计数（在飞/占槽/待确认）；逐 run 账号/ageMinutes 的 `inflight` 视图用 `detail="summary"` 或 `detail="full"`。**禁止心算**自己派了几路。
-- **派工回执**：回执回显 `taskId`。自动选号的回执若给 `accountSelection:"pending"`（选号落盘未在 2 秒内返回），**不代表没派出去**——按回执的 `runId` 正常挂监视器、查结果，不要重派。
+- **账号全部交给队列**：派工不传 `account`，队列按（账号 × 单账号并发副本）交错轮转出槽，多账号并行派工不需要也不应该指定账号；账号的启用/停用/登录在面板配置。
+- **零可用账号在提交时明确拒单**（`E_QUEUE_ZERO_ACCOUNTS`）：按 detail 打开面板完成账号登录后重派，不要连派试探。续聊钉住的原账号冷却/停用会明确拒绝（`E_CONTINUE_ACCOUNT_COOLDOWN` / `E_CONTINUE_ACCOUNT_DISABLED`，含冷却原因与预计恢复时刻）：新开非续聊任务由队列分配可用账号。
+- **在飞水位看 `guanjia_status`**：`busySlots`/`idleSlots`/`queuedTasks` 直接可读；逐 run 账号/ageMinutes 的在飞视图用 `detail="full"`。**禁止心算**自己派了几路。
+- **派工回执**：回执回显 `taskId` 与 `queue.queued`。账号在队列出槽时才分配：回执的 `account`/`backend` 可能延迟（`accountSelection:"pending"`），**不代表没派出去**——按回执的 `runId` 正常挂监视器、查结果，不要重派。
 
 ## 派工前自检清单
 
 1. `cwd` 必须真实存在且在授权范围内（不存在 → `E_CWD_MISSING`）。
 2. 网页执行者材料一律模型可读格式——按上方"网页咨询与附件"节处理，勿重复整理。
-3. 配额耗尽看预检拒绝 / 回执 `warnings` 与 `detail` 的出路，不要连派试探。
+3. 队列无可用账号（`E_QUEUE_ZERO_ACCOUNTS`）或续聊账号冷却：按 detail 的唯一动作处理（打开面板登录 / 等恢复 / 新开非续聊任务），不要连派试探。
 4. `runId` 只从回执复制（压缩摘要里的 ID 不可信，错了会 `E_RUN_NOT_FOUND` 或误认他人 run）。
 5. `waitSeconds` ≤25（语义是查询等待不是任务期限，宿主工具 30s 超时——传 45 必超时）。
 
@@ -51,7 +54,8 @@ description: 在使用管家 MCP 派工、编排工作流、查询结果、续�
 - **状态机与下一步**：
   | 返回状态 | 下一步 |
   | --- | --- |
-  | `running` / `queued` / `observation_unknown` | 结果未落盘或观察未确认终态：继续查询同一 `runId`，**绝不盲目重派**。 |
+  | `running` / `observation_unknown` | 结果未落盘或观察未确认终态：继续查询同一 `runId`，**绝不盲目重派**。 |
+  | `queued` | 正常等待态：任务在统一队列排队等槽位（或已出槽尚未开始执行）。继续查询同一 `runId`，**绝不重派**——重派会制造重复任务并多占一个队列名额。 |
   | `cancel_requested` | 停止请求已提交、仍在 15 秒宽限内：继续查询同一 `runId`，不要重派。 |
   | `cancel_requested_alive` | 停止请求已过宽限，但进程仍存活或无法探活：这是非终态，插件不会强杀或伪造取消；继续核对进程/产物，不要重派。 |
   | `observed_lost` | 进程失联：检查产物或走恢复观察流程。 |
@@ -62,6 +66,9 @@ description: 在使用管家 MCP 派工、编排工作流、查询结果、续�
 - **常见拒绝的下一步**：
   | 错误 | 下一步 |
   | --- | --- |
+  | `E_BACKEND_QUEUE_HINT` | 派工传了执行者/账号/备用执行者：删除这些参数重派——留空 `backend` 由统一队列自动分配（仅网页咨询显式传 `deepseek_web` / `gemini_web`）。 |
+  | `E_QUEUE_ZERO_ACCOUNTS` | 统一队列无可用账号：打开 README 面板完成账号登录/启用后重派，不要连派试探。 |
+  | `E_CONTINUE_ACCOUNT_COOLDOWN` / `E_CONTINUE_ACCOUNT_DISABLED` | 续聊钉住的原账号冷却中/已停用：按 detail 的预计恢复时刻等待，或新开**非续聊**任务由队列分配可用账号。 |
   | `E_BACKEND_UNAVAILABLE` | 按 detail 的 userAction 启动调试浏览器/登录/安装后重试；不要连发。 |
   | `E_REPLY_ONLY_EXECUTOR` | detail 会列出违规字段：网页执行者只收 goal/cwd/attachments + `reply_*` 验收；删除 `access/expectedArtifacts/expectedReply/managedSession`。`projectContext` 会自动并入 goal。 |
   | `E_MANAGED_RUN_NOT_RESUMABLE` | 该轮无已确认终态，不能 `continueFrom`；先 `guanjia_result`，若进程已消失按产物/mtime 评估后全新派工。 |

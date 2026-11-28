@@ -20,10 +20,9 @@ from datetime import datetime
 from pathlib import Path
 
 import routes
-from butler_lib import (catalog, dispatch_contract, managed_cli, monitor,
+from butler_lib import (catalog, dispatch_contract, dispatch_queue, managed_cli, monitor,
                         observation, orchestrator, parent_chain, recovery,
                         result_view, runs_gc, runtime_config, session_access)
-from butler_lib.backends import display_name as _display_name
 from butler_lib.dispatch_contract import (
     NATIVE_UNVERIFIED_CODES as _NATIVE_UNVERIFIED_CODES,
     TERMINAL_DISPATCH_STATES as _TERMINAL_DISPATCH_STATES)
@@ -137,15 +136,9 @@ def _orch_summary(cwd: Path) -> dict:
     }
 
 
-# 默认档执行者行只留能驱动派工/排障动作的字段；逐账号 quota/models/limits、
-# managedEfforts、wired/candidateModel/accountSelection 等面板遥测留 full。
-_COMPACT_BACKEND_KEYS = ("name", "installed", "dispatchable", "managedSession",
-                         "replyOnlyExecutor", "steerSupported", "defaultModel",
-                         "sessionPermitted")
-_JOURNAL_BRIEF_KEYS = ("requestId", "backend", "runId", "recorded_at",
-                       "goalSummary", "goalChars", "cwd", "ownerSessionId")
+# journal 视图共用的最近派工深度（events full 档与 brief 截断同源）。
 JOURNAL_RECENT = 10  # 取消收口与 full 档共用的最近 journal 深度
-JOURNAL_BRIEF_LIMIT = 5  # 默认档只回最近 5 条
+JOURNAL_BRIEF_LIMIT = 5  # events 缺省档只回最近 5 条
 
 # 在飞视图：runs 根下非 run 目录（保留名单单一事实源=storage.RESERVED_RUNS_NAMES）；
 # 在飞回执态（终态词表单一事实源=dispatch_contract，not_sent/unknown 属"非终态在飞"）
@@ -228,123 +221,9 @@ def _inflight_view(runs_root: Path) -> dict:
     }
 
 
-def _compact_backend(row: dict) -> dict:
-    out = {key: row[key] for key in _COMPACT_BACKEND_KEYS if key in row}
-    readiness = row.get("readiness") or {}
-    out["readiness"] = {key: readiness[key]
-                        for key in ("state", "reason", "userAction", "tier")
-                        if readiness.get(key) is not None}
-    cdp = row.get("cdp")
-    if isinstance(cdp, dict):
-        out["cdp"] = {key: cdp[key] for key in ("tier", "reason", "userAction")
-                      if cdp.get(key) is not None}
-    accounts = row.get("accounts")
-    cooling = row.get("coolingUntil")
-    count = len(accounts) if isinstance(accounts, list) else None
-    if count is not None or cooling:
-        out["accountsSummary"] = {"count": count, "coolingUntil": cooling}
-    if row.get("accountLedgerError"):
-  # 账本错误会让 dispatchable 假阴，必须随默认档如实上报
-        out["accountLedgerError"] = row["accountLedgerError"]
-    return out
-
-
-def _goal_brief(entry: dict, runs_root: Path):
-    """journal 条目的目标摘要/长度：新记录自带（派工落账）；旧记录按 order.json
-    的 goal 折叠补齐，面板才看得到"这轮在做什么"（只读，不改账）。"""
-    summary = entry.get("goalSummary")
-    if isinstance(summary, str) and summary.strip():
-        return summary, entry.get("goalChars")
-    run_id = entry.get("runId")
-    if not isinstance(run_id, str) or not run_id:
-        return None, None
-    goal = managed_cli.read(Path(runs_root) / run_id / "order.json").get("goal")
-    if not isinstance(goal, str) or not goal.strip():
-        return None, None
-    return " ".join(goal.split())[:160], len(goal)
-
-
-def _journal_brief(entry: dict, runs_root: Path) -> dict:
-    brief = {key: entry[key] for key in _JOURNAL_BRIEF_KEYS if key in entry}
-    goal_summary, goal_chars = _goal_brief(entry, runs_root)
-    if goal_summary:
-        brief["goalSummary"] = goal_summary
-    if goal_chars is not None:
-        brief["goalChars"] = goal_chars
-    return brief
-
-
-def _compact_orchestrator(value: dict) -> dict:
-    out = {"present": bool(value.get("present"))}
-    if value.get("taskCount") is not None:
-        out["taskCount"] = value["taskCount"]
-    if value.get("state"):
-        out["state"] = value["state"]
-  # 状态文件损坏必须显式上报，不能因精简把 needs_review 藏掉
-    if value.get("needs_review"):
-        out["needs_review"] = True
-    if value.get("error"):
-        out["error"] = value["error"]
-    return out
-
-
-def _compact_reconcile(value: dict) -> dict:
-  # recovery.reconcile 的返回值只有分桶（无 present 键）：缺键=已执行，按 present
-  # 处理；显式 present=False 才是没配置编排状态。
-    if value.get("present") is False:
-        return {"present": False, "state": value.get("state")}
-    if value.get("error"):
-  # E_NO_STATE 就是"没有状态文件"，不能把 present 说成 True
-        return {"present": value["error"] != "E_NO_STATE", "state": value["error"]}
-    unknown = sum(len(value.get(key) or []) for key in
-                  ("unknown_missing_receipt", "unknown_no_journal"))
-    out = {"present": True, "state": "needs_review" if unknown else "settled"}
-    if unknown:
-        out["unknown"] = unknown
-    return out
-
-
-def _status_brief(srv, cwd_raw, ready_rows, default_selection, next_action,
-                  inflight_view, orchestrator_view) -> dict:
-    """brief 档：一屏读完的要点。只组装版本/就绪名单/默认选择/在飞计数与一句
-    结论；journal、reconcile、codeStale、执行者全量行等重型视图不组装。"""
-    version = _runtime_version(srv)
-    ready = [row["name"] for row in ready_rows]
-    default = {key: default_selection[key] for key in ("backend", "model")
-               if default_selection.get(key)}
-    counts = {key: inflight_view[key] for key in ("count", "slotCount", "pendingCount")}
-    parts = []
-    if version:
-        parts.append("管家 %s" % version)
-    parts.append("可用 %s" % ("、".join(_display_name(name) for name in ready) or "无"))
-    default_backend = default.get("backend")
-    parts.append("默认 %s" % (_display_name(default_backend) if default_backend else "未设置"))
-    parts.append("在飞 %d（占槽 %d，待确认 %d）"
-                 % (counts["count"], counts["slotCount"], counts["pendingCount"]))
-    out = {"detail": "brief", "cwd": cwd_raw or None,
-           "runtimeVersion": version, "ready": ready,
-           "defaultSelection": default, "inflight": counts,
-           "headline": " · ".join(parts)}
-    if next_action:
-        out["nextAction"] = next_action
-  # 工作流状态目录：只压缩成计数与待复核标记，任务轨迹/原请求留 summary/full
-    if orchestrator_view.get("present"):
-        workflow = {}
-        if "taskCount" in orchestrator_view:
-            workflow["taskCount"] = orchestrator_view["taskCount"]
-            for key in ("verified", "failed", "blocked", "not_started", "escalate"):
-                workflow[key] = len(orchestrator_view.get(key) or [])
-        if orchestrator_view.get("needs_review"):
-            workflow["needs_review"] = True
-        if orchestrator_view.get("error"):
-            workflow["error"] = orchestrator_view["error"]
-        out["workflow"] = workflow
-    return out
-
-
 def _auto_gc_report(runs_root: Path) -> dict | None:
     """尾部自动 GC（每小时最多一次）：异常只打 stderr，绝不拖垮查询；调用方
-    决定是否把报告附进回执（brief 只需触发，不展示）。"""
+    决定是否把报告附进回执（最小水位视图只触发不展示，full 档附进 gc 字段）。"""
     try:
         report = runs_gc.maybe_auto_collect(runs_root)
     except Exception as exc:
@@ -357,36 +236,18 @@ def _auto_gc_report(runs_root: Path) -> dict | None:
 
 
 def _tool_status(args: dict) -> dict:
+    """guanjia_status（Module C）：缺省只回统一队列最小水位视图
+    （dispatch_queue.snapshot() 原样 + detail 回显）；detail=full 保留旧版全量
+    诊断（执行者就绪/在飞/journal/对账/工作流），供排障，能力不删只降档。
+
+    available=False 是合法状态答案（isError=False）：reason 一句话给出唯一动作，
+    不是工具错误。cwd 仅兼容保留——队列是全局资源，不再按工作区收窄视图；
+    省略或指向不存在的目录都不再报 E_CWD_MISSING（本工具已无 cwd 消费方）。
+    所有档位先走终态补账（maybe_settle_runs，小时节流）与尾部 GC（小时节流），
+    保持既有对账行为。"""
     import mcp_server as srv
     mode = str(args.get("detail") or "brief").strip().lower()
-    full = mode == "full"
-    brief = mode == "brief"
-  # cwd 可省略：面板/排障常只想知道全局在飞与执行者状态，缺省以 runs 根为
-  # 范围（journal/reconcile 这类工作区视图跳过），绝不因此报 E_MISSING_PARAM。
-    cwd_raw = str(args.get("cwd") or "").strip()
-    cwd = Path(cwd_raw) if cwd_raw else None
-    if cwd is not None and not cwd.is_dir():
-        return {"cwd": cwd_raw, "error": "E_CWD_MISSING",
-                "detail": "cwd 指向的目录不存在（与派工口径同一错误码）。请让用户选择一个真实存在的工作区（绝对路径）。",
-                "isError": True}
     runs_root = srv._runs_root()
-    scope = srv._session_scope(args)
-    own_state = cwd is not None and srv._workflow_scope_matches(cwd, scope)
-    journal = []
-  # 最近派工是"工作区"视图：按 cwd 归属展示，不再用 owner 过滤——owner 跨轮
-  # 会变，按 owner 过滤会让本人上一轮刚派的 run 从面板消失。旧记录无 cwd 时
-  # 才回退归属判定。无 cwd 时该视图整体跳过（范围见 cwd:null/scope）。
-    if cwd is not None and not brief:
-        for entry in reversed(_read_journal(runs_root)):
-            entry_cwd = entry.get("cwd")
-            if isinstance(entry_cwd, str) and entry_cwd.strip():
-                if srv._norm(entry_cwd) != srv._norm(cwd_raw):
-                    continue
-            elif not srv._run_visible(runs_root, entry.get("runId"), scope):
-                continue
-            journal.append(entry)
-            if len(journal) == JOURNAL_RECENT:
-                break
   # 终态补账收敛到唯一入口（recovery.maybe_settle_runs）：按小时节流的广域扫，
   # 只在有据且需要时补写；取消收口不再依赖是否查到工作区 journal，也不再每次
   # status 都全树 reap。异常吞掉只打 stderr，绝不拖垮查询。
@@ -402,6 +263,31 @@ def _tool_status(args: dict) -> dict:
                 ensure_ascii=False), file=sys.stderr)
     except Exception as exc:
         print("guanjia: settle runs failed: %r" % exc, file=sys.stderr)
+    if mode != "full":
+      # 最小队列水位视图：snapshot 原样透出（fail-fast——queue-state.json 损坏
+      # 会随 snapshot 抛错，经 _tools_call 落 E_TOOL_EXCEPTION，不吞不兜底）。
+        _auto_gc_report(runs_root)  # 小时节流的尾部 GC 照旧触发（不进最小视图）
+        return {**dispatch_queue.snapshot(), "detail": mode}
+  # ---- detail=full：旧版全量诊断视图（排障专用） ----
+    cwd_raw = str(args.get("cwd") or "").strip()
+    cwd = Path(cwd_raw) if cwd_raw else None
+    scope = srv._session_scope(args)
+    own_state = cwd is not None and srv._workflow_scope_matches(cwd, scope)
+    journal = []
+  # 最近派工是"工作区"视图：按 cwd 归属展示，不再用 owner 过滤——owner 跨轮
+  # 会变，按 owner 过滤会让本人上一轮刚派的 run 从面板消失。旧记录无 cwd 时
+  # 才回退归属判定。无 cwd 时该视图整体跳过（范围见 cwd:null/scope）。
+    if cwd is not None:
+        for entry in reversed(_read_journal(runs_root)):
+            entry_cwd = entry.get("cwd")
+            if isinstance(entry_cwd, str) and entry_cwd.strip():
+                if srv._norm(entry_cwd) != srv._norm(cwd_raw):
+                    continue
+            elif not srv._run_visible(runs_root, entry.get("runId"), scope):
+                continue
+            journal.append(entry)
+            if len(journal) == JOURNAL_RECENT:
+                break
     backends = []
     for name in sorted(routes.BACKENDS):
         denial = session_access.denial(name)
@@ -447,13 +333,8 @@ def _tool_status(args: dict) -> dict:
     else:
         summary = {"usable": False, "headline": "暂无可直接派工的执行者",
                    "nextAction": (next_action if pending_rows
-                                  else "打开 guanjia_model_picker 完成执行者与账号配置")}
+                                  else "打开 README 中的 Web 配置台（http://127.0.0.1:18765/）完成执行者与账号配置")}
     orchestrator_view = _orch_summary(cwd) if own_state else {"present": False}
-    if brief:
-        _auto_gc_report(runs_root)
-        return _status_brief(srv, cwd_raw, ready_rows, default_selection,
-                             summary.get("nextAction"), _inflight_view(runs_root),
-                             orchestrator_view)
     reconcile_view = (recovery.reconcile(
         cwd, runs_root, can_read_run=lambda rid: srv._run_visible(runs_root, rid, scope))
         if own_state else {"present": False, "state": "not_configured"})
@@ -492,17 +373,8 @@ def _tool_status(args: dict) -> dict:
             "blocked": [{"backend": r["name"], "reason": r["readiness"]["reason"],
                          "userAction": r["readiness"]["userAction"]}
                         for r in backends if r["readiness"]["state"] == "blocked"],
-        },
-    }
-    if not full:
-  # summary 档只给要点：执行者行、journal 最近 5 条、对账/编排摘要；full 保留旧全量。
-        out["backends"] = [_compact_backend(r) for r in backends]
-        out["recent_dispatch_journal"] = [_journal_brief(e, runs_root)
-                                          for e in reversed(journal[:JOURNAL_BRIEF_LIMIT])]
-        out["orchestrator"] = _compact_orchestrator(orchestrator_view)
-        out["reconcile"] = _compact_reconcile(reconcile_view)
-  # cwd 下有 workflow 定位索引时只读附报（exists=orchestrator-state.json
-  # 还在——续跑工具据此如实拒绝，status 不伪造可用性）；无索引/无 cwd 则省略。
+            },
+        }
     wf_items = _workflow_index_read(cwd) if cwd is not None else None
     if wf_items is not None:
         out["workflows"] = [
@@ -722,6 +594,7 @@ def _public_facts(receipt: dict | None, chain: dict | None, order: dict | None) 
 # 可读摘要（堆栈/底层输出不透传），下一步统一给"重试或切换已授权执行者"。
 _FAILURE_ACTIONS = {
     "E_QUOTA_EXHAUSTED": ("额度已耗尽", "等待额度恢复，或改用其他已授权执行者，或打开管家设置刷新额度后重派"),
+    "E_RATE_LIMITED": ("触发限流（请求过于频繁）", "稍等片刻后重试同一任务；频繁限流请降低并发或改用其他已授权执行者"),
     "E_MODEL_COOLING": ("模型冷却中", "等待冷却结束，或改用其他已授权执行者"),
     "E_BACKEND_UNAVAILABLE": ("执行者不可用（未安装/未连接）", "安装并登录该执行者，或改用其他已授权执行者"),
     "E_SESSION_ACCESS_REQUIRED": ("当前对话尚未获准使用执行者", "打开管家设置，为当前对话勾选允许的执行者"),
@@ -805,10 +678,13 @@ _PENDING_ACTION = ("继续查询同一 runId（guanjia_wait 或 guanjia_result�
 
 def _pending_status(run_dir: Path, runner_state: str | None,
                     cancel_info: dict | None = None) -> str:
-    """无回执 run 的公开状态（纯观察，绝不臆断完成）：未起跑=queued，有日志且
-    pid 证据可核=running，观察失联/执行进程已消失/无 pid 证据=observation_unknown。
-    已请求停止时返回非终态 cancel_requested / cancel_requested_alive；只有进程
-    确凿消失且无终态时 repair_cancelled_terminal 才负责写取消终态。"""
+    """无回执 run 的公开状态（纯观察，绝不臆断完成）：未起跑或统一队列排队中
+    （runner_state=queued，来自 run 目录内新鲜的 queue-state.json 排队心跳）=queued，
+    有日志且 pid 证据可核=running，观察失联/执行进程已消失/无 pid 证据=
+    observation_unknown。已请求停止时返回非终态 cancel_requested /
+    cancel_requested_alive；只有进程确凿消失且无终态时 repair_cancelled_terminal
+    才负责写取消终态。queued 必须先于 pid 探活判定：排队任务 runner 进程活着
+    （等槽位轮询），但尚未发车，顶层状态不得误报 running（C.1.4）。"""
     if cancel_info is None:
         cancel_info = recovery.cancel_request_info(run_dir)
     if cancel_info:
@@ -820,7 +696,7 @@ def _pending_status(run_dir: Path, runner_state: str | None,
         return "cancel_requested_alive"
     if runner_state == "observation_unknown":
         return "observation_unknown"
-    if runner_state in (None, "not_started"):
+    if runner_state in (None, "not_started", "queued"):
         return "queued"
     pid, create_time = recovery._run_pid_identity(run_dir)
     if pid is None:

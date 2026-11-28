@@ -12,8 +12,8 @@ from pathlib import Path
 
 from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NO_WINDOW,
                               native_path, redact, same_path)
-from .dispatch_contract import (COMPLETED, NOT_SENT, QUOTA_EXHAUSTED,
-                                QUOTA_PROMPT_REPLY_WARNING, UNKNOWN,
+from .dispatch_contract import (COMPLETED, NOT_SENT, QUOTA_EXHAUSTED, QUOTA_PROMPT_REPLY_WARNING,
+                                RATE_LIMITED, UNKNOWN,
                                 detect_quota_prompt_reply, normalize_model_id)
 from .runtime_config import data_dir as _data_dir
 from .session_gate import DEFAULT_GATE_TIMEOUT_S, acquire as _acquire_setup_slot
@@ -55,9 +55,11 @@ def quota_fields(data: dict, *, before_send: bool = False, native_active: bool =
     if status != "RESOURCE_EXHAUSTED" or code not in (429, "429"):
         return {}
     unsent = not native_active and (before_send or data.get("requestAccepted") is False)
+    rate_limited = data.get("reason") == "RATE_LIMIT_EXCEEDED"
     fields = {"dispatchState": NOT_SENT if unsent else UNKNOWN,
-              "error_code": QUOTA_EXHAUSTED, "quotaObserved": True,
-              "quotaKind": "rate_limit" if data.get("reason") == "RATE_LIMIT_EXCEEDED" else "exhausted"}
+              "error_code": RATE_LIMITED if rate_limited else QUOTA_EXHAUSTED,
+              "quotaObserved": True,
+              "quotaKind": "rate_limit" if rate_limited else "exhausted"}
     if type(data.get("retryAfterSeconds")) in (int, float):
         fields["retryAfterSeconds"] = data["retryAfterSeconds"]
     if isinstance(data.get("retryAt"), str):

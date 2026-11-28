@@ -16,13 +16,14 @@ import os
 import re
 import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
 import routes
-from butler_lib import (accounts, catalog, dispatch_contract, dispatch_template,
+from butler_lib import (decider, dispatch_contract, dispatch_queue, dispatch_template,
                         executor_policy, managed_cli, monitor, observation, parent_chain,
-                        project_rules, recipes, recovery)
+                        project_rules, recovery)
 from butler_lib.backend_browser import SITE_ADAPTERS, inline_attachment_contract_text
 from butler_lib.backends import get_backend
 from butler_lib.path_security import realpath as _realpath, within as _within
@@ -47,6 +48,14 @@ ATTACHMENTS_PROPERTY = {
 # 多阶段/多执行者结构字段：guanjia_dispatch 只执行单任务，携带这些字段说明请求
 # 属于工作流，应走既有 guanjia_workflow（不新建第二套调度）。
 _MULTI_STAGE_KEYS = ("stages", "tasks", "plan")
+
+# 统一队列契约（Module C）：执行者/模型/账号的选择整体移交队列与 README 面板。
+# backend 只剩两种合法形态：留空=队列自动分配；deepseek_web/gemini_web=网页直连
+# （词表单一事实源=dispatch_queue.DIRECT_WEB_BACKENDS，队列侧永不入队的执行者）。
+_WEB_DIRECT_BACKENDS = dispatch_queue.DIRECT_WEB_BACKENDS
+_QUEUE_HINT_DETAIL = ("无需指定 CLI 执行者：留空 backend 即由统一队列自动分配账号与模型"
+                      "（网页咨询才显式传 deepseek_web / gemini_web）。"
+                      "账号/模型/并发/防风控均在 README 面板（http://127.0.0.1:18765/）配置。")
 
 # 附件纪律提示的判定：goal 里出现盘符/UNC 路径 = 任务引用了本地文件 = 大概率
 # 需要文件内容才做得成。UNC 分支匹配连续两个反斜杠（\\server\share 前缀）。
@@ -115,26 +124,28 @@ def _display_scope_value(value) -> str:
 
 def _scope_mismatch_detail(args: dict, previous: dict) -> str:
     """续聊作用域不一致的可操作明细：逐字段列"请求值 vs 上轮值"并给可直接照抄的
-    修正参数。只说"须省略或与上轮一致"会让主控拿同一组参数反复重试。"""
+    修正参数。只说"须省略或与上轮一致"会让主控拿同一组参数反复重试。
+    统一队列契约：backend 不再是续聊请求参数（由队列钉住上轮执行者），
+    仅当显式传入且与上轮不一致时列出；修正建议不再包含 backend/account。"""
+    explicit_backend = (args.get("backend") if isinstance(args.get("backend"), str)
+                        and args.get("backend").strip() else None)
     rows = []
-    for name, expected, same in (
-            ("account", previous.get("managedAccount"),
+    for name, expected, provided, same in (
+            ("account", previous.get("managedAccount"), args.get("account"),
              "account" in args and args.get("account") == previous.get("managedAccount")),
-            ("cwd", previous.get("cwd"),
+            ("cwd", previous.get("cwd"), args.get("cwd"),
              "cwd" in args and _realpath(args.get("cwd")) == previous.get("cwd")),
-            ("backend", previous.get("backend"),
-             "backend" in args and routes.backend_name(args.get("backend")) == previous.get("backend"))):
-        if name not in args:
-            rows.append("%s：请求值（未提供） vs 上轮值 %s" % (name, _display_scope_value(expected)))
-        else:
-            rows.append("%s：请求值 %s vs 上轮值 %s（%s）" % (
-                name, _display_scope_value(args.get(name)), _display_scope_value(expected),
-                "一致" if same else "不一致"))
-    return ("续聊参数与上一轮不一致。字段对照：%s。修正建议（可复制）：省略 account"
-            "（账号由上一轮 managedAccount=%s 继承，不能改写）；cwd 传回 %s；backend 传回 %s。"
-            % ("；".join(rows), _display_scope_value(previous.get("managedAccount")),
-               _display_scope_value(previous.get("cwd")),
-               _display_scope_value(previous.get("backend"))))
+            ("backend", previous.get("backend"), explicit_backend,
+             explicit_backend is not None
+             and routes.backend_name(explicit_backend) == previous.get("backend"))):
+        if provided is None:
+            continue  # 队列契约下未显式传入的字段不构成不一致，不进对照表
+        rows.append("%s：请求值 %s vs 上轮值 %s（%s）" % (
+            name, _display_scope_value(provided), _display_scope_value(expected),
+            "一致" if same else "不一致"))
+    return ("续聊参数与上一轮不一致。字段对照：%s。修正建议（可复制）：省略 account 与 "
+            "backend（执行者与账号由统一队列按上一轮自动钉住，不能改写）；cwd 传回 %s。"
+            % ("；".join(rows) or "（无）", _display_scope_value(previous.get("cwd"))))
 
 
 def _continue_error(code: str, *, args: dict | None = None,
@@ -147,10 +158,14 @@ def _continue_error(code: str, *, args: dict | None = None,
 
 
 def _inherit_continue_from(args: dict) -> tuple[dict, dict | None]:
-    """续聊参数继承：runId 规范化（唯一前缀）+ 上一轮订单读取 + account/cwd/backend
+    """续聊参数继承：runId 规范化（唯一前缀）+ 上一轮订单读取 + account/cwd
     一致性核对 + 字段继承；纯 args 变换，可离线单测。
     无 continueFrom → (args, None)；有则返回继承后的 (args, previous)。
-    归属/一致性不符一律 _ToolError 如实拒绝，绝不静默换目录/换执行者续聊。"""
+    统一队列契约：上一轮的执行者/账号不再注入 args——它们变成队列钉住项
+    （pinned_backend/pinned_account，_tool_dispatch 用 previous 组装并交给
+    dispatch_queue.admit）；args 仍继承 cwd/model/effort/contextWindow/access。
+    显式传入的 backend 仅在非空且与上轮不一致时参与作用域核对。归属/一致性
+    不符一律 _ToolError 如实拒绝，绝不静默换目录/换执行者续聊。"""
     import mcp_server as srv
     continue_from = args.get("continueFrom")
     if continue_from is None:
@@ -171,12 +186,15 @@ def _inherit_continue_from(args: dict) -> tuple[dict, dict | None]:
     except (ValueError, TypeError) as exc:
         code = str(exc) if isinstance(exc, ValueError) else "E_BAD_MANAGED_RUN_ID"
         raise _continue_error(code) from exc
+    explicit_backend = (args.get("backend") if isinstance(args.get("backend"), str)
+                        and args.get("backend").strip() else None)
     if (("account" in args and args["account"] != previous.get("managedAccount"))
             or ("cwd" in args and _realpath(args["cwd"]) != previous["cwd"])
-            or ("backend" in args and routes.backend_name(args["backend"]) != previous["backend"])):
+            or (explicit_backend is not None
+                and routes.backend_name(explicit_backend) != previous["backend"])):
         raise _continue_error("E_MANAGED_SCOPE_MISMATCH", args=args, previous=previous)
-    args = {**args, "cwd": previous["cwd"], "backend": previous["backend"],
-            "managedSession": True, "model": args.get("model") or previous.get("model"),
+    args = {**args, "cwd": previous["cwd"], "managedSession": True,
+            "model": args.get("model") or previous.get("model"),
             "effort": args.get("effort") or previous.get("effort"),
             "contextWindow": args.get("contextWindow") or previous.get("contextWindow"),
             "access": args.get("access", previous.get("access"))}
@@ -260,9 +278,10 @@ def _prior_dispatch_state(run_dir: Path) -> str:
     return state if isinstance(state, str) and state else "in-flight"
 
 
-def _duplicate_dispatch_warnings(root: Path, backend: str, cwd: Path, goal: str) -> list:
+def _duplicate_dispatch_warnings(root: Path, backend, cwd: Path, goal: str) -> list:
     """同指纹近期派工检测（纯只读，可离线单测）：扫派工 journal，命中同
-    backend + 同 cwd + 同 goalSha256 且 recorded_at 在窗口内的旧条目，逐条查
+    backend（backend=None 表示队列模式执行者未定——指纹退化为 cwd+goal，跨
+    执行者比对）+ 同 cwd + 同 goalSha256 且 recorded_at 在窗口内的旧条目，逐条查
     该 run 当前状态；in-flight 排最前并标注，其余按 recorded_at 新→旧，最多列
     _DUPLICATE_MAX_HINTS 条。journal 读不了 → 无警告（只警告，不阻断派工）。"""
     try:
@@ -276,7 +295,9 @@ def _duplicate_dispatch_warnings(root: Path, backend: str, cwd: Path, goal: str)
     for entry in journal:
         if not isinstance(entry, dict):
             continue
-        if (entry.get("backend"), entry.get("goalSha256")) != (backend, goal_sha):
+        if backend is not None and (entry.get("backend"), entry.get("goalSha256")) != (backend, goal_sha):
+            continue
+        if backend is None and entry.get("goalSha256") != goal_sha:
             continue
         if os.path.normcase(os.path.normpath(str(entry.get("cwd") or ""))) != cwd_key:
             continue
@@ -303,6 +324,43 @@ def _duplicate_dispatch_warnings(root: Path, backend: str, cwd: Path, goal: str)
     return warnings
 
 
+def _build_queue_order(goal: str, cwd: Path) -> dict:
+    """队列模式订单构建（执行者未定）：与 routes.build_order 保持键位一致，但
+    不含 backend——出槽后由 dispatch_queue._prepare_order 注入分配到的
+    backend/account、补项目规则并重渲染 prompt（runner 契约：runner 以
+    "订单无 backend" 识别队列订单，含管理型续聊）。projectInstructionsFile
+    依赖执行者（project_rules.path_for(cwd, backend)），此处不设。
+    butler.mode="queue_auto" 是订单自描述标记（排队/出槽证据留痕）。"""
+    rid = "w-butler-" + uuid.uuid4().hex
+    return {
+        "runId": rid,
+        "turnId": f"turn-{rid}",
+        "requestId": f"req-{rid}",
+        "round": 1,
+        "cwd": str(cwd),
+        "promptFile": str(routes.runs_root() / rid / f"order-prompt-{rid}.md"),
+        "childReportsFile": parent_chain.child_reports_path(cwd, rid),
+        "goal": goal,
+        "butler": {"nl": goal, "goal": goal, "mode": "queue_auto",
+                   "model": None, "free_evidence": None,
+                   "permission": decider.DEFAULT_PERMISSION, "sessions": 1,
+                   "review_requested": False, "tag": ""},
+    }
+
+
+def _queue_admit_rejection(verdict: dict) -> dict:
+    """dispatch_queue.admit 拒单回执（原样透出）：error_code 作为 error 键，
+    文案进 detail；admit 附带的 account/cooldownUntil 证据随回执透传。
+    此时 run 目录尚未创建——不产幽灵 run（受理在写盘前）。"""
+    out = {"accepted": False,
+           "error": verdict.get("error_code") or "E_QUEUE_ADMIT_REJECTED",
+           "detail": verdict.get("error") or "统一队列拒绝受理", "isError": True}
+    for key in ("account", "cooldownUntil"):
+        if verdict.get(key) is not None:
+            out[key] = verdict[key]
+    return out
+
+
 def _tool_dispatch(args: dict) -> dict:
     import mcp_server as srv
     # 权限档仅 full/accept-edits，无只读档；静默忽略会把只读意图升为 full 权限，故拒绝。
@@ -317,49 +375,57 @@ def _tool_dispatch(args: dict) -> dict:
                     "isError": True}
     if srv.RUNNER_PY is None:
         raise _ToolError("E_RUNNER_MISSING", "安装包缺少派工运行器，请重新安装插件后重试")
+  # 统一队列契约：账号/备用执行者已不再是派工参数（schema 已移除）——残留旧参数
+  # 如实拒绝并给队列指引，绝不静默忽略。
+    for key, why in (("account", "账号由统一队列自动分配，请在 README 面板配置账号"),
+                     ("fallbackBackend", "fallbackBackend 已随统一队列取消（额度/风控由队列统一调度）")):
+        if args.get(key) is not None:
+            return {"accepted": False, "error": "E_BACKEND_QUEUE_HINT",
+                    "detail": "%s。%s" % (why, _QUEUE_HINT_DETAIL), "isError": True}
     scope = srv._session_scope(args)
     args, previous = _inherit_continue_from(args)
-    selection = catalog.read_selection()
-    requested_backend = (args["backend"] if "backend" in args
-                         else selection.get("backend") or srv._require(args, "backend"))
-    backend = routes.backend_name(requested_backend)
-    if ("backend" not in args and selection and args.get("model") is None
-            and backend is not None and not get_backend(backend).reply_only):
-        ranked = executor_policy.ordered_models(executor_policy.read(backend))
-        if not ranked or selection["model"] != ranked[0]:
-            args = {**args, "model": selection["model"]}
-            if selection.get("effort") and args.get("effort") is None:
-                args["effort"] = selection["effort"]
+  # backend 三分支（统一队列契约）：留空=队列自动分配（默认口径）；
+  # deepseek_web/gemini_web=显式网页直连；其余（含旧 CLI 执行者名）= 指引回
+  # 队列，绝不静默转换语义。
+    raw_backend = args.get("backend")
+    if raw_backend is not None and not isinstance(raw_backend, str):
+        return {"accepted": False, "error": "E_BAD_BACKEND",
+                "detail": "backend 必须是字符串；留空（或省略）即由统一队列自动分配", "isError": True}
+    requested_backend = raw_backend.strip() if isinstance(raw_backend, str) else ""
+    backend = routes.backend_name(requested_backend) if requested_backend else None
+    if requested_backend and backend not in _WEB_DIRECT_BACKENDS:
+        return {"accepted": False, "error": "E_BACKEND_QUEUE_HINT",
+                "detail": _QUEUE_HINT_DETAIL, "isError": True}
+    web_direct = backend is not None
     goal = srv._require(args, "goal")
     if not isinstance(goal, str):
         raise _ToolError("E_BAD_GOAL", "任务目标必须是文字")
     attachments = (_validate_attachments(args["attachments"])
                    if args.get("attachments") is not None else [])
-    attachment_hints = _attachment_warnings(
-        goal, attachments,
-        web_executor=bool(backend and get_backend(backend).reply_only))
+    attachment_hints = _attachment_warnings(goal, attachments, web_executor=web_direct)
     cwd_raw = str(srv._require(args, "cwd"))
 
     roots, source = srv._allowed_roots()
-    if backend is None:
-        return {"accepted": False, "error": "E_UNKNOWN_BACKEND", "detail": requested_backend,
-                "known": sorted(routes.BACKENDS), "isError": True}
-    srv._check_session_access(backend, args.get("fallbackBackend"))
-    adapter = get_backend(backend)
+    adapter = None
     reply_warnings: list = []
-    if adapter.reply_only:
-        goal, args, reply_warnings = _reply_only_arguments(goal, args)
-    managed = args.get("managedSession", adapter.managed_run is not None and not args.get("fallbackBackend"))
+    if web_direct:
+        srv._check_session_access(backend)
+        adapter = get_backend(backend)
+        if adapter.reply_only:
+            goal, args, reply_warnings = _reply_only_arguments(goal, args)
+  # 队列模式默认管理型会话（队内执行者均为 CLI 脚手架）；网页直连沿用适配器能力。
+    managed = args.get("managedSession",
+                       True if not web_direct else adapter.managed_run is not None)
     if not isinstance(managed, bool):
         raise _ToolError("E_BAD_MANAGED_MODE", "managedSession 必须为布尔值")
-    if managed:
+    if web_direct and managed:
         if adapter.managed_run is None:
             raise _ToolError("E_NATIVE_SESSION_UNSUPPORTED", "当前执行者未接入原生会话管理")
-        if args.get("fallbackBackend") or args.get("access") not in (None, *executor_policy.ACCESS_MODES):
+        if args.get("access") not in (None, *executor_policy.ACCESS_MODES):
             raise _ToolError("E_MANAGED_OPTIONS", "管理型会话必须保留执行者，并使用支持的权限档")
         if args.get("effort") not in (None, "product_default", *adapter.managed_efforts):
             raise _ToolError("E_MANAGED_EFFORT", "请使用该思考档对应的原生模型 ID")
-    if error := routes.validate_options(args, backend):
+    if web_direct and (error := routes.validate_options(args, backend)):
         return {"accepted": False, "error": error, "isError": True}
     if roots and not _within(cwd_raw, roots):
         return {"accepted": False, "error": "E_CWD_OUTSIDE_ALLOWED_ROOTS",
@@ -379,21 +445,23 @@ def _tool_dispatch(args: dict) -> dict:
         return {"accepted": False, "error": "E_BAD_CWD",
                 "detail": "工作目录无法解析（路径无效或断链）: %s" % cwd_raw, "isError": True}
     cwd = Path(resolved_cwd).resolve()
-    order = routes.build_order(backend, goal, cwd)
+    order = routes.build_order(backend, goal, cwd) if web_direct else _build_queue_order(goal, cwd)
     order["sessionScope"] = scope or srv._connection_scope
     if args.get("ownerSessionId"):
         order["ownerSessionId"] = args["ownerSessionId"]
     order["goal"] = goal
     if attachments:
         order["attachments"] = attachments
-    rules = project_rules.path_for(cwd, backend)
-    if rules.is_file() and not rules.is_symlink() and _within(rules, [cwd]):
-        order["projectInstructionsFile"] = rules.name
+    if web_direct:
+        rules = project_rules.path_for(cwd, backend)
+        if rules.is_file() and not rules.is_symlink() and _within(rules, [cwd]):
+            order["projectInstructionsFile"] = rules.name
     if allowed_paths:
         order["allowedPaths"] = allowed_paths
+  # model/effort/contextWindow/access 仅经 continueFrom 继承进入（schema 已移除
+  # 入口）；account/fallbackBackend 已在入口处如实拒绝。
     for key in ("taskId", "expectedArtifacts", "expectedReply", "acceptance", "projectContext",
-                "model", "effort", "contextWindow", "access", "account", "fallbackBackend",
-                "conversationId", "targetId"):
+                "model", "effort", "contextWindow", "access", "conversationId", "targetId"):
         if args.get(key) is not None:
             order[key] = args[key]
     if "reportChildren" in args:
@@ -413,10 +481,13 @@ def _tool_dispatch(args: dict) -> dict:
                              "parentRunId 归属校验未通过（父订单须存在且同 cwd/owner，防伪造归属）") from exc
     if managed:
         order.update(managedSession=True, ownerSessionId=args.get("ownerSessionId"))
-        policy = executor_policy.read(backend)
-        if not previous and not executor_policy.ordered_models(policy):
-            order.setdefault("model", policy.get("defaultModel") or adapter.default_model)
-        order.setdefault("access", executor_policy.execution_access(policy))
+        if web_direct:
+            policy = executor_policy.read(backend)
+            if not previous and not executor_policy.ordered_models(policy):
+                order.setdefault("model", policy.get("defaultModel") or adapter.default_model)
+            order.setdefault("access", executor_policy.execution_access(policy))
+  # 队列模式的 access/model 留空：按出槽执行者的策略默认解析（rotation 侧），
+  # 不在执行者未定时预注入。
   # cwd fail-fast（先于订单契约校验——契约里 reply_only 分支自带的
   # E_BAD_CWD 存在性检查已删除，CLI/网页两路统一走这一个门，错误码不再分裂；
   # 且绝不静默创建目录——打错字的工作目录会被自动建成空目录并把任务派进错误项目）。
@@ -425,76 +496,131 @@ def _tool_dispatch(args: dict) -> dict:
                 "detail": ("工作目录不存在：请提供真实存在的项目目录（管家不会自动创建目录）；"
                            "确认路径拼写与盘符"),
                 "cwd": str(cwd), "isError": True}
+  # 订单契约校验对"无 backend"宽容（validate_order_contract 只在 backend 在场时
+  # 才进执行者能力分支，其余产物/验收/越界检查与执行者无关），队列订单照跑全量
+  # 契约检查；backend 存在性与 routes.execute 的 validate_order 在 runner 出槽
+  # 补齐 backend 后复核。
     valid, errors = routes.validate_order_contract(order)
     if not valid:
         raise _ToolError(errors[0]["code"], errors[0]["detail"])
-    unavailable = _availability_precheck(backend, args)
-    if unavailable is not None:
-        return unavailable
-  # 账号池预检（契约直调 accounts.preflight_account_gate，不做存在性探测/兜底）：
-  # 仅 CLI 执行者；blocked 同步拒单（不创建 run），warn 只并入警告，ok 静默。
-  # model 与 rotation 记账同口径（跨模型误杀防护）——订单模型经白名单
-  # 规范化（别名/大小写变体若不归一，scope 与台账对不上，blocked 会退化成
-  # warn）；未指定模型时按 rotation 的同一回退链（默认模型 → 适配器缺省）解析，
-  # 预检的提前拒单覆盖不因宿主省略 model 而丢失。scope 只匹配本轮模型，
-  # model:A 耗尽不得拒掉 model:B；网页执行者不进预检。
-    quota_warnings: list = []
-    if not adapter.reply_only:
-        try:
-            pool = recipes.account_pool(backend)
-        except (OSError, ValueError):
-  # 与 routes.backend_status 同口径：账号池配置读不了按空池交预检判定。
-            pool = []
-        try:
-            policy = executor_policy.read(backend)
-        except (OSError, ValueError):
-            policy = {}
-        raw_model = order.get("model")
-        preflight_model = (executor_policy.canonical_model(policy, raw_model)
-                           if raw_model
-                           else (policy.get("defaultModel") or adapter.default_model))
-        gate = accounts.preflight_account_gate(backend, pool, model=preflight_model)
-        if gate.get("state") == "blocked":
-            return {"accepted": False, "error": "E_QUOTA_PRECHECK", "backend": backend,
-                    "detail": gate.get("detail"), "isError": True}
-        if gate.get("state") == "warn":
-            quota_warnings.append("账号池预检警告：%s" % gate.get("detail"))
     duplicate_warnings = _duplicate_dispatch_warnings(srv._runs_root(), backend, cwd, goal)
-    if managed:
-        try:
-            managed_cli.reserve(srv._runs_root(), order, previous)
-        except ValueError as exc:
-            raise _continue_error(str(exc)) from exc
-    run_dir = srv._runs_root() / order["runId"]
-    run_dir.mkdir(parents=True, exist_ok=False)
-    order_path = run_dir / "order.json"
-    routes.write_json(order_path, order)
-    if order.get("parentRunId"):
-        parent_chain.register_child(srv._runs_root(), order["parentRunId"], order["runId"])
-    Path(order["promptFile"]).write_text(dispatch_template.render_dispatch_prompt(order), encoding="utf-8")
-    monitor_expected = monitor.write_expected(run_dir, order["runId"], order["requestId"])
-    log_path = run_dir / "dispatch-runner.log"
-    chain_path = run_dir / "chain-result.json"
-    identity = {key: order[key] for key in ("runId", "requestId", "backend")}
+    queue_verdict = None
+    admitted = False  # 统一队列受理标记：受理后、发车前的异常须先回收排队条目（见下方 except）
+    if not web_direct:
+      # ---- 统一队列模式：受理/钉住/占位交给 dispatch_queue；per-backend 预检
+      # （可用性/账号池/session_access）不再在工具侧做——Tier-1 静态门与零账号
+      # fail-fast 由 admit 承担，出槽后 rotation.run 仍做 session_access.denial
+      # 与账号池硬闸（runner 契约）。
+        pinned_backend = pinned_account = None
+        if previous is not None:
+          # 管理型续聊：上轮 (backend, managedAccount) 成为队列钉住项；钉住账号
+          # 冷却/停用时 admit 明确拒单并给预计恢复时刻（E_CONTINUE_ACCOUNT_*）。
+            pinned_backend = routes.backend_name(previous.get("backend"))
+            if pinned_backend is None:
+                return {"accepted": False, "error": "E_UNKNOWN_BACKEND",
+                        "detail": ("上轮执行者 %r 不在当前支持列表，无法续聊；"
+                                   "请新开任务由统一队列分配" % previous.get("backend")),
+                        "isError": True}
+            pinned_account = previous.get("managedAccount") or previous.get("account")
+            if not pinned_account:
+                return {"accepted": False, "error": "E_MANAGED_IDENTITY_UNVERIFIED",
+                        "detail": "上轮订单缺少可钉住的账号记录，无法续聊；请新开任务由统一队列分配",
+                        "isError": True}
+          # 受理前只读预检续聊链（resumable_turn 与 reserve 同判定）：链已断/身份
+          # 不符在消耗队列名额前如实拒绝；admit 后的 reserve 仍会复查竞态窗。
+            try:
+                managed_cli.resumable_turn(srv._runs_root(), previous)
+            except (TypeError, ValueError) as exc:
+                raise _continue_error(str(exc) if isinstance(exc, ValueError)
+                                      else "E_BAD_MANAGED_RUN_ID") from exc
+      # admit 先于建目录/落盘：零账号、续聊账号冷却或停用在此 fail-fast，
+      # 不产幽灵 run、不占队列名额（runner 侧 run_queued 依此幂等受理）。
+        verdict = dispatch_queue.admit(order["runId"], pinned_backend=pinned_backend,
+                                       pinned_account=pinned_account)
+        if not verdict.get("accepted"):
+            return _queue_admit_rejection(verdict)
+        queue_verdict = verdict
+        admitted = True
+      # 钉住项落盘进订单：runner 自愈受理（admit 竞态窗后无 pending 条目时）从
+      # 订单恢复钉住项，续聊会话身份绝不漂移到其他执行者。
+        if pinned_backend:
+            order["pinnedBackend"] = str(pinned_backend)
+        if pinned_account:
+            order["pinnedAccount"] = str(pinned_account)
+    else:
+        unavailable = _availability_precheck(backend, args)
+        if unavailable is not None:
+            return unavailable
     try:
-        _, detached = srv._spawn_runner_detached(
-            [sys.executable, str(srv.RUNNER_PY), str(order_path), str(chain_path)], log_path,
-            extra_env=srv._runner_extra_env())
-    except OSError as exc:
-        srv._log(f"runner failed to start for {order['runId']}: {exc}")
-        error = "E_RUNNER_START"
-        routes.write_json(chain_path, {
-            **identity, "order": order, "accepted": False, "error": error,
-            "receipt": {"accepted": False, "dispatchState": "not_sent", "error_code": error},
-        })
-        return {**identity, "accepted": False, "error": error,
-                "detail": "派工进程未启动，请重试一次；仍失败请查看该 run 目录下的 dispatch-runner.log", "isError": True}
+      # admit 之后、spawn 之前的整段关键区（reserve/建目录/订单与 prompt 落盘/
+      # 启动参数/spawn）：任何异常都必须先回收队列受理条目再原样上抛。队列只
+      # 会回收"有 runnerPid 且已死"的条目，此处尚未发车、永远无人认领，不回收
+      # 就会以无人认领条目占住严格 FIFO 队头，其后所有派工无限排队且无提示。
+        if managed:
+          # managed_cli.reserve 需要订单携带与上轮回执一致的 backend 做原生会话身份
+          # 核对；但 runner 以"订单无 backend"识别队列订单（run_queued 出槽时由
+          # _prepare_order 写入钉住的同值）——身份核对在带钉住项的副本上完成，
+          # 持久化订单保持无 backend（队列订单统一形状）。
+            reserve_order = order if (web_direct or previous is None) \
+                else {**order, "backend": pinned_backend}
+            try:
+                managed_cli.reserve(srv._runs_root(), reserve_order, previous)
+            except ValueError as exc:
+              # 竞态窗内的 reserve 失败（他人已续接同会话）：队列模式此时已受理
+              # 入队，由外层统一回收排队条目后再如实拒绝，不静默换道。
+                raise _continue_error(str(exc)) from exc
+            if reserve_order is not order:
+                reserve_order.pop("backend", None)
+                order.update(reserve_order)
+        run_dir = srv._runs_root() / order["runId"]
+        run_dir.mkdir(parents=True, exist_ok=False)
+        order_path = run_dir / "order.json"
+        routes.write_json(order_path, order)
+        if order.get("parentRunId"):
+            parent_chain.register_child(srv._runs_root(), order["parentRunId"], order["runId"])
+        Path(order["promptFile"]).write_text(dispatch_template.render_dispatch_prompt(order), encoding="utf-8")
+        monitor_expected = monitor.write_expected(run_dir, order["runId"], order["requestId"])
+        log_path = run_dir / "dispatch-runner.log"
+        chain_path = run_dir / "chain-result.json"
+        identity = {"runId": order["runId"], "requestId": order["requestId"],
+                    "backend": order.get("backend")}
+        try:
+            _, detached = srv._spawn_runner_detached(
+                [sys.executable, str(srv.RUNNER_PY), str(order_path), str(chain_path)], log_path,
+                extra_env=srv._runner_extra_env())
+        except OSError as exc:
+            srv._log(f"runner failed to start for {order['runId']}: {exc}")
+            error = "E_RUNNER_START"
+          # runner 起不来就回收本单的排队条目，不留孤儿队头堵住 FIFO；回收失败
+          # 仅记日志（不掩盖主错误 E_RUNNER_START）。
+            try:
+                dispatch_queue.cancel(order["runId"])
+            except Exception as cleanup_exc:
+                srv._log(f"queue cancel after runner-start failure: {cleanup_exc!r}")
+            routes.write_json(chain_path, {
+                **identity, "order": order, "accepted": False, "error": error,
+                "receipt": {"accepted": False, "dispatchState": "not_sent", "error_code": error},
+            })
+            return {**identity, "accepted": False, "error": error,
+                    "detail": "派工进程未启动，请重试一次；仍失败请查看该 run 目录下的 dispatch-runner.log", "isError": True}
+    except Exception:
+      # 发车前异常的统一收口：先回收队列受理条目（cancel 幂等；回收失败仅记
+      # 日志，不掩盖原始异常），再原样上抛保持 fail-fast，绝不留无人认领的
+      # 队头堵死 FIFO。spawn 已成功后的失败（_dispatch_response 等）不在此列
+      # ——runner 已认领条目并自行收口，此时再 cancel 会误删在途任务。
+        if admitted:
+            try:
+                dispatch_queue.cancel(order["runId"])
+            except Exception as cleanup_exc:
+                srv._log(f"queue cancel after pre-launch failure for {order['runId']}: {cleanup_exc!r}")
+        raise
 
     response = _dispatch_response(
         backend, order, run_dir, identity, detached=detached,
-        warnings=reply_warnings + attachment_hints + quota_warnings + duplicate_warnings,
+        warnings=reply_warnings + attachment_hints + duplicate_warnings,
         managed=managed, monitor_expected=monitor_expected, order_path=order_path,
-        log_path=log_path, cwd=cwd, detail=args.get("detail"))
+        log_path=log_path, cwd=cwd, detail=args.get("detail"),
+        queue_verdict=queue_verdict)
     return response
 
 
@@ -505,40 +631,59 @@ SELECTED_ACCOUNT_POLL_SECONDS = 2.0
 _SELECTED_ACCOUNT_POLL_INTERVAL = 0.1
 
 
-def _selected_account_fields(backend: str, order: dict, run_dir: Path, *,
+def _selected_account_fields(backend, order: dict, run_dir: Path, *,
                              timeout_s: float = SELECTED_ACCOUNT_POLL_SECONDS) -> dict:
     """回执账号字段：订单已定账号直接回显；自动选号轮询 run 目录的
-    selected-account.json，拿到给 accountSelection=auto，拿不到给 pending。"""
+    selected-account.json，拿到给 accountSelection=auto，拿不到给 pending。
+    队列模式（订单未定执行者）时出槽结果同时携带 backend——原样透出，供主
+    对话核对队列分配了哪个执行者（直连/续聊路径订单已带 backend，不重复回显）。"""
     import mcp_server as srv
     account = order.get("account") or order.get("managedAccount")
     if not isinstance(account, str) or not account.strip():
         account = None
+  # 生效 backend：订单已定（直连/续聊钉住）优先，其次出槽结果文件。
+    picked_backend = None
+    for candidate in (order.get("backend"), backend):
+        if isinstance(candidate, str) and candidate.strip():
+            picked_backend = candidate
+            break
     auto = account is None
     if auto:
         deadline = time.monotonic() + max(0.0, timeout_s)
         while True:
-            picked = managed_cli.read(run_dir / "selected-account.json").get("account")
-            if isinstance(picked, str) and picked.strip():
-                account = picked
+            picked = managed_cli.read(run_dir / "selected-account.json")
+            picked_account = picked.get("account")
+            if isinstance(picked_account, str) and picked_account.strip():
+                account = picked_account
+                if isinstance(picked.get("backend"), str) and picked["backend"].strip():
+                    picked_backend = picked["backend"]
                 break
             if time.monotonic() >= deadline:
                 return {"accountSelection": "pending"}
             time.sleep(_SELECTED_ACCOUNT_POLL_INTERVAL)
-    fields = {"account": account,
-              "accountInFlight": observation.account_in_flight(srv._runs_root(), backend, account)}
+    fields = {"account": account}
+    if order.get("backend") is None and isinstance(picked_backend, str) and picked_backend.strip():
+        fields["backend"] = picked_backend
+    if isinstance(picked_backend, str) and picked_backend.strip():
+        fields["accountInFlight"] = observation.account_in_flight(
+            srv._runs_root(), picked_backend, account)
     if auto:
         fields["accountSelection"] = "auto"
     return fields
 
 
-def _dispatch_response(backend: str, order: dict, run_dir: Path, identity: dict, *,
+def _dispatch_response(backend, order: dict, run_dir: Path, identity: dict, *,
                        detached: bool, warnings: list, managed: bool,
                        monitor_expected: dict, order_path: Path, log_path: Path,
                        cwd: Path, detail: str | None = None,
-                       selection_timeout_s: float = SELECTED_ACCOUNT_POLL_SECONDS) -> dict:
+                       selection_timeout_s: float = SELECTED_ACCOUNT_POLL_SECONDS,
+                       queue_verdict: dict | None = None) -> dict:
     """派工提交回执（单一组装点）：taskId 原样回显（外部系统对齐用），账号与
-    同账号在飞数随回执给出，派工当下即可核对并发，不必另发查询。"""
+    同账号在飞数随回执给出，派工当下即可核对并发，不必另发查询。队列模式附
+    queue.queued（admit 受理结果）；backend=None 表示统一队列尚未分配执行者。"""
     response = {**identity, "model": order.get("model"), "status": "dispatch_submitted_async"}
+    if queue_verdict is not None:
+        response["queue"] = {"queued": bool(queue_verdict.get("queued"))}
     if order.get("taskId") is not None:
         response["taskId"] = order["taskId"]
     dispatch_warnings = list(warnings or [])
@@ -689,8 +834,21 @@ def _await_cancel(run_dir: Path, run_id: str, wait_s: int, *, note: str) -> dict
             "note": "%s：%d 秒内未见终态回执。" % (note, wait_s) + _CANCEL_GRACE_NOTE}
 
 
+def _queue_pending_entry(run_id: str) -> dict | None:
+    """统一队列 pendingQueue 成员查询（只读公共 API）：命中返回该条目，否则
+    None。成员即"已受理、未发车"——发车即移出 pendingQueue 进 activeSlots，
+    终态路径均先移除条目，故成员关系不与已发车/已终态重叠。状态文件损坏按
+    队列侧契约 fail-fast 上抛（与 admit 同一口径），绝不静默降级成"未排队"。"""
+    overview = dispatch_queue.queue_overview()
+    for entry in overview.get("pendingQueue") or []:
+        if isinstance(entry, dict) and entry.get("runId") == run_id:
+            return entry
+    return None
+
+
 def _tool_stop(args: dict) -> dict:
-    """只有终态回执可确认结束；unknown/非终态回执允许请求取消并等待收口。"""
+    """排队中（未发车）任务直接回收统一队列条目；已发车 run 只有终态回执可确认
+    结束，unknown/非终态回执允许请求取消并等待收口。"""
     import mcp_server as srv
     root, run_id, bad = srv._located_run(args, stoppable=False)
     if bad is not None:
@@ -702,6 +860,18 @@ def _tool_stop(args: dict) -> dict:
     verdict = recovery.terminal_verdict(run_dir, run_id=run_id)
     if verdict.get("terminal"):
         return _stop_terminal_response(run_id, _stop_receipt(run_dir) or {})
+  # 排队中（统一队列已受理、未发车）：不走执行进程取消通路，直接回收队列
+  # 条目——此前排队任务对用户不可停止，只能等出槽或 runner 自灭。
+    if _queue_pending_entry(run_id) is not None:
+      # 取消请求先落盘：存活的排队 runner 下个轮询（≤2s）按取消退出并落
+      # E_CANCELLED_BEFORE_SEND 回执，不会触发"absent 自愈重新入队"。
+        _record_cancel_request(run_dir, run_id)
+        if dispatch_queue.cancel(run_id).get("removed"):
+            return {"runId": run_id, "cancelled": True, "fromQueue": True,
+                    "note": ("已取消统一队列中的排队任务，未发送任何执行者；"
+                             "若排队 runner 仍在运行，它会随即退出并落取消回执")}
+      # removed=False：条目恰在检测后被回收（排队 runner 已自行取消退出），
+      # 继续走既有回执收口，不伪造队列取消结果。
     receipt = _stop_receipt(run_dir)
     if receipt is not None:
       # unknown/非终态回执不是"已结束"：run 可能仍在执行且永远不会自写终态，

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import time
+from datetime import datetime
 from pathlib import Path
 
 from . import managed_cli, runs_gc
@@ -38,6 +39,43 @@ CHECK_INTERVAL_SECONDS = 20
 
 # 原生已 completed/cancelled 的收尾阶段不算失联——只收在途态。
 _STALL_STATES = ("running", "unknown", "cancel_requested")
+
+# ---------------------------------------------------------------------------
+# 统一派工队列的排队态识别（只读）：run 目录内 queue-state.json 心跳由
+# dispatch_queue.run_queued 每 2s 落盘（{"state":"queued","position","updatedAt"}）。
+# 新鲜（<10 分钟）→ runnerState=queued；过期/缺失/损坏 → 按既有逻辑判
+# （runner 日志/失联），绝不把过期排队当作仍在排队。
+# ---------------------------------------------------------------------------
+QUEUE_HEARTBEAT_FILENAME = "queue-state.json"
+QUEUE_HEARTBEAT_FRESH_SECONDS = 600.0
+
+
+def queue_wait(run_dir: Path, *, now: float | None = None) -> dict | None:
+    """排队心跳证据（只读）：新鲜 → {"state","position","ageSeconds"}；缺失/过期/
+    无时间证据 → None（调用方按既有 running/lost 语义继续判定）。"""
+    hb = managed_cli.read(Path(run_dir) / QUEUE_HEARTBEAT_FILENAME)
+    if not hb or hb.get("state") != "queued":
+        return None
+    now = time.time() if now is None else now
+    epoch = None
+    updated = hb.get("updatedAt")
+    if isinstance(updated, str):
+        try:
+            moment = datetime.fromisoformat(updated)
+            epoch = moment.timestamp() if moment.tzinfo else None
+        except ValueError:
+            epoch = None
+    if epoch is None:
+        try:
+            epoch = (Path(run_dir) / QUEUE_HEARTBEAT_FILENAME).stat().st_mtime
+        except OSError:
+            return None
+    age = now - epoch
+    if not 0 <= age <= QUEUE_HEARTBEAT_FRESH_SECONDS:
+        return None
+    position = hb.get("position")
+    return {"state": "queued", "position": int(position) if isinstance(position, int) else 0,
+            "ageSeconds": int(age)}
 
 
 # ---------------------------------------------------------------------------
@@ -151,13 +189,19 @@ def stall_seconds(backend=None) -> float:
 
 def runner_state(run_dir: Path, order: dict, chain_present: bool, *,
                  now: float | None = None) -> str:
-    """runner 观察态（finished/not_started/running/observation_unknown）。
+    """runner 观察态（finished/not_started/queued/running/observation_unknown）。
     只看落盘痕迹与 mtime 新鲜度，绝不读内容定终态；超窗仅是观察失联，
-    执行进程可能仍活着。"""
+    执行进程可能仍活着。排队心跳新鲜时优先报 queued（此时无活动证据文件
+    属正常排队，不是 not_started/running）；发车后心跳转 running（workflow
+    等无 runner 日志路径据此与排队区分，running/失联由 pid 证据裁决）。"""
     log_path = run_dir / "dispatch-runner.log"
     if chain_present:
         return "finished"
-    if not log_path.is_file():
+    if queue_wait(run_dir, now=now) is not None:
+        return "queued"
+    hb = managed_cli.read(Path(run_dir) / QUEUE_HEARTBEAT_FILENAME)
+    launched = bool(hb) and hb.get("state") == "running"
+    if not log_path.is_file() and not launched:
         return "not_started"
     state = "running"
     if order.get("managedSession"):
@@ -247,11 +291,17 @@ def _stalled(order: dict, hb: dict, chain_present: bool) -> bool:
 def snapshot(run_dir: Path, order: dict, *, chain_present: bool, result_ready: bool,
              now: float | None = None) -> dict:
     """查询侧 observation 块：活性 + 心跳 + 产物证据 + 用户引导。
-    guidance 只在有可行动事实时附键（产物已落盘 / 心跳静默超窗）。"""
+    guidance 只在有可行动事实时附键（排队等待 / 产物已落盘 / 心跳静默超窗）。"""
     hb = heartbeat(run_dir, order, now=now)
     out = {"runnerState": runner_state(run_dir, order, chain_present, now=now),
            "resultReady": result_ready, **hb,
            "stalled": _stalled(order, hb, chain_present)}
+    wait = queue_wait(run_dir, now=now)
+    if wait is not None:
+        out["queueWait"] = wait
+        out["guidance"] = ("任务在统一派工队列中排队（第 %d 位），等待可用账号/并发槽位，"
+                           "runner 正常存活；不要取消或重派，继续查询同一 runId 即可。"
+                           % wait["position"])
     out.update(_artifact_block(run_dir, order))
     if out.get("artifactsPresent"):
         out["guidance"] = "预期产物已落盘（见 observation.artifacts），可直接验收已有产物或仅补跑缺失部分，不要整单重派。"

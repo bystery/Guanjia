@@ -46,6 +46,12 @@ ROUTES = {
         "free_evidence": "credits 为 Teams 包含额度扣减（非现金），性质待用户确认；无免费档 → 不进默认派发，点名时上浮确认",
         "cost_confirmed": False,
     },
+    "codex_cli": {
+        "status": "PASS（费用性质待确认）",
+        "free_model": None,
+        "free_evidence": "Codex 走 ChatGPT 订阅额度（5h/7d 窗口，planType 区分档位）；无已确认免费档",
+        "cost_confirmed": False,
+    },
     "zcode_cli": {
         "status": "WIRED（免费档为假设）",
         "free_model": "GLM-5.2-sophnet",

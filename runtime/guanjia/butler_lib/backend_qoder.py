@@ -1,4 +1,4 @@
-"""Qoder CN and QoderWork CN SDK driver profiles."""
+"""Qoder CN, QoderWork CN and international Qoder SDK driver profiles."""
 from __future__ import annotations
 
 import json
@@ -23,10 +23,21 @@ QW_CLI = windows_product_path("GUANJIA_QW_CLI", "QoderWork CN", _QW_REL)
 _QCN_REL = ("resources/app.asar.unpacked/node_modules/@qoder-ai/"
             "qoder-cn-agent-sdk/dist/_worker/qoder-worker-runtime.obf.mjs")
 QCN_RUNTIME = windows_product_path("GUANJIA_QCN_RUNTIME", "Qoder CN", _QCN_REL)
+_Q_REL = ("resources/app.asar.unpacked/node_modules/@qoder-ai/"
+          "qoder-agent-sdk/dist/_worker/qoder-worker-runtime.obf.mjs")
+Q_RUNTIME = windows_product_path("GUANJIA_Q_RUNTIME", "Qoder", _Q_REL)
 _PERMISSION = "bypass_permissions"
 _PERMISSIONS = (("full", _PERMISSION), ("accept-edits", "accept_edits"))
 _EFFORTS = ("disabled", "low", "medium", "high", "xhigh", "max")
 _SNAPSHOT = "desktop_snapshot"
+# CLI 冷启动观测基线：国际版 qoder-worker-runtime.obf.mjs（1.1.79-hotfix.18）
+# 冷启动实测约 19s（getDataPolicy 阶段 httpdns 挂起），12s 硬窗必然超时，把健康
+# 账号误判为 identity_unknown 并触发上层鉴权冷却。身份窗口取 35s（≈1.8 倍冷启动
+# + 握手余量）；CLI 真未登录时仍如实返回失败，仅不再把慢启动误判为未登录。
+_IDENTITY_TIMEOUT_S = 35
+# 模型目录驱动内部期限：initialize 握手 60s + get_models 缓存/实时各 8s；外层窗口
+# 须覆盖冷启动（≈19s）与驱动自身期限，让失败以驱动精确原因呈现而非外层截断。
+_CATALOG_TIMEOUT_S = 60
 
 
 def _native_profile(product: str, entry: dict) -> Path | None:
@@ -64,12 +75,13 @@ def _snapshot_refusal(error: dict, profile: dict) -> dict:
     return not_sent_refusal(code)
 
 
-def _login_identity(command: tuple[InstallPath, ...], directory: Path) -> dict | None:
+def _login_identity(command: tuple[InstallPath, ...], directory: Path, product: str) -> dict | None:
     try:
         proc = subprocess.run([*(part.require() for part in command), "status", "--output", "json"],
-                              cwd=directory, env=qoder_login.metadata_env(directory),
+                              cwd=directory, env=qoder_login.metadata_env(directory, product=product),
                               stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                              errors="replace", timeout=12, check=True, creationflags=NO_WINDOW)
+                              errors="replace", timeout=_IDENTITY_TIMEOUT_S, check=True,
+                              creationflags=NO_WINDOW)
         status = json.loads(proc.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
@@ -78,11 +90,12 @@ def _login_identity(command: tuple[InstallPath, ...], directory: Path) -> dict |
     return status if qoder_login.identity_values(status) else None
 
 
-def _profile_error(command: tuple[InstallPath, ...], directory: Path, entry: dict) -> dict | None:
+def _profile_error(command: tuple[InstallPath, ...], directory: Path, entry: dict,
+                   product: str) -> dict | None:
     code = None
     if not qoder_login.has_profile(directory):
         code = "E_ACCOUNT_AUTH_REQUIRED"
-    elif not (status := _login_identity(command, directory)):
+    elif not (status := _login_identity(command, directory, product)):
         code = "E_ACCOUNT_IDENTITY_UNVERIFIED"
     elif not qoder_login.identity_digest_matches(entry.get("identityDigest"), status):
         code = "E_MANAGED_ACCOUNT_CHANGED"
@@ -102,7 +115,7 @@ def _bound_profile(product: str, entry: dict, command: tuple[InstallPath, ...]) 
     """_run/_managed_run 共用的原生档案解析与预检：返回 (native_profile, error)。"""
     native_profile = _native_profile(product, entry)
     if native_profile:
-        return native_profile, _profile_error(command, native_profile, entry)
+        return native_profile, _profile_error(command, native_profile, entry, product)
     return None, None
 
 
@@ -133,13 +146,14 @@ def _qoder_receipt(result: dict, requested_model: str) -> dict:
     return result
 
 
-def _browser_login(command: tuple[InstallPath, ...]) -> BrowserLogin:
+def _browser_login(command: tuple[InstallPath, ...], product: str) -> BrowserLogin:
     def launch(directory):
         return ([*(part.require() for part in command), "login"],
-                {**qoder_login.profile_env(directory), "CI": "1", "BROWSER": "www-browser", "NO_COLOR": "1"})
+                {**qoder_login.profile_env(directory, product=product), "CI": "1",
+                 "BROWSER": "www-browser", "NO_COLOR": "1"})
 
     def confirm(directory, _output):
-        if qoder_login.has_profile(directory) and (status := _login_identity(command, directory)):
+        if qoder_login.has_profile(directory) and (status := _login_identity(command, directory, product)):
             stable = qoder_login.identity_values(status)[0]
             username = status.get("username")
             label = username if isinstance(username, str) and username.strip() else stable
@@ -147,7 +161,8 @@ def _browser_login(command: tuple[InstallPath, ...]) -> BrowserLogin:
                     "identityLabel": label[:2] + "…" + label[-2:] if len(label) > 4 else "已验证账号"}
         return None
 
-    return BrowserLogin(launch, qoder_login.accept_url, confirm, verify_profile_on_exit=True)
+    return BrowserLogin(launch, partial(qoder_login.accept_url, product=product), confirm,
+                        verify_profile_on_exit=True)
 
 
 def _run(driver: str, config_name: str, command: tuple[InstallPath, ...], label: str,
@@ -223,7 +238,8 @@ def _sdk_catalog(product: str, command: tuple[InstallPath, ...], entry: dict, di
                        "authDir": entry.get("authDir"), **snapshot}
             proc = subprocess.run([NODE.require(), str(DRIVERS_DIR / "qoder_models.mjs")],
                                   input=json.dumps(request), capture_output=True, encoding="utf-8",
-                                  timeout=30, creationflags=NO_WINDOW, env=qoder_login.metadata_env(directory))
+                                  timeout=_CATALOG_TIMEOUT_S, creationflags=NO_WINDOW,
+                                  env=qoder_login.metadata_env(directory, product=product))
             result = json.loads(proc.stdout)
         return result["models"], {"reason": result.get("reason")} if not result["models"] else None
     except subprocess.TimeoutExpired:
@@ -236,7 +252,7 @@ def _models(product: str, command: tuple[InstallPath, ...], pool: list) -> tuple
     def discover(entry):
         directory = _native_profile(product, entry)
         if directory:
-            if error := _profile_error(command, directory, entry):
+            if error := _profile_error(command, directory, entry, product):
                 return [], {"reason": {"E_ACCOUNT_AUTH_REQUIRED": "credential_missing",
                                        "E_MANAGED_ACCOUNT_CHANGED": "identity_mismatch"}.get(
                                            error["error_code"], "authentication")}
@@ -268,7 +284,7 @@ def _quota(product: str, command: tuple[InstallPath, ...], entry: dict) -> dict:
         return error
     request.update(snapshot)
     if directory := _native_profile(product, entry):
-        error = _profile_error(command, directory, entry)
+        error = _profile_error(command, directory, entry, product)
         if error:
             return {"status": ("authentication_required" if error["error_code"] == "E_ACCOUNT_AUTH_REQUIRED"
                                else "identity_unknown"),
@@ -276,7 +292,7 @@ def _quota(product: str, command: tuple[InstallPath, ...], entry: dict) -> dict:
                     else "identity_mismatch" if error["error_code"] == "E_MANAGED_ACCOUNT_CHANGED"
                     else "authentication"}
         request["nativeProfile"] = str(directory)
-        if product == "qoder_cn":
+        if product in ("qoder_cn", "qoder"):
             request["cliRuntime"] = command[-1].value()
         else:
             request["wasmPath"] = str(Path(command[-1].value()).parents[1]
@@ -303,11 +319,14 @@ def _backend(driver: str, config_name: str, command: tuple[InstallPath, ...], ad
              model: str, order: int | None = None, extra: tuple[str, ...] = (),
              product: str = "qoder_cn") -> Backend:
     required = (str(ROOT / "vendor" / adapter), *extra)
+    display = {"qoder_cn": "Qoder CN", "qoder": "Qoder"}.get(product, "QoderWork CN")
+    alias = {"qoder_cn": (r"qoder\s*cn",), "qoder": (r"qoder(?!\s*cn)",)}.get(
+        product, (r"qoderwork(?:\s*cn)?",))
     return Backend(partial(_run, driver, config_name, command, adapter, product=product),
                    partial(_models, product, command), required, model, _PERMISSION,
                    permission_options=_PERMISSIONS,
-                   display_name="Qoder CN" if product == "qoder_cn" else "QoderWork CN",
-                   aliases=(r"qoder\s*cn",) if product == "qoder_cn" else (r"qoderwork(?:\s*cn)?",),
+                   display_name=display,
+                   aliases=alias,
                    automatic_order=order, install_paths=tuple(dict.fromkeys((NODE, *command))),
                    managed_run=partial(_managed_run, driver, config_name, command, adapter, product),
                    managed_account_selection=True, managed_efforts=_EFFORTS,
@@ -315,7 +334,7 @@ def _backend(driver: str, config_name: str, command: tuple[InstallPath, ...], ad
                    catalog_policy=CatalogPolicy(cache_tag="sdk-v2", offer_evidence="native_sdk_catalog",
                                                 cache_first=True),
                    quota=partial(_quota, product, command),
-                   browser_login=_browser_login(command))
+                   browser_login=_browser_login(command, product))
 
 
 BACKENDS = {
@@ -325,4 +344,7 @@ BACKENDS = {
     "qoder_cn_cli": _backend("qoder_cn_turn.mjs", "qcn-turn-cfg.json", (NODE, QCN_RUNTIME),
                              "qoder_sdk_qodercn.mjs", "Auto", None,
                              product="qoder_cn"),
+    "qoder_cli": _backend("qoder_turn.mjs", "q-turn-cfg.json", (NODE, Q_RUNTIME),
+                          "qoder_sdk_qoder.mjs", "Auto", None,
+                          product="qoder"),
 }

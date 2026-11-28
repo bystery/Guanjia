@@ -17,12 +17,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import routes
-from butler_lib import (accounts, catalog, login_broker,
+from butler_lib import (accounts, catalog, executor_policy, login_broker,
                         mcp_executor_settings, native_clipboard, project_rules,
                         runtime_config, session_access, setup_probe)
 from butler_lib.backend_browser import SITE_ADAPTERS
@@ -217,14 +218,20 @@ def _picker_state(scope: str | None = None, backend: str | None = None) -> dict:
         executor_futures = [pool.submit(_executor_row, key) for key in targets]
         readiness = [row for row in (f.result() for f in readiness_futures) if row is not None]
         executors = [f.result() for f in executor_futures]
-    return {"readiness": readiness,
-            "selection": catalog.read_selection(),
-            "backends": keys, **runtime_config.host_identity(),
-            "executors": executors,
-            "sessionScope": scope,
-            "sessionAllowed": srv._session_allowed(),
-            "textTools": {"list": "guanjia_models", "set": "guanjia_set_selection",
-                          "probe": "guanjia_probe"}}
+    state = {"readiness": readiness,
+             "selection": catalog.read_selection(),
+             "backends": keys, **runtime_config.host_identity(),
+             "executors": executors,
+             "sessionScope": scope,
+             "sessionAllowed": srv._session_allowed(),
+             "textTools": {"list": "guanjia_models", "set": "guanjia_set_selection",
+                           "probe": "guanjia_probe"}}
+    from butler_lib import dispatch_queue
+    snap = dispatch_queue.snapshot()
+    state["queue"] = {"maxConcurrency": snap["maxConcurrency"],
+                      "queueLength": snap["queueLength"],
+                      "coolingAccounts": snap["coolingAccounts"]}
+    return state
 
 
 def _picker_call(name: str, args: dict) -> dict:
@@ -300,30 +307,85 @@ def _picker_start_browser(args: dict) -> dict:
             'pid': process.pid, 'port': port}
 
 
+def _queue_config_action(values: dict) -> dict:
+    """面板动作 queue-config：无 patch 读配置；带 patch 写入后把
+    maxAccountInFlight 镜像进 executor_policy。
+
+    双写说明：dispatch_queue 的配置是并发行为的单一事实源；executor_policy 里的
+    maxAccountInFlight 只服务轮转自身的在飞门控，两处必须一致，故写队列后立即
+    镜像（config_write 已完成校验，镜像不会引入非法值）。
+    """
+    from butler_lib import dispatch_queue as queue
+    patch = values.get("patch")
+    if patch is None:
+        return queue.config_read()
+    if not isinstance(patch, dict):
+        raise ValueError("patch 必须是 JSON object")
+    queue.config_write(patch)
+    scaffolds = patch.get("scaffolds")
+    if isinstance(scaffolds, dict):
+        for backend, row in scaffolds.items():
+            if isinstance(row, dict) and row.get("maxAccountInFlight") is not None:
+                executor_policy.update(backend, {"maxAccountInFlight": row["maxAccountInFlight"]})
+    return queue.config_read()
+
+
+def _queue_overview_action(values: dict) -> dict:
+    from butler_lib import dispatch_queue
+    return dispatch_queue.queue_overview()
+
+
+def _clear_cooldown_action(values: dict) -> dict:
+    backend, account = values.get("backend"), values.get("account")
+    if not isinstance(backend, str) or not backend or not isinstance(account, str) or not account:
+        raise ValueError("请提供有效的执行者与账号")
+    from butler_lib import dispatch_queue
+    return dispatch_queue.clear_cooldown(backend, account)
+
+
+def picker_actions(scope: str | None) -> dict:
+    """面板动作表单一来源：MCP 会话面板（_tool_picker）与独立面板
+    （picker_http.main，scope 恒为 None）共用。"""
+    return {
+        "init": lambda values: _picker_state(scope, values.get("backend")),
+        "models": lambda values: _picker_call("guanjia_models", values),
+        "select": lambda values: _picker_call("guanjia_set_selection", values),
+        "settings": lambda values: _picker_settings(scope, values),
+        "probe": lambda values: _picker_call("guanjia_probe", values),
+        "manual-path": lambda values: setup_probe.manual_paths(values.get('overrides', {})),
+        "browser-start": _picker_start_browser,
+        "session-access": _save_session_access,
+        "account": _edit_account,
+        "login": lambda values: _account_login(scope, values),
+        "queue-config": _queue_config_action,
+        "queue-overview": _queue_overview_action,
+        "clear-cooldown": _clear_cooldown_action,
+    }
+
+
 def _tool_picker(args: dict) -> dict:
     import mcp_server as srv
     scope = srv._session_scope(args, picker=True)
-    if scope not in srv._local_pickers:
-        srv._local_pickers[scope] = LocalPicker(srv.PICKER_PAGE, {
-            "init": lambda values: _picker_state(scope, values.get("backend")),
-            "models": lambda values: _picker_call("guanjia_models", values),
-            "select": lambda values: _picker_call("guanjia_set_selection", values),
-            "settings": lambda values: _picker_settings(scope, values),
-            "probe": lambda values: _picker_call("guanjia_probe", values),
-            "manual-path": lambda values: setup_probe.manual_paths(values.get('overrides', {})),
-            "browser-start": _picker_start_browser,
-            "session-access": lambda values: _save_session_access(values),
-            "account": _edit_account,
-            "login": lambda values: _account_login(scope, values),
-        })
-    return {**_picker_state(scope), "panelUrl": srv._local_pickers[scope].url,
-            "openHint": "在本机浏览器打开此链接。"}
+    picker = srv._local_pickers.get(scope)
+    if picker is None or picker.key is None:
+        # key 为 None 的是复用占位（面板归其他进程所有），不缓存：每次重探，
+        # 属主退出释放端口后本进程可自动接管。固定端口下首个会话绑定成功，
+        # 其余会话复用同一地址。
+        fresh, reused = LocalPicker.attach_or_create(srv.PICKER_PAGE, picker_actions(scope))
+        if reused:
+            sys.stderr.write(f"已有健康的管家面板在 {fresh.url} 运行，复用\n")
+        else:
+            srv._local_pickers[scope] = fresh
+        picker = fresh
+    panel_url = picker.url + ("#" + picker.key if picker.key else "")
+    return {**_picker_state(scope), "panelUrl": panel_url,
+            "openHint": "在本机浏览器打开此链接（裸链接亦可，key 已注入页面）。"}
 
 
 def _tool_picker_action(args: dict) -> dict:
     import mcp_server as srv
     key, name, values = args.get("key"), args.get("action"), args.get("args")
-    if not isinstance(key, str) or not isinstance(values, dict) or name not in ("init", "session-access", "account", "login", "settings", "manual-path", "browser-start"):
+    if not isinstance(key, str) or not isinstance(values, dict) or name not in ("init", "session-access", "account", "login", "settings", "manual-path", "browser-start", "queue-config", "queue-overview", "clear-cooldown"):
         raise _ToolError("E_PICKER_ACTION", "无效的面板操作")
     if name == "init" and values.get("backend") is not None:
         try:
