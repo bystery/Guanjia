@@ -22,11 +22,17 @@
   dry_run 只统计不删。
 - 第一层回收只修剪 run 内的可弃临时产物（wb-attempt-*/CLI 原始日志/浏览器中间
   产物）、有 ack 证明的已消费通知、过期 workflow 定位索引、无独有交付的工作流
-  副本：证据文件与 run 目录本身不在这里删；判不了的一律保留并计 kept。
+  副本：证据文件与 run 目录本身不在这里删；判不了的一律保留并计 kept。临时产物
+  用独立的 2 小时窗口（TEMP_WORKDIR_MAX_AGE_SECONDS），与续聊/审计骨架的 24 小时
+  保留期解耦——骨架（order/receipt/chain-result/native-*/managed-sessions）满
+  24 小时才随 run 整体回收。
+- 无失败证据的 unknown run 不再永久滞留：无活进程（或无 runner.pid）且定案超过
+  UNKNOWN_ORPHAN_MAX_AGE_SECONDS 时按僵尸回收；有活进程/无法证死一律保留。
 - 自动触发每小时最多一次（时间戳/触发计数落 data_dir()/last-gc.json）；
-  首次触发只 dry_run 统计，连续第二次触发才真删——保守灰度。单目录异常
-  跳过并计数，绝不中断整批（fail-fast）。低频磁盘维护（housekeeping）挂在
-  同一触发点但按天节流，报告并入返回值，异常不拖垮 GC。
+  首次触发只 dry_run 统计整目录回收，连续第二次触发才真删——保守灰度；可弃
+  临时产物的 2 小时窗口不受灰度限制，自动触发首轮即清理。单目录异常跳过并
+  计数，绝不中断整批（fail-fast）。低频磁盘维护（housekeeping）挂在同一触发
+  点但按天节流，报告并入返回值，异常不拖垮 GC。
 """
 from __future__ import annotations
 
@@ -39,24 +45,25 @@ import sys
 import time
 from pathlib import Path
 
-from . import dispatch_contract, housekeeping, managed_cli, process_identity, runtime_config
+from . import dispatch_contract, fs_safety, housekeeping, managed_cli, process_identity, runtime_config
 from .dispatch_contract import TERMINAL_DISPATCH_STATES as _TERMINAL_DISPATCH_STATES
 from .dispatch_contract import dispatch_state as _derive_dispatch_state
 from .recovery import (CANCEL_GRACE_SECONDS, CANCEL_REQUEST_FILENAME,
-                       RUNNER_PID_FILENAME,
-                       _iso_epoch)  # 单一时间解析权威（recovery 内部函数，跨模块复用避免第三份实现）
-from .storage import file_lock, now_iso, write_json
+                       RUNNER_PID_FILENAME)
+from .storage import file_lock, iso_epoch, now_iso, write_json
 
 GC_STATE_FILENAME = "last-gc.json"
 GC_STATE_SCHEMA = "butler-runs-gc/1"
-# 删除范围版本：0.7.8 起会话 home 目录树与 notifications 进入回收范围
-# （0.7.6 只删 run 目录与 <runId>.json 指针）。last-gc.json 跨升级持久，
-# 版本变化时 dryRunCount 归零重新灰度——否则 0.7.6 攒下的 dry-run 计数会让
-# 升级后首次触发直接真删，"首次触发只统计"的承诺对升级用户落空。
-# 4：第一层回收（run 内临时产物、已消费通知、过期索引、可确认丢弃的工作流副本）
-# 进入删除范围，属范围变更——灰度必须重新起算（3 是保留窗收紧的那一版）。
-GC_SCOPE_VERSION = 4
+# 删除范围版本：last-gc.json 跨升级持久，范围变化时 dryRunCount 归零重新
+# 灰度——否则旧版本攒下的 dry-run 计数会让升级后首次触发直接真删，"首次
+# 触发只统计"的承诺对升级用户落空。范围变更必须重新起算灰度。
+GC_SCOPE_VERSION = 5
 GC_MIN_INTERVAL_SECONDS = 3600  # 自动触发节流：每小时最多一次
+# 第一层临时产物（wb-attempt-*/CLI 原始日志/浏览器中间产物）独立保留窗：run
+# 结束后 2 小时即清，续聊/审计骨架仍按 24 小时保留（避免与跨轮 continueFrom 冲突）。
+TEMP_WORKDIR_MAX_AGE_SECONDS = 2 * 3600
+# 无失败证据的 unknown run 的僵尸兜底窗：超过即按回收处理，防永久滞留。
+UNKNOWN_ORPHAN_MAX_AGE_SECONDS = 24 * 3600
 # 孤儿清扫的指针新鲜度门：managed_cli.reserve 在锁内写指针后，run 目录要等
 # 调用方下一步才创建（毫秒~几十毫秒窗口）——刚写过的指针指向不存在的 run
 # 目录 ≠ 链已死，可能是正在建立。指针 1 小时内动过就跳过本轮清扫。
@@ -68,6 +75,7 @@ GC_DELETE_CAP_PER_TRIGGER = 100
 # 整个 run 目录的删除不在这里（后者由上面的定态判定负责）。
 _RUN_TEMP_DIR_PREFIXES = ("wb-attempt-",)  # 单轮 workbuddy 在 run 内建的临时 home
 _RUN_TEMP_LOG_PREFIXES = ("workbuddy-cli", "antigravity-cli")  # 原始 CLI 日志前缀
+_RUN_TEMP_LOG_SUFFIXES = (".stdout.log", ".stderr.log")  # 原始 CLI 标准输出/错误日志
 # 证据文件：任何回收路径都绕开（Qoder 续聊身份核验读 native-io.log，steer-* 是
 # 转向账本；其余是回执/验收/监视证据）。按名字前缀判定，避免未来变体被误删。
 _RUN_EVIDENCE_NAMES = frozenset({
@@ -165,7 +173,7 @@ def _cancel_pending(run_dir: Path) -> bool:
     if not request_path.is_file():
         return False
     request = managed_cli.read(request_path)
-    requested = _iso_epoch(request.get("requestedAt"))
+    requested = iso_epoch(request.get("requestedAt"))
     if requested is None:
         try:
             requested = request_path.stat().st_mtime
@@ -195,7 +203,7 @@ def _settlement_epoch(run_dir: Path, receipt: dict, chain: dict) -> float:
                 (chain_receipt or {}).get("repairedAt"),
                 (chain_receipt or {}).get("finishedAt"),
                 chain.get("finishedAt") if isinstance(chain, dict) else None):
-        ts = _iso_epoch(raw)
+        ts = iso_epoch(raw)
         if ts is not None:
             candidates.append(ts)
     if not candidates:
@@ -206,13 +214,15 @@ def _settlement_epoch(run_dir: Path, receipt: dict, chain: dict) -> float:
     return max(candidates) if candidates else float("inf")
 
 
-def _gc_candidate(run_dir: Path, cutoff: float, pid_source=None) -> dict | None:
+def _gc_candidate(run_dir: Path, cutoff: float, pid_source=None,
+                  orphan_cutoff: float | None = None) -> dict | None:
     """安全条件全过 → 删除候选（含定案时间/backend）；任一不满足 → None。
 
-    已定态（settlement_state 非 None）→ 候选；unknown/缺失 → 只有独立失败
-    证据（facts.execution.status ∈ {failed,not_sent} 或 runner 确死）且超窗
-    才进候选——删的是证据，dispatchState 仍如实标 unknown。无显式终态且
-    带未决取消的 run 一律保留到 recovery 定案。"""
+    已定态（settlement_state 非 None）→ 候选；unknown/缺失 → 有独立失败证据
+    （facts.execution.status ∈ {failed,not_sent} 或 runner 确死）且超窗才进
+    候选——删的是证据，dispatchState 仍如实标 unknown。无失败证据的 unknown
+    在 orphan_cutoff（僵尸兜底窗）之外且无活进程/无法证死时才进候选，evidence
+    标注 orphan-timeout。无显式终态且带未决取消的 run 一律保留到 recovery 定案。"""
     receipt = managed_cli.read(run_dir / "receipt.json")
   # chain-result 是全量大文件（含回复正文），只在 receipt 缺失时才读——receipt
   # 在案而非终态（unknown/not_sent）的 run 本来就必须保留，读 chain 也改变不了
@@ -229,11 +239,23 @@ def _gc_candidate(run_dir: Path, cutoff: float, pid_source=None) -> dict | None:
     evidence = None
     if state is None:
         evidence = _failure_evidence(run_dir, receipt, chain, pid_source)
-        if evidence is None:
-            return None  # 无失败证据：保留，绝不毁证
+        if evidence is None and orphan_cutoff is None:
+            return None  # 无失败证据且未启用僵尸兜底：保留，绝不毁证
+    orphan = state is None and evidence is None
     age_epoch = _settlement_epoch(run_dir, receipt, chain or {})
-    if age_epoch > cutoff:
-        return None  # 距今不足阈值
+    if orphan:
+        if age_epoch > orphan_cutoff:
+            return None  # 僵尸兜底未到窗
+        if (run_dir / RUNNER_PID_FILENAME).is_file():
+            try:
+                pids = pid_source() if pid_source is not None else _system_pid_set()
+                if not runner_pid_dead(run_dir, pids):
+                    return None  # 进程仍活/无法证死：绝不按僵尸删
+            except Exception:
+                return None  # 探活通道异常按"无法证死"保留（fail-closed）
+        evidence = "orphan-timeout"
+    elif age_epoch > cutoff:
+        return None  # 定态/失败证据路径：距今不足阈值
     backend = None
     for src in (receipt, chain.get("receipt") if isinstance(chain, dict) else None, chain):
         if isinstance(src, dict) and src.get("backend"):
@@ -303,20 +325,11 @@ class _PidBatch:
 # collect_garbage：主入口
 # ---------------------------------------------------------------------------
 
-def _rmtree_force(path: Path) -> None:
-    """Windows 下只读文件会让 rmtree 抛 PermissionError：先整树解除只读
-    再删。单文件仍失败 → 抛给调用方按 fail-fast 计数跳过。直接删除，
-    不归档（产品决定）。"""
-    for root, _dirs, files in os.walk(path):
-        for name in files:
-            try:
-                os.chmod(os.path.join(root, name), stat.S_IWRITE)
-            except OSError:
-                pass
-    shutil.rmtree(path)
+_rmtree_force = fs_safety.rmtree_force
 
 
-def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = False) -> dict:
+def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = False,
+                    force_temp: bool = False) -> dict:
     """删除满足全部安全条件的已定态 run 目录 + 其 managed-sessions/<runId> 条目。
 
     安全条件（缺一不可）：receipt.json 或 chain-result.json 在案且
@@ -329,11 +342,15 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
     第一层回收分报告 workdirs/consumedNotifications/workflowIndexes/
     workflowCopies——各自 examined/removed/kept/errors/examples）。
     dry_run 只统计不删；真删按 GC_DELETE_CAP_PER_TRIGGER 分批（最老优先），
-    其余计入 deferred 等下一轮触发。"""
+    其余计入 deferred 等下一轮触发。force_temp=True 时第一层可弃临时产物不受
+    dry_run 灰度限制（自动触发首轮即清 2 小时窗口外的 wb-attempt-*/CLI 日志）。"""
     runs_root = Path(runs_root)
+    now = time.time()
     out = {"examined": 0, "removed": 0, "removedSessions": 0, "kept": 0,
            "examples": [], "dryRun": bool(dry_run), "errors": 0, "deferred": 0}
-    cutoff = time.time() - older_than_days * 86400
+    cutoff = now - older_than_days * 86400
+    orphan_cutoff = now - UNKNOWN_ORPHAN_MAX_AGE_SECONDS
+    temp_cutoff = now - TEMP_WORKDIR_MAX_AGE_SECONDS
     try:
         children = sorted(runs_root.iterdir())
     except OSError:
@@ -346,7 +363,7 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
             continue
         out["examined"] += 1
         try:
-            verdict = _gc_candidate(child, cutoff, pid_source)
+            verdict = _gc_candidate(child, cutoff, pid_source, orphan_cutoff)
         except Exception:
             out["kept"] += 1  # 单目录异常按保留处理，不中断整批（fail-fast）
             continue
@@ -389,7 +406,7 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
             out["examples"].append(example)
     _gc_orphan_sessions(runs_root, out, dry_run)
     _gc_notifications(runs_root, cutoff, out, dry_run)
-    _sweep_run_workdirs(children, cutoff, out, dry_run)
+    _sweep_run_workdirs(children, temp_cutoff, out, dry_run and not force_temp)
     _sweep_workflow_indexes(cwds, cutoff, out, dry_run)
     _sweep_workflow_copies(cwds, cutoff, out, dry_run)
     return out
@@ -534,7 +551,8 @@ def _run_temp_targets(run_dir: Path):
             continue  # 证据不碰；链接不跟随（删链接会误伤工作区外目标）
         if entry.is_dir() and name.startswith(_RUN_TEMP_DIR_PREFIXES):
             yield entry
-        elif entry.is_file() and name.startswith(_RUN_TEMP_LOG_PREFIXES):
+        elif entry.is_file() and (name.startswith(_RUN_TEMP_LOG_PREFIXES)
+                                  or name.endswith(_RUN_TEMP_LOG_SUFFIXES)):
             yield entry
     browser = run_dir / "browser"
     if browser.is_dir() and not browser.is_symlink():
@@ -666,7 +684,7 @@ def _workflow_index_drop_reason(entry: dict, cutoff: float) -> str | None:
     summary = managed_cli.read(state_dir / "workflow-summary.json")
     if not summary or not _summary_terminal(summary):
         return None
-    finished = _iso_epoch(summary.get("finished_at"))
+    finished = iso_epoch(summary.get("finished_at"))
     if finished is None or finished > cutoff:
         return None
     return "summary-expired"
@@ -739,14 +757,51 @@ def _sweep_workflow_indexes(cwds, cutoff: float, out: dict, dry_run: bool) -> No
                                      "detail": str(exc)})
 
 
+def _git_worktree_remove(path: Path) -> bool:
+    """副本是 git worktree 时先在主仓注销（.git 文件 → <main>/.git/worktrees/）。
+    注销成功目录即被删除；失败则交由 rmtree 并 prune 注册表。"""
+    pointer = path / ".git"
+    try:
+        if not pointer.is_file():
+            return False
+        text = pointer.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    if not text.startswith("gitdir:"):
+        return False
+    gitdir = Path(text.partition(":")[2].strip())
+    if not gitdir.is_absolute():
+        gitdir = (path / gitdir).resolve()
+    if gitdir.parent.name != "worktrees":
+        return False
+    repo_root = gitdir.parent.parent.parent
+    try:
+        result = subprocess.run(["git", "-C", str(repo_root), "worktree", "remove",
+                                 "--force", str(path)], capture_output=True, text=True,
+                                timeout=120,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode == 0:
+        return True
+    try:
+        subprocess.run(["git", "-C", str(repo_root), "worktree", "prune"],
+                       capture_output=True, text=True, timeout=120,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
 def _copy_drop_reason(copy_dir: Path, delivered_path: str) -> str | None:
     """工作流副本能否回收：None=可删（无独有交付），否则返回保留原因。
 
-    只有两种可删证据：副本为空/无文件，或 summary 的 delivered_path 指向副本
-    之外且路径真实存在（交付已落地别处）。delivered_path 为 null/不可读/指向
-    副本内/路径不存在 → 一律保留，绝不按目录 mtime/大小/hash 猜交付已落地。"""
+    只有两种可删证据：副本为空/无文件（worktree 的 .git 指针文件不算交付），
+    或 summary 的 delivered_path 指向副本之外且路径真实存在（交付已落地别处）。
+    delivered_path 为 null/不可读/指向副本内/路径不存在 → 一律保留，绝不按
+    目录 mtime/大小/hash 猜交付已落地。"""
     try:
-        empty = not any(p.is_file() for p in copy_dir.rglob("*"))
+        empty = not any(p.is_file() and p.name != ".git" for p in copy_dir.rglob("*"))
     except OSError:
         return "kept-unreadable"
     if empty:
@@ -834,7 +889,8 @@ def _sweep_workflow_copies(cwds, cutoff: float, out: dict, dry_run: bool) -> Non
                                              "copy": copy_dir.name, "reason": "dry-run"})
                     continue
                 try:
-                    _rmtree_force(copy_dir)
+                    if not _git_worktree_remove(copy_dir):
+                        _rmtree_force(copy_dir)
                 except OSError as exc:
                     report["errors"] += 1
                     report["kept"] += 1
@@ -959,8 +1015,10 @@ def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
     dry_runs = dry_runs if isinstance(dry_runs, int) and dry_runs >= 0 else 0
     if state.get("scopeVersion") != GC_SCOPE_VERSION:
         dry_runs = 0  # 删除范围变了（升级）：灰度重新起算，新范围首触发必 dry-run
-    dry_run = dry_runs < 1  # 首次触发只统计，下一轮才真删
-    result = collect_garbage(runs_root, dry_run=dry_run)
+    dry_run = dry_runs < 1  # 首次触发只统计整目录回收，下一轮才真删
+    # 可弃临时产物（2 小时窗）不受灰度限制：首轮自动触发即清理，无需人工
+    # 连续触发两次才能压下 wb-attempt-* 的磁盘占用。
+    result = collect_garbage(runs_root, dry_run=dry_run, force_temp=True)
     housekeeping_report = None
     last_housekeeping = state.get("lastHousekeepingAt")
     if (not isinstance(last_housekeeping, (int, float))

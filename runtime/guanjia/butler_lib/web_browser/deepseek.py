@@ -233,8 +233,8 @@ class DeepSeekAdapter(SiteAdapterBase):
             "events": ["change", "input"],
             "cardCounts": {"before": before, "after": after},
             "cards": cards,
-            "files": [{"name": f["name"], "path": f["path"], "sha256": f["sha256"],
-                       "size": f["size"], "newCards": expected[f["name"]]} for f in files],
+            "files": [{"name": f["name"], "path": f["path"], "size": f["size"],
+                       "mtime_ns": f["mtime_ns"], "newCards": expected[f["name"]]} for f in files],
             "verifiedAt": clock(),
             "note": "new cards visible; not proof the site read the bytes, not proof of send",
         }

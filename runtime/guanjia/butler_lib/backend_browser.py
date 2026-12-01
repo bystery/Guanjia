@@ -54,7 +54,8 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .backend_runtime import LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NODE, Backend, CatalogPolicy, ModelDiscovery
+from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NODE,
+                              Backend, CatalogPolicy, ModelDiscovery)
 from .dispatch_contract import (BACKEND_UNAVAILABLE, CANCELLED, COMPLETED, NOT_SENT, UNKNOWN,
                                 QUOTA_PROMPT_REPLY_WARNING, DispatchReceipt, ExecutionProfile,
                                 detect_quota_prompt_reply)

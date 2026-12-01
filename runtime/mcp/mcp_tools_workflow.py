@@ -6,34 +6,34 @@
 分离启动 mcp_workflow_runner、续跑前的状态/路径再校验（信任边界）。
 编排状态源仍是各 stateDir 的 orchestrator-state.json（butler_lib.orchestrator）。
 
-共享助手（会话归属/允许根/分离启动）在 mcp_server；本模块在调用时
-`import mcp_server as srv` 晚绑定——无循环导入，且对 mcp_server 属性的
-测试补丁（如 WORKFLOW_RUNNER_PY / _spawn_runner_detached）对本模块可见。
 """
 from __future__ import annotations
 
 import json
 import os
-import sys
 import time
 import uuid
 from pathlib import Path
 
-import routes
-from butler_lib import dag, session_access
-from butler_lib.backends import get_backend
+from butler_lib import dag, orders, session_access
+from butler_lib.backends import backend_name, get_backend
 from butler_lib.dag import Dag, normalize_plan
 from butler_lib.dispatch_queue import DIRECT_WEB_BACKENDS as _WEB_DIRECT_BACKENDS
-from butler_lib.path_security import realpath as _realpath, within as _within
-from butler_lib.storage import STATE_FILENAME, file_lock
+from butler_lib.path_security import anchor_path, realpath as _realpath, within as _within
+from butler_lib.storage import STATE_FILENAME, file_lock, write_json
 from butler_lib.tool_errors import ToolError as _ToolError
+
+from .mcp_context import McpContext, check_session_access, require
+
+WORKFLOW_INDEX_NAME = ".butler-workflow-index.json"
+WORKFLOW_INDEX_SCHEMA = "butler-workflow-index/1"
+WORKFLOW_INDEX_MAX = 20
 
 
 def _workflow_index_read(cwd) -> list | None:
     """读 cwd 的 workflow 定位索引（最新在前）；不存在/损坏 → None（调用方如实
     省略或拒绝，不推测）。"""
-    import mcp_server as srv
-    idx = Path(cwd) / srv.WORKFLOW_INDEX_NAME
+    idx = Path(cwd) / WORKFLOW_INDEX_NAME
     if not idx.is_file():
         return None
     try:
@@ -49,14 +49,13 @@ def _workflow_index_add(cwd, entry: dict) -> None:
     """把 workflow 定位指针原子合并进 cwd 索引（.tmp + os.replace，
     仿 runner 的 write_summary；最新在前，上限 WORKFLOW_INDEX_MAX 条；同
     workflowId 去重）。不承载编排状态——只是状态目录查找表。"""
-    import mcp_server as srv
-    idx = Path(cwd) / srv.WORKFLOW_INDEX_NAME
+    idx = Path(cwd) / WORKFLOW_INDEX_NAME
     with file_lock(idx.with_suffix(".lock")):
         items = _workflow_index_read(cwd) or []
         items = [e for e in items if e.get("workflowId") != entry.get("workflowId")]
         items.insert(0, entry)
-        routes.write_json(idx, {"schema": srv.WORKFLOW_INDEX_SCHEMA,
-                                "workflows": items[:srv.WORKFLOW_INDEX_MAX]})
+        write_json(idx, {"schema": WORKFLOW_INDEX_SCHEMA,
+                                "workflows": items[:WORKFLOW_INDEX_MAX]})
 
 
 def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
@@ -92,8 +91,10 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
             return {"ok": False, "error": "E_BAD_BACKEND",
                     "detail": "task[%s].backend 必须是字符串；省略即由统一队列自动分配"
                               % t.get("id")}
-        backend = (routes.backend_name(raw_backend)
+        backend = (backend_name(raw_backend)
                    if isinstance(raw_backend, str) and raw_backend.strip() else None)
+        if raw_backend and raw_backend.strip() and backend is None:
+            return {"ok": False, "error": "E_BAD_BACKEND", "detail": t.get("id")}
         if backend is not None and backend not in _WEB_DIRECT_BACKENDS:
           # 显式点名 CLI 执行者是旧契约的残留意图，必须可见地拒绝并指引回队列，
           # 绝不静默丢弃 backend 转队列（任务级显式意图要如实反馈，点名哪个任务）。
@@ -110,17 +111,17 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
           # "无 backend" 识别队列订单（交付闸照常适用，统一队列只调度 CLI）。
             t.pop("backend", None)
         else:
-            if error := routes.validate_options(t, backend):
+            if error := orders.validate_options(t, backend):
                 return {"ok": False, "error": error, "detail": t.get("id")}
             if managed or t.get("expectedReply") is not None:
                 adapter = get_backend(backend)
-                if (not adapter.managed_run or t.get("fallbackBackend") or t.get("fallback_backends")
+                if (not adapter.managed_run
                         or t.get("effort") not in (None, "product_default", *adapter.managed_efforts)):
                     return {"ok": False, "error": "E_MANAGED_OPTIONS", "detail": t.get("id")}
             t["backend"] = backend
         t_cwd = str(t.get("cwd") or "").strip()
   # 生效 cwd：task 自带 cwd 优先（相对则以顶层真实 cwd 为基准），否则顶层
-        eff_raw = routes.anchor_path(t_cwd, top_real) if t_cwd else top_real
+        eff_raw = anchor_path(t_cwd, top_real) if t_cwd else top_real
         effective = _realpath(eff_raw)
         if effective is None or (roots and not _within(effective, roots)):
             return {"ok": False, "error": "E_TASK_CWD_OUTSIDE_ALLOWED_ROOTS",
@@ -132,7 +133,7 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
             new_ap = []
             for p in ap:
                 ps = str(p)
-                q_raw = routes.anchor_path(ps, effective)
+                q_raw = anchor_path(ps, effective)
                 q = _realpath(q_raw)
                 if q is None or (roots and not _within(q, roots)):
                     return {"ok": False, "error": "E_TASK_ALLOWED_PATH_OUTSIDE_ROOTS",
@@ -191,33 +192,24 @@ def _validate_resume_plan_paths(plan: dict, roots: list) -> str | None:
         if not isinstance(t, dict):
             continue
         t_cwd = str(t.get("cwd") or "").strip()
-        eff = routes.anchor_path(t_cwd, plan_cwd) if t_cwd else plan_cwd
+        eff = anchor_path(t_cwd, plan_cwd) if t_cwd else plan_cwd
         if roots and not _within(eff, roots):
             return ("task[%s].cwd 不在任何允许根内或无法解析: %s（resolved=%r）"
                     % (t.get("id"), t_cwd or plan_cwd, _realpath(eff)))
         for p in (t.get("allowedPaths") or []):
             ps = str(p)
-            q_raw = routes.anchor_path(ps, eff)
+            q_raw = anchor_path(ps, eff)
             if roots and not _within(q_raw, roots):
                 return ("task[%s].allowedPaths 项不在任何允许根内: %s（resolved=%r）"
                         % (t.get("id"), ps, _realpath(q_raw)))
     return None
 
 
-def _check_workflow_task_access(task: dict) -> None:
-    import mcp_server as srv
-    alternatives = task.get("fallback_backends")
-    if alternatives is not None and not isinstance(alternatives, list):
-        raise _ToolError("E_BAD_PLAN", "fallback_backends（备用执行者）须为列表")
-    srv._check_session_access(task.get("backend"), task.get("fallbackBackend"), *(alternatives or []))
-
-
-def _workflow_cwd_guard(cwd_raw: str) -> tuple[list, dict | None]:
+def _workflow_cwd_guard(ctx: McpContext, cwd_raw: str) -> tuple[list, dict | None]:
     """workflow/resume 同款 cwd 允许根门（配置了才启用；_within 内部 realpath，
     junction/symlink 按真实目标判定）。返回 (roots, 错误回执|None)；roots 供
     后续 plan 路径校验复用，避免两处各读一次配置。"""
-    import mcp_server as srv
-    roots, source = srv._allowed_roots()
+    roots, source = ctx.allowed_roots()
     if roots and not _within(cwd_raw, roots):
         return roots, {"accepted": False, "error": "E_CWD_OUTSIDE_ALLOWED_ROOTS",
                        "detail": "cwd 不在任何允许根内: %s（允许根 source=%s）" % (cwd_raw, source),
@@ -225,17 +217,7 @@ def _workflow_cwd_guard(cwd_raw: str) -> tuple[list, dict | None]:
     return roots, None
 
 
-def _workflow_runner_missing() -> dict:
-    """workflow/resume 同款运行器缺失回执（找不到执行体如实报错，绝不静默
-    伪造提交成功）。"""
-    import mcp_server as srv
-    return {"accepted": False, "error": "E_RUNNER_MISSING",
-            "detail": ("找不到 butler_lib/mcp_workflow_runner.py（BASE_DIR=%s 及其"
-                       "上溯均未命中），请重新安装插件后重试" % srv.BASE_DIR),
-            "isError": True}
-
-
-def _tool_workflow(args: dict) -> dict:
+def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     """多任务工作流（异步立即返回）：校验允许根（真实路径）→ plan 落盘
     cwd/.butler-workflow-<ts>-<uuid6>/plan.json → 分离启动
     butler_lib.mcp_workflow_runner（runner 内构造 butler_lib.orchestrator.
@@ -243,11 +225,10 @@ def _tool_workflow(args: dict) -> dict:
     费用门/契约闸/重复派工闸全部继承）→ 立即返回 workflowId，并把定位指针原子
     合并进 cwd 的 workflow 索引（新窗口续跑入口用）。编排状态 =
     <stateDir>/orchestrator-state.json（状态源唯一），用 guanjia_status(cwd=
-    <stateDir>) 轮询；结果摘要落 <stateDir>/workflow-summary.json（异常也落，
+    <stateDir>, detail="full") 轮询；结果摘要落 <stateDir>/workflow-summary.json（异常也落，
     防卡 running）。"""
-    import mcp_server as srv
     plan = args.get("plan")
-    cwd_raw = str(srv._require(args, "cwd"))
+    cwd_raw = str(require(args, "cwd"))
     if not isinstance(plan, dict):
         return {"accepted": False, "error": "E_BAD_PLAN",
                 "detail": "plan 必须是含非空 tasks 数组的 JSON object", "isError": True}
@@ -262,7 +243,7 @@ def _tool_workflow(args: dict) -> dict:
         return {"accepted": False, "error": "E_BAD_PLAN",
                 "detail": "plan 必须是含非空 tasks 数组的 JSON object", "isError": True}
 
-    roots, roots_error = _workflow_cwd_guard(cwd_raw)
+    roots, roots_error = _workflow_cwd_guard(ctx, cwd_raw)
     if roots_error is not None:
         return roots_error
 
@@ -289,17 +270,15 @@ def _tool_workflow(args: dict) -> dict:
   # 上游产物对下游不可见，提交回执明确提示改法（用户就是要并行互不相干任务
   # 时可忽略）。
     dep_warnings = workflow_dependency_warnings(plan)
-    scope = srv._session_scope(args)
+    scope = ctx.session_scope(args)
     for task in plan["tasks"]:
-        _check_workflow_task_access(task)
+        check_session_access(task.get("backend"))
     plan.pop("sessionScope", None)
     plan.pop("ownerSessionId", None)
-    plan["sessionScope"] = scope or srv._connection_scope
+    plan["sessionScope"] = scope or ctx.connection_scope
     if args.get("ownerSessionId"):
         plan["ownerSessionId"] = args["ownerSessionId"]
 
-    if srv.WORKFLOW_RUNNER_PY is None:
-        return _workflow_runner_missing()
 
   # stateDir 建在解析后的真实 cwd 下（与 plan.cwd/索引指针同口径）
     cwd = Path(_realpath(cwd_raw) or cwd_raw)
@@ -337,10 +316,9 @@ def _tool_workflow(args: dict) -> dict:
     summary_path = state_dir / "workflow-summary.json"
     log_path = state_dir / "workflow-runner.log"
 
-    srv._spawn_runner_detached(
-        [sys.executable, str(srv.WORKFLOW_RUNNER_PY), str(plan_path),
-         str(state_dir), str(summary_path)], log_path,
-        extra_env=srv._runner_extra_env())
+    ctx.spawn_runner_detached(
+        [*ctx.workflow_runner_command, str(plan_path),
+         str(state_dir), str(summary_path)], log_path)
 
   # 提交成功后把定位指针原子合并进 cwd 索引（新窗口续跑入口的查找表）
     _workflow_index_add(cwd, {
@@ -357,7 +335,7 @@ def _tool_workflow(args: dict) -> dict:
         "status": "workflow_submitted_async",
         "note": ("立即把 runtime/mcp/watch_workflow.py <stateDir> 挂成宿主后台任务；"
                  "workflow-summary.json 落盘时它输出完成事件并退出（唤醒主会话）。"
-                 "也可用 guanjia_status(cwd=<stateDir>) 查询编排现状"
+                 '也可用 guanjia_status(cwd=<stateDir>, detail="full") 查询编排现状'
                  "（orchestrator-state.json）；结果摘要在 <stateDir>/workflow-summary.json"),
     }
     if dep_warnings:
@@ -365,16 +343,15 @@ def _tool_workflow(args: dict) -> dict:
     return receipt
 
 
-def _tool_workflow_resume(args: dict) -> dict:
+def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
     """新窗口续跑最薄入口（复用现有编排器，不建第二套账本）：从 cwd 的
     workflow 定位索引定位 stateDir（workflowId 缺省取最新一条），校验
     <stateDir>/orchestrator-state.json 存在且含 plan 后，分离启动
     butler_lib.mcp_workflow_runner --resume（同款 DETACHED+BREAKAWAY）。证据门控
     （receipt 补账/冻结判定/在途不重派）由 orchestrator.resume() 现有逻辑继承——
     本工具只做定位与校验，无索引/无状态文件一律如实拒绝，绝不伪造续跑成功。"""
-    import mcp_server as srv
-    cwd_raw = str(srv._require(args, "cwd"))
-    roots, roots_error = _workflow_cwd_guard(cwd_raw)
+    cwd_raw = str(require(args, "cwd"))
+    roots, roots_error = _workflow_cwd_guard(ctx, cwd_raw)
     if roots_error is not None:
         return roots_error
     cwd = Path(cwd_raw)
@@ -386,10 +363,10 @@ def _tool_workflow_resume(args: dict) -> dict:
     if items is None:
         return {"accepted": False, "error": "E_NO_WORKFLOW_INDEX",
                 "detail": "cwd 下无 workflow 定位索引（%s）：本工具只续跑由 "
-                          "guanjia_workflow 提交过的 workflow" % (cwd / srv.WORKFLOW_INDEX_NAME),
+                          "guanjia_workflow 提交过的 workflow" % (cwd / WORKFLOW_INDEX_NAME),
                 "isError": True}
-    scope = srv._session_scope(args)
-    items = srv._visible_workflows(cwd, items, scope)
+    scope = ctx.session_scope(args)
+    items = ctx.visible_workflows(cwd, items, scope)
     wf_id = str(args.get("workflowId") or "").strip()
     if wf_id:
         entry = next((e for e in items
@@ -440,7 +417,7 @@ def _tool_workflow_resume(args: dict) -> dict:
     if untrusted is not None:
         return {"accepted": False, "error": "E_RESUME_STATE_UNTRUSTED",
                 "detail": untrusted, "isError": True}
-    if not srv._record_visible(state["plan"], scope):
+    if not ctx.record_visible(state["plan"], scope):
         raise _ToolError("E_SESSION_SCOPE_MISMATCH", "请从原主对话恢复此工作流")
     scope = session_access.recorded_scope(state["plan"])
     for task in state["plan"].get("tasks") or []:
@@ -449,29 +426,26 @@ def _tool_workflow_resume(args: dict) -> dict:
                     "detail": "plan.tasks 条目必须是 object", "isError": True}
         raw_backend = task.get("backend")
         if isinstance(raw_backend, str) and raw_backend.strip() \
-                and routes.backend_name(raw_backend) is None:
+                and backend_name(raw_backend) is None:
           # 显式 backend 不在当前支持列表：历史计划照旧如实拒绝（不猜测改派）。
-          # 无 backend 的队列任务合法（Module C），续跑出槽时由队列分配执行者。
+          # 无 backend 的队列任务合法，续跑出槽时由队列分配执行者。
             return {"accepted": False, "error": "E_BACKEND_ARCHIVED_OR_UNKNOWN",
                     "detail": "task[%s] 的执行者不在当前支持列表: %s"
                               % (task.get("id"), raw_backend), "isError": True}
-        _check_workflow_task_access(task)
-    if srv.WORKFLOW_RUNNER_PY is None:
-        return _workflow_runner_missing()
+        check_session_access(task.get("backend"))
   # 索引里的 summaryFile 不作写入路径——索引可被允许根内
   # 的会话篡改，照写等于任意路径建目录+覆写文件。summary 一律落在 stateDir 之下
   # （write_summary 本就只写这一个文件），索引字段仅作展示回显。
     summary_path = str(state_dir / "workflow-summary.json")
     log_path = state_dir / "workflow-resume.log"
-    srv._spawn_runner_detached(
-        [sys.executable, str(srv.WORKFLOW_RUNNER_PY), "--resume",
-         str(state_dir), str(summary_path)], log_path,
-        extra_env=srv._runner_extra_env())
+    ctx.spawn_runner_detached(
+        [*ctx.workflow_runner_command, "--resume",
+         str(state_dir), str(summary_path)], log_path)
     return {
         "status": "workflow_resume_submitted_async",
         "workflowId": str(entry.get("workflowId") or ""),
         "stateDir": str(state_dir), "summaryFile": summary_path,
         "resumeLog": str(log_path),
         "note": ("续跑已分离启动（--resume），回执稍后落 summaryFile；编排现状用 "
-                 "guanjia_status(cwd=<stateDir>) 轮询"),
+                 'guanjia_status(cwd=<stateDir>, detail="full") 轮询'),
     }

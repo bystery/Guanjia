@@ -16,7 +16,7 @@ from pathlib import Path
 from . import managed_cli, runs_gc
 from .accounts import format_time
 from .dispatch_contract import (
-    FAILED, NOT_SENT, LATE_RESULT_SUFFIX, TIMEOUT_BACKUP_SUFFIX,
+    FAILED, NOT_SENT, LATE_RESULT_SUFFIX,
     WATCHDOG_TIMEOUT_CODES, settlement_state)
 from .path_security import scoped_file
 from .recovery import RUNNER_PID_FILENAME
@@ -328,71 +328,20 @@ def liveness(run_dir: Path, order: dict, *, now: float | None = None) -> dict | 
 
 
 # ---------------------------------------------------------------------------
-# 账号在飞统计（rotation._in_flight 与 account_in_flight 共用的单一实现）
+# 账号在飞统计（统一观测口径）
 # ---------------------------------------------------------------------------
-# 不计在飞的门（任一命中即排除，判定顺序见 in_flight_verdict）：
-# - chain-result.json 在案：链条已定终态（旧口径保留）；
-# - 生效回执 settlement_state 非 None：completed/failed/cancelled 与真正
-#   not_sent 都是已定态（dispatch_contract 单一事实源）；unknown+facts failed
-#   的僵尸 run 因此不再永久占号；
-# - runner.pid 在案且确认已死：runner 崩溃不会补写 receipt，按 24h mtime
-#   等过期会让账号被僵尸占满一整天（均摊排序第一键随之把该账号饿死）；
-#   探活失败/证据不齐 fail-closed，维持在飞计数（口径同 runs_gc 收删与
-#   recovery 的判停双证据）；
-# - run 目录 mtime 距今 ≥24h 仍无终态：视为僵尸，窗口与
-#   recovery.REAP_STALE_HOURS 的收口时点对齐；
-# - 新鲜账号预留（account-reservation.json，600s 窗 + backend 匹配）优先于
-#   其它归属先计：选号与派工之间存在写窗口，预留是唯一能覆盖该窗口的证据。
 IN_FLIGHT_STALE_HOURS = 24
-RESERVATION_FILENAME = "account-reservation.json"
-RESERVATION_FRESH_SECONDS = 600.0
-
-
-def _reservation_account(run_dir: Path, backend, now: float) -> str | None:
-    """run 的新鲜账号预留（backend 匹配且未过新鲜窗）→ account，否则 None。"""
-    if not isinstance(backend, str) or not backend:
-        return None
-    record = managed_cli.read(Path(run_dir) / RESERVATION_FILENAME)
-    if record.get("backend") != backend:
-        return None
-    account = record.get("account")
-    if not isinstance(account, str) or not account.strip():
-        return None
-    at = record.get("at")
-    if type(at) not in (int, float):
-        return None
-    if now - float(at) > RESERVATION_FRESH_SECONDS:
-        return None
-    return account
-
-
-def _settled_or_stale(run_dir: Path, *, now: float) -> bool:
-    """终态或僵尸判定。stat 失败按"读不动不计在飞"降级——查询辅助而非
-    安全边界，与本模块其余只读观测同一口径。"""
-    run_dir = Path(run_dir)
-    if (run_dir / "chain-result.json").is_file():
-        return True
-    # 已定态含 failed 与真正 not_sent：只看原始 dispatchState 会让
-    # unknown+facts failed 的僵尸 run 永久占位。
-    if settlement_state(managed_cli.read(run_dir / "receipt.json")) is not None:
-        return True
-    if (run_dir / RUNNER_PID_FILENAME).is_file() and runs_gc.runner_pid_dead(run_dir, None):
-        return True
-    try:
-        return now - run_dir.stat().st_mtime >= IN_FLIGHT_STALE_HOURS * 3600
-    except OSError:
-        return True
 
 
 def in_flight_verdict(run_dir: Path, order: dict | None = None,
                       receipt: dict | None = None, *, now: float | None = None) -> dict:
     """在飞判定单一权威（查询视图与计数共用），reason 供呈现核对。
 
-    reason 语义：reservation=新鲜预留计入；facts_failed=回执已由 facts 定态为
+    reason 语义：facts_failed=回执已由 facts 定态为
     failed/not_sent；dead_runner=runner.pid 确认已死；aged=目录静默超 24h；
-    stale=chain-result 或终态复读（旧账已定）。在飞且无预留 → reason 省略。
-    grade 为在飞证据分级（status 无 cwd 时据此区分两类记录）：slot=有新鲜
-    预留/活进程/在途回执的真正占槽；pending=仅有订单与新鲜 mtime、缺少执行
+    stale=chain-result 或终态复读（旧账已定）。在飞 → reason 省略。
+    grade 为在飞证据分级（status 无 cwd 时据此区分两类记录）：slot=有
+    活进程/在途回执的真正占槽；pending=仅有订单与新鲜 mtime、缺少执行
     证据的待确认历史记录；settled=已定态/僵尸，不占槽。
     """
     run_dir = Path(run_dir)
@@ -402,10 +351,6 @@ def in_flight_verdict(run_dir: Path, order: dict | None = None,
     if order is None:
         order = managed_cli.read(run_dir / "order.json")
     order = order if isinstance(order, dict) else {}
-    reservation = _reservation_account(run_dir, order.get("backend"), now)
-    if reservation:
-        return {"inFlight": True, "reason": "reservation", "grade": "slot",
-                "account": reservation}
     if receipt is None:
         receipt = managed_cli.read(run_dir / "receipt.json")
     settled = settlement_state(receipt)
@@ -429,79 +374,3 @@ def is_in_flight(run_dir: Path, order: dict | None = None,
                  receipt: dict | None = None, now: float | None = None) -> bool:
     """该 run 是否仍计入账号在飞（查询侧复用同一判定，防第二套状态机）。"""
     return bool(in_flight_verdict(run_dir, order, receipt, now=now)["inFlight"])
-
-
-def _account_refs(run_dir: Path, order: dict) -> tuple:
-    """run 的账号归属候选（全局优先序，首位即归属结果）：order 的
-    account|managedAccount（显式指定/pinned 派工会写进 order）优先，
-    selected-account.json 兜底——自动均摊派工时 order 无账号字段，账号由
-    runner 在 rotation._run_model 选定后即时落盘；只有即时落盘的这一份
-    能撑起并发派工下的在飞统计。
-
-    双源冲突（order 侧与 selected-account.json 同时在案但不一致）恒归
-    order 侧。WHY：①order.json 是派工受理时同步写下的账目，派工响应的
-    account/accountInFlight 回显（mcp_tools_dispatch）汇报的也是 order 侧
-    账号——归 order 让同一 run 的归属全生命周期稳定、与回显口径一致；
-    ②selected-account.json 是写失败可降级的异步辅助标记
-    （rotation._record_selected 捕 OSError 即弃），只承担"order 无账号
-    字段"时的兜底，不越过 order 侧。归属只在 in_flight_counts 里取首位，
-    批量/单账号两入口共用同一实现，同一 run 恒只记一个账号、结论恒一致。"""
-    refs = []
-    for raw in (order.get("account"), order.get("managedAccount"),
-                managed_cli.read(run_dir / "selected-account.json").get("account")):
-        if isinstance(raw, str) and raw.strip() and raw not in refs:
-            refs.append(raw)
-    return tuple(refs)
-
-
-def in_flight_counts(runs_root: Path, backend: str, accounts, *, limit: int = 2000,
-                     now: float | None = None) -> dict:
-    """一次遍历统计各候选账号的非终态 run 数（含刚派工未落结果的自身——
-    并发/额度护栏漏算自身就会超派）。判定顺序见模块内"账号在飞统计"注：
-    新鲜预留优先归属，已定态（settlement_state）/死 runner/僵尸不计数。
-    冲突 run 的归属口径恒取 _account_refs 首位、与候选池无关
-    （account_in_flight 同源同结论）。只读扫描，limit 为成本护栏：run 根
-    异常庞大时截断；扫不到/读不动按 0 计——查询辅助而非安全边界，不阻断
-    派发。单次遍历同时统计全部候选账号：逐账号调用会按池大小成倍重复
-    扫盘，真实 ~1000 run 目录下超出选号热路径预算。"""
-    counts = {str(name): 0 for name in accounts}
-    now = time.time() if now is None else now
-    try:
-        children = sorted(Path(runs_root).iterdir())
-    except OSError:
-        return counts
-    scanned = 0
-    for child in children:
-        if not child.is_dir():
-            continue
-        if scanned >= limit:
-            break
-        scanned += 1
-        if (child / "chain-result.json").is_file():
-            continue  # 已在飞判定第 1 步：链条已定终态（先做最廉价的跳过）
-        order = managed_cli.read(child / "order.json")
-        if order.get("backend") != backend:
-            continue
-        # 新鲜预留优先于其它归属（选号→派工窗口里只有预留可观察）；预留命中
-        # 的 run 不再按 order/selected-account 归第二个账号，防双计。
-        reservation = _reservation_account(child, backend, now)
-        if reservation is None and _settled_or_stale(child, now=now):
-            continue
-        account = reservation
-        if account is None:
-            refs = _account_refs(child, order)
-            # 归属恒取 refs[0]（全局优先序首位，与候选池组成无关）。绝不能改成
-            # "首个命中池内的 ref 即计"：双源冲突 run 会在池 [A..E] 记 order 侧、
-            # 池 [E] 记 selected 侧，断点随池组成移位——单账号入口与批量入口对
-            # 同一 run 的归属互相矛盾，
-            # rotation 选号护栏随之漂移。refs[0] 不在池内就不计：该 run 对本池
-            # 零占用，绝不下移到 refs[1]。
-            account = refs[0] if refs else None
-        if account in counts:
-            counts[account] += 1
-    return counts
-
-
-def account_in_flight(runs_root: Path, backend: str, account: str, *, limit: int = 2000) -> int:
-    """同账号在途 run 计数：in_flight_counts 的单账号便捷入口，语义同源。"""
-    return in_flight_counts(runs_root, backend, [account], limit=limit)[str(account)]

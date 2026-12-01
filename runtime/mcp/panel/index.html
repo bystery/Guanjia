@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN" translate="no">
+<head>
+  <meta charset="utf-8">
+  <meta name="google" content="notranslate">
+  <meta name="application-name" content="guanjia-model-picker">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="oklch(0.985 0.002 285)">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="oklch(0.16 0.006 285)">
+  <title>管家 · 执行者与会话设置</title>
+  <script>
+    (function () {
+      var t = localStorage.getItem('guanjia_theme');
+      if (t === 'dark' || (!t && matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.documentElement.classList.add('dark');
+      }
+    })();
+  </script>
+  <style>
+/* __GUANJIA_PANEL_CSS__ */
+  </style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="app-header-inner">
+      <div class="brand"><span class="brand-mark">管</span><span>家</span><span class="tick">/</span><span class="dim">执行者与会话</span></div>
+      <div class="header-right">
+        <span id="host" class="version-pill"></span>
+        <button id="theme-toggle" type="button" class="theme-toggle" aria-label="切换亮/暗主题" aria-pressed="false">
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.6A8.6 8.6 0 0 1 9.4 3.5 8.6 8.6 0 1 0 20.5 14.6z"/></svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <span id="theme-label">浅色</span>
+        </button>
+      </div>
+    </div>
+  </header>
+  <main class="app-main">
+    <div class="pagehead">
+      <h1>连接与账号</h1>
+      <div class="pagehead-meta">
+        <span id="pool-stats" class="pool-stats" hidden></span>
+        <div id="global-max-wrap" class="pool-controls" hidden>
+          <span class="stepper-label">全局并发 MAX</span>
+          <div id="global-max" class="stepper" role="group" aria-label="全局并发 MAX">
+            <button type="button" class="step-btn" data-step="-1" aria-label="减少全局并发">−</button>
+            <input class="step-input" type="number" min="1" step="1" inputmode="numeric" aria-label="全局并发数值">
+            <button type="button" class="step-btn" data-step="1" aria-label="增加全局并发">＋</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="page-heading" hidden><select id="backend" class="input" aria-label="当前执行者" style="width:180px"><option value="">请选择</option></select></div>
+    <p id="status" class="quiet" role="status"></p>
+    <div class="layout">
+      <aside class="sidebar" aria-label="执行者">
+        <h2>网页</h2><div id="web-cards" class="exec-list"></div>
+        <h2>本机</h2><div id="cli-cards" class="exec-list"></div>
+        <div id="folder-panel" class="folder-panel" hidden>
+          <div class="folder-title"><strong id="folder-title">安装目录</strong><button id="folder-close" type="button" aria-label="关闭目录设置">×</button></div>
+          <p id="folder-auto" class="folder-value">自动查找中…</p>
+          <div class="folder-actions"><button id="folder-scan" type="button">重新查找</button><button id="folder-edit" type="button">更改目录</button></div>
+          <div id="folder-input-wrap" hidden><input id="folder-input" type="text" spellcheck="false" placeholder="安装根目录或主程序路径" aria-label="安装根目录"><div class="folder-actions"><button id="folder-cancel" type="button">取消</button><button id="folder-save" type="button">保存</button></div></div>
+          <p id="folder-feedback" class="folder-feedback" hidden></p>
+        </div>
+      </aside>
+      <section class="detail" aria-label="账号管理和配置">
+        <div class="pane" id="accounts-pane">
+          <div class="pane-head">
+            <h2 id="selected-name">选择执行者</h2><span id="connection-status" class="status-dot" role="img" aria-label="未连接" title="未连接"></span>
+            <div class="pane-actions">
+              <span id="load-indicator" class="load-indicator" hidden>正在加载</span>
+              <button id="probe-one" type="button" class="icon-btn" aria-label="刷新执行者状态" title="刷新执行者状态">
+                <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.6M4 4v5h5M4 13a8 8 0 0 0 14.6 4.6M20 20v-5h-5"/></svg>
+              </button>
+              <button id="open-config" type="button" class="config-trigger" aria-label="模型配置" title="模型配置">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.1"/><circle cx="15" cy="17" r="2.1"/></svg><span>模型配置</span>
+              </button>
+            </div>
+          </div>
+          <button id="error-bar" class="error-bar" type="button" hidden></button>
+          <div class="rule"></div>
+          <div id="native-panel">
+            <div class="section-head">
+              <h3>账号池</h3>
+              <div class="pool-controls">
+                <div id="scaffold-max-wrap" class="pool-controls" hidden>
+                  <span class="stepper-label">单号并发</span>
+                  <div id="scaffold-max" class="stepper compact" role="group" aria-label="单号并发">
+                    <button type="button" class="step-btn" data-step="-1" aria-label="减少单号并发">−</button>
+                    <input class="step-input" type="number" min="1" step="1" inputmode="numeric" aria-label="单号并发数值">
+                    <button type="button" class="step-btn" data-step="1" aria-label="增加单号并发">＋</button>
+                  </div>
+                </div>
+                <button id="connect-account" type="button" class="btn btn-small" aria-label="添加账号" title="添加账号" hidden>＋ 新增账号</button>
+              </div>
+            </div>
+            <p id="browser-account" class="quiet" hidden></p>
+            <div id="filter-bar" class="filter-bar" aria-label="账号状态" hidden></div>
+            <span id="account-status" class="quiet"></span>
+            <div class="account-list-wrap"><div id="account-list"></div></div>
+          </div>
+          <div id="web-panel" class="web-panel" hidden>
+            <div id="web-disconnected" class="web-center">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-5 5-5 13 0 18M12 3c5 5 5 13 0 18"/></svg>
+              <span id="web-message">网页执行者沿用站点的模型设置</span>
+            </div>
+            <div id="web-connected" class="web-session" hidden>
+              <span class="web-session-icon" aria-hidden="true">◉</span>
+              <div class="web-session-body"><strong id="web-browser-name">专用浏览器</strong><span id="web-login-state">浏览器已连接</span></div>
+            </div>
+            <button id="browser-start" type="button" class="web-primary">打开浏览器</button>
+          </div>
+        </div>
+        <dialog id="model-dialog" class="model-dialog" aria-labelledby="dialog-title">
+          <div class="dialog-inner">
+            <div class="dialog-header"><h2 id="dialog-title">配置模型</h2><span id="save-state" class="save-state" role="status" hidden></span><button id="add-model" type="button" class="btn btn-small">＋ 添加</button></div>
+            <div id="model-policy" hidden>
+              <div id="model-add-list" class="model-add-list" hidden></div><select id="model" class="input" hidden disabled><option value="">添加模型</option></select>
+              <ol id="model-order" class="model-order" aria-label="配置模型顺序"></ol>
+              <div id="executor-permissions" class="settings-row" hidden><label for="executor-access">权限</label><select id="executor-access" class="input"></select></div>
+              <p id="model-status" class="quiet" role="status"></p>
+            </div>
+            <button id="refresh" type="button" hidden disabled>刷新目录</button>
+          </div>
+        </dialog>
+      </section>
+    </div>
+  </main>
+  <dialog id="account-dialog" class="modal" aria-labelledby="account-title">
+    <h2 id="account-title">编辑账号</h2>
+    <div id="account-editor">
+      <select id="quota-account" hidden aria-label="当前编辑账号"></select>
+      <div class="field"><label for="account-nickname">昵称</label><input class="input" id="account-nickname" maxlength="80"></div>
+      <div class="field"><label for="account-note">备注</label><input class="input" id="account-note" maxlength="240"></div>
+    </div>
+    <div class="dialog-actions"><button id="remove-account" class="btn btn-danger" hidden>移出账号池</button><button class="btn" data-close="account-dialog">取消</button><button id="save-account" class="btn btn-primary">保存</button></div>
+  </dialog>
+  <dialog id="login-dialog" class="modal" aria-labelledby="login-title">
+    <h2 id="login-title">新增账号</h2>
+    <div id="login-controls">
+      <div class="field" id="login-provider-wrap" hidden><label for="login-provider">登录平台</label><select class="input" id="login-provider"></select></div>
+      <div class="field"><label for="login-nickname">昵称</label><input class="input" id="login-nickname" maxlength="80" placeholder="可选"></div>
+      <button id="add-account" class="btn btn-primary">生成授权链接</button>
+      <div class="dialog-actions" id="login-link-actions" hidden>
+        <a id="login-url" class="btn btn-primary" target="_blank" rel="noopener noreferrer">打开授权</a>
+        <button id="copy-login-url" class="btn">复制链接</button>
+      </div>
+      <input id="login-link-text" class="input" type="text" readonly autocomplete="off" spellcheck="false" aria-label="授权链接" hidden>
+      <div class="dialog-actions">
+        <button id="check-login" class="btn" hidden>立即检查</button>
+        <button id="retry-login-save" class="btn" hidden>重试保存</button>
+        <span id="login-expiry" class="quiet" hidden></span>
+      </div>
+    </div>
+    <p id="login-status" class="quiet" role="status" style="margin-top:10px"></p>
+    <div class="dialog-actions"><button id="cancel-login" class="btn" hidden>取消登录</button><button id="close-login" class="btn">关闭</button></div>
+  </dialog>
+  <div id="toast-container" class="toasts" role="status" aria-live="polite"></div>
+  <script>
+/* __GUANJIA_PANEL_JS__ */
+  </script>
+</body>
+</html>

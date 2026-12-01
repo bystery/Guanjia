@@ -1,12 +1,12 @@
-import { observeQoder, qoderReceipt } from '../vendor/qoder_observer.mjs';
+import { observeQoder, qoderReceipt } from '../bridges/qoder_observer.mjs';
 // qoder_cn_turn.mjs — Qoder CN CLI 路线驱动（butler 入口注册表调用）。
 // 权限档：permissionMode='bypass_permissions' 仅作用于本驱动自 spawn 的 owned 隔离
 // CLI 子进程（非用户实例）；预检 fail-closed，拒发即 E_PREFLIGHT_FAILED，不静默继续。
-// 适配器原文复用 vendor/qoder_sdk_qodercn.mjs（实际以运行时探针为准；单轮 sendTurn；
+// 适配器原文复用 bridges/qoder_sdk_qodercn.mjs（实际以运行时探针为准；单轮 sendTurn；
 // usage tokens 恒 0，产品限制）。权限走 SDK argv 注入，CLI 无产品级弹窗。
 // 用法：node qoder_cn_turn.mjs --order '<json>' --receipt <path>
 //   order: { cwd, prompt, model?, turnTimeoutMs? }
-import { QoderSDKAdapter } from '../vendor/qoder_sdk_qodercn.mjs';
+import { QoderSDKAdapter } from '../bridges/qoder_sdk_qodercn.mjs';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs';
 import { join } from 'path';
 
@@ -81,7 +81,7 @@ function preflight() {
 const pf = preflight();
 
 const out = {
-  route: 'qoder_cn_cli', at: new Date().toISOString(),
+  route: 'qoder_cn', at: new Date().toISOString(),
   cliVersion: '1.1.75-hotfix.1', sdkVersionEnv: '1.0.56-alpha.6',
   model, permissionMode: PERMISSION_MODE, cwd: order.cwd, dispatchState: 'not_sent',
   dialogHandling: [{ step: 'cli_no_product_dialog',
@@ -116,7 +116,7 @@ try {
     effortLevel: order.effortLevel,
     contextWindow: order.contextWindow,
     rawLogPath: order.rawLogPath || join(runDir, 'native-io.log'),
-    // null=完成驱动：vendor SDK 等原生 result 事件，无任务级截止，不注入固定预算。
+    // null=完成驱动：协议桥 等原生 result 事件，无任务级截止，不注入固定预算。
     turnTimeoutMs: order.turnTimeoutMs ?? null,
   });
   out.start = await adapter.start();
@@ -127,7 +127,7 @@ try {
   out.reply = turn.reply || '';
   Object.assign(out, qoderReceipt(adapter));
   out.turn = { isError: turn.isError, usage: turn.usage, replyFull: turn.reply };
-  out.usage = { cost_usd: 'teams_included_quota_credits（非现金；最终定性待用户确认）',
+  out.usage = { cost_usd: 'teams_included_quota_credits（非现金）',
                 credits: turn.usage && turn.usage.credits !== undefined ? turn.usage.credits : 'unknown',
                 tokens: 'result.usage 恒 0（产品限制）' };
   out.diagnostics = adapter.getDiagnostics();

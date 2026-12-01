@@ -42,9 +42,6 @@ def sha256_text(text: str) -> str:
     """
     return hashlib.sha256((text or "").encode("utf-8", errors="surrogatepass")).hexdigest()
 
-# File-bytes sha256 is defined once in butler_lib.storage (shared with the
-# dispatch stack); re-exported here so the web stack keeps a single import face.
-from ..storage import sha256_file  # noqa: E402
 
 def normalize_text(text: str) -> str:
     """Whitespace-collapse for USER attribution matching only.

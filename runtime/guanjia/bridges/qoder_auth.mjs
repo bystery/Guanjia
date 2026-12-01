@@ -5,14 +5,14 @@ import { join } from 'node:path';
 
 // Desktop-snapshot credential envelope per product: Electron safeStorage v10
 // file name inside authDir (目录一律由账号池条目提供，本模块从不拼宿主路径).
-const AUTH_FILES = { qoder_cn: 'auth.v1.dat', qoderwork_cn: 'auth-v2.dat', qoder: 'auth.v1.dat' };
+// 国际版 qoder 仅网页 OAuth 隔离登录，不接入桌面快照，故无对应凭据文件。
+const AUTH_FILES = { qoder_cn: 'auth.v1.dat', qoderwork_cn: 'auth-v2.dat' };
 
-// Device-token refresh endpoint per product (intl Qoder openapi lives on
-// qoder.sh); unknown products have no defined endpoint and fail loudly.
+// Device-token refresh endpoint per product (仅 CN 产品快照通道)；
+// 未登记产品无端点，fail loudly。
 const REFRESH_URLS = {
   qoder_cn: 'https://openapi.qoder.com.cn/api/v1/deviceToken/refresh',
   qoderwork_cn: 'https://openapi.qoder.com.cn/api/v1/deviceToken/refresh',
-  qoder: 'https://openapi.qoder.sh/api/v1/deviceToken/refresh',
 };
 
 function readStore(product, authDir) {

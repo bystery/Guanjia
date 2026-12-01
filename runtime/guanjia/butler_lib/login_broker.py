@@ -112,7 +112,7 @@ def serve():
 
     server = LocalPicker(None, {"login": action})
     try:
-        write_json(_endpoint(), {"url": server.url})
+        write_json(_endpoint(), {"url": f"{server.url}#{server.key}"})
         while time.monotonic() - last_use < 60 or not jobs.idle():
             time.sleep(1)
     finally:

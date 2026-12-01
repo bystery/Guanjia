@@ -1,16 +1,16 @@
-"""File-based discovery of native executables, separate from account and model choices."""
+# -*- coding: utf-8 -*-
+"""File-based discovery of native executables backed by SQLite."""
 from __future__ import annotations
 
-import json
 import os
-import shutil
 import re
+import shutil
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from .runtime_config import data_dir
-from .storage import file_lock, write_json
+from . import db
 
 
 def windows_file_version(path: str) -> str | None:
@@ -42,19 +42,27 @@ def _file_version(path: str, _modified: int, _size: int) -> str | None:
     if words[0] != 0xFEEF04BD:
         return None
     high, low = words[4], words[5]
-    return ".".join(map(str, (high >> 16, high & 0xffff, low >> 16)))
+    return ".".join(map(str, (high >> 16, high & 0xFFFF, low >> 16)))
 
 
-def _settings_file() -> Path:
-    return data_dir() / "detected-paths.json"
+def _saved() -> dict[str, str]:
+    with db.connect() as conn:
+        rows = conn.execute("SELECT key, path FROM detected_paths").fetchall()
+    return {row["key"]: row["path"] for row in rows}
 
 
-def _saved() -> dict:
-    try:
-        value = json.loads(_settings_file().read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError):
-        return {}
+def save_detected_paths(updates: dict[str, str]) -> None:
+    if not updates:
+        return
+    now = time.time()
+    with db.transaction() as conn:
+        for key, path in updates.items():
+            conn.execute(
+                """INSERT INTO detected_paths (key, path, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET path = excluded.path,
+                                                  updated_at = excluded.updated_at""",
+                (key, path, now),
+            )
 
 
 def _existing(value) -> str | None:
@@ -118,9 +126,6 @@ class InstallPath:
             return self._report(path, "saved", True)
         if path := _existing(self.default):
             return self._report(path, "default", True)
-        for command in self.commands:
-            if path := command_on_path(command):
-                return self._report(path, "detected", True)
         for candidate in self.candidates:
             if path := _existing(str(candidate)):
                 return self._report(path, "detected", True)
@@ -133,6 +138,9 @@ class InstallPath:
             for candidate in sorted(directory.glob(pattern), reverse=True):
                 if path := _existing(str(candidate)):
                     return self._report(path, "detected", True)
+        for command in self.commands:
+            if path := command_on_path(command):
+                return self._report(path, "detected", True)
         return self._report(self.default, "default", False)
 
     def _report(self, value: str, source: str, verified: bool) -> dict:
@@ -146,14 +154,7 @@ def probe(settings: tuple[InstallPath, ...], *, apply: bool = False) -> dict:
     updates = {row["key"]: row["value"] for row in rows if row["source"] == "detected"}
     if not apply or not updates:
         return {"paths": rows, "changed": []}
-
-    path = _settings_file()
-    with file_lock(path.with_suffix(".lock")):
-        saved = _saved()
-        rows = [setting.inspect(saved) for setting in settings]
-        updates = {row["key"]: row["value"] for row in rows if row["source"] == "detected"}
-        if updates:
-            write_json(path, {**saved, **updates})
+    save_detected_paths(updates)
     return {"paths": rows, "changed": sorted(updates)}
 
 
@@ -203,5 +204,10 @@ def _registered_install_roots(product: str) -> tuple[Path, ...]:
 
 
 def windows_product_path(key: str, product: str, relative: str, **kwargs) -> InstallPath:
-    return InstallPath(key, relative, windows_install_candidates(product, relative),
-                       windows_product=(product, relative), **kwargs)
+    return InstallPath(
+        key,
+        relative,
+        windows_install_candidates(product, relative),
+        windows_product=(product, relative),
+        **kwargs,
+    )

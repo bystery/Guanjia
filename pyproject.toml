@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "guanjia"
+version = "1.1.0"
+description = "Local multi-executor dispatch queue and MCP orchestration plugin."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+classifiers = ["Operating System :: Microsoft :: Windows"]
+
+[project.optional-dependencies]
+process-inspection = ["psutil>=5.9"]
+
+[project.urls]
+Repository = "https://github.com/bystery/guanjia"
+Issues = "https://github.com/bystery/guanjia/issues"
+
+[tool.setuptools]
+packages = ["runtime.mcp", "butler_lib", "butler_lib.web_browser"]
+py-modules = ["routes"]
+
+[tool.setuptools.package-dir]
+"" = "runtime/guanjia"
+"runtime.mcp" = "runtime/mcp"
+
+[tool.setuptools.package-data]
+"runtime.mcp" = ["panel/*.html", "panel/*.css", "panel/*.js", "*.ps1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "runtime/guanjia"]

@@ -75,12 +75,30 @@ export function qoderReceipt(adapter) {
     partialReply: !complete && !!streamText,
     streamChars: typeof streamText === 'string' ? streamText.length : 0,
   };
-  if (result?.error_code === 118 || result?.error_code === '118') {
+  // 原生 result 的结构化错误码 → 统一契约错误码（只认字段，不猜自由文本）：
+  // 118=额度门；429=限流；10404=模型路由拒绝（模型不存在/不可用，见 SDK core
+  // 路由层注释）。映射后上层才能按 rate_limited / model_unavailable 流转。
+  const gate = result?.error_code;
+  const gateKind = (gate === 118 || gate === '118') ? 'quota'
+    : (gate === 429 || gate === '429') ? 'rate_limited'
+    : (gate === 10404 || gate === '10404') ? 'model_unavailable' : null;
+  if (gateKind) {
+    const unsent = !adapter.hasGeneratedOutput && !adapter.hasToolUse;
     fields.accepted = false;
-    fields.error_code = 118;
-    fields.error = '原生额度门拒绝';
-    fields.quotaObserved = true;
-    if (!adapter.hasGeneratedOutput && !adapter.hasToolUse) {
+    if (gateKind === 'quota') {
+      fields.error_code = 118;
+      fields.error = '原生额度门拒绝';
+      fields.quotaObserved = true;
+    } else if (gateKind === 'rate_limited') {
+      fields.error_code = 'E_RATE_LIMITED';
+      fields.error = '原生限流拒绝（429）';
+      fields.quotaObserved = true;
+      fields.quotaKind = 'rate_limit';
+    } else {
+      fields.error_code = 'E_ACCOUNT_MODEL_UNAVAILABLE';
+      fields.error = '原生模型路由拒绝（10404：模型不存在或不可用）';
+    }
+    if (unsent) {
       fields.requestAccepted = false;
       fields.dispatchState = 'not_sent';
     }

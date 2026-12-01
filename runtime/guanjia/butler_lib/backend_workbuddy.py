@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -15,8 +16,8 @@ from . import workbuddy_account, workbuddy_context, workbuddy_login, workbuddy_s
 from .dispatch_contract import NOT_SENT, QUOTA_EXHAUSTED, not_sent_refusal
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, model_config_fact
 from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, NODE, NO_WINDOW, ROOT, redact,
-                              attach_facts, cmdline_transport_error, merge_attachments,
-                              timeout_logs, timeout_receipt, write_io_logs)
+                              attach_facts, cmdline_transport_error,
+                              merge_attachments, timeout_logs, timeout_receipt, write_io_logs)
 from .install_paths import InstallPath, windows_product_path
 
 # 优先内置 Node 与显式配置，避免隐式依赖宿主安装的 Node 版本。
@@ -47,7 +48,7 @@ def dispatch_workbuddy_cli(prompt: str, cwd: Path, config_dir: Path, model: str 
                            effort: str = "product_default", context_window: int | None = None,
                            attachments=None) -> dict:
     """单次真实发送（CLI env/参数/解析按既有调用语义，未改行为）。
-    product_config_src：.cn 默认；workbuddy_ai_cli 传 .ai gateway 配置（分 account/endpoint）。
+    product_config_src：.cn 默认；workbuddy_ai 传 .ai gateway 配置（分 account/endpoint）。
     timeout_s=None 完成驱动：CLI 进程退出即完成事件，不设任务截止。"""
     if not product_config_src or not Path(product_config_src).is_file():
         return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED",
@@ -373,13 +374,20 @@ def _run(default_config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
     if denial := _context_denial(cli, region, profile, entry):
         return attach_facts(denial, requested_model=profile["model"])
     config_dir = Path(tempfile.mkdtemp(prefix="wb-attempt-", dir=run_dir))
-    return attach_facts(dispatch_workbuddy_cli(prompt, cwd, config_dir, model=profile["model"],
-                                               timeout_s=timeout_s, product_config_src=config, cli=cli,
-                                               access=profile.get("access", "accept-edits"),
-                                               effort=profile.get("effort", "product_default"),
-                                               context_window=profile.get("contextWindow"),
-                                               attachments=attachments),
-                        requested_model=profile["model"])
+    receipt = attach_facts(dispatch_workbuddy_cli(prompt, cwd, config_dir, model=profile["model"],
+                                                  timeout_s=timeout_s, product_config_src=config, cli=cli,
+                                                  access=profile.get("access", "accept-edits"),
+                                                  effort=profile.get("effort", "product_default"),
+                                                  context_window=profile.get("contextWindow"),
+                                                  attachments=attachments),
+                           requested_model=profile["model"])
+    if receipt.get("accepted") is True:
+      # 正常完成即弃本轮临时 config home；异常样本留给 runs_gc 的 2 小时窗排障。
+        try:
+            shutil.rmtree(config_dir)
+        except OSError:
+            pass  # 占用/权限失败由 runs_gc 临时层兜底回收
+    return receipt
 
 
 def _context_denial(cli: InstallPath, region: str, profile: dict, entry: dict) -> dict | None:
@@ -442,6 +450,6 @@ def _backend(region: str, account: str, config: str | None, cli: InstallPath, or
 
 
 BACKENDS = {
-    "workbuddy_cli": _backend("cn", "cn", WB_PRODUCT_CONFIG_SRC, WB_CLI, 10),
-    "workbuddy_ai_cli": _backend("global", "ai", WB_AI_PRODUCT_CONFIG_SRC, WB_AI_CLI, 20),
+    "workbuddy": _backend("cn", "cn", WB_PRODUCT_CONFIG_SRC, WB_CLI, 10),
+    "workbuddy_ai": _backend("global", "ai", WB_AI_PRODUCT_CONFIG_SRC, WB_AI_CLI, 20),
 }

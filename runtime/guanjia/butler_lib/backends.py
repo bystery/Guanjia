@@ -12,9 +12,22 @@ REGISTRY = {
 
 
 def get_backend(name: str):
-    return REGISTRY[name if name in REGISTRY else f"{name}_cli"]
+    return REGISTRY[name]
 
 
 def display_name(name: str) -> str:
-    adapter = REGISTRY.get(name) or REGISTRY.get(f"{name}_cli")
+    adapter = REGISTRY.get(name)
     return (adapter.display_name if adapter else "") or name
+
+
+def backend_name(name) -> str | None:
+    return name if isinstance(name, str) and name in REGISTRY else None
+
+
+def backend_scope(name=None) -> list[str]:
+    if name is None:
+        return sorted(REGISTRY)
+    key = backend_name(name)
+    if key is None:
+        raise ValueError("未知执行者")
+    return [key]

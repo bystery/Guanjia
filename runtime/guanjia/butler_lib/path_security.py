@@ -19,6 +19,13 @@ def anchor_path(path, cwd) -> str:
     return raw if os.path.isabs(raw) or ntpath.splitdrive(raw)[0] else os.path.join(str(cwd), raw)
 
 
+def normalized_path(value) -> str | None:
+    try:
+        return os.path.normcase(os.path.abspath(os.fspath(value)))
+    except (TypeError, ValueError, OSError):
+        return None
+
+
 def realpath(path) -> str | None:
     raw = str(path)
     if ntpath.splitdrive(raw)[0] and not os.path.isabs(raw):

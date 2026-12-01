@@ -21,7 +21,8 @@ from pathlib import Path
 from .account_login import BrowserLogin, LoginFailure, profile_directory
 from .dispatch_contract import AccountBinding, DispatchReceipt, ExecutionProfile
 from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, ModelDiscovery, NODE, NO_WINDOW,
-                              attach_facts, merge_attachments, run_driver, same_path)
+                              attach_facts, merge_attachments, run_driver,
+                              same_path)
 from .dispatch_contract import (NOT_SENT, QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN, derive_facts,
                                 merge_config_facts, model_config_fact, normalize_model_id,
                                 not_sent_refusal)
@@ -47,6 +48,19 @@ _QUOTA_CODES = frozenset({"insufficient_quota", "credit_balance_exhausted", "org
                           "exceeded_current_quota_error", "2056", "20097", "1316", "1317", "1318",
                           "1319", "1320", "1321"})
 _RATE_CODES = frozenset({"1310", "rate_limit_error", "rate_limit_reached_error", "model_rate_limited"})
+# 单模型限额/该模型未开通只认上游错误结构体的显式标记，不读自由文本、无全局正则层。
+_MODEL_SCOPE_FLAGS = ("modelScopedLimit", "modelScoped", "perModelLimit")
+_MODEL_SCOPE_CODES = frozenset({"model_rate_limited", "model_quota_exceeded",
+                                "model_not_available", "e_model_not_allowed",
+                                "e_account_model_unavailable"})
+
+
+def _model_scoped_only(fields: dict) -> bool:
+    return (any(fields.get(key) is True for key in _MODEL_SCOPE_FLAGS)
+            or any(str(fields.get(key) or "").casefold() in _MODEL_SCOPE_CODES
+                   for key in ("code", "providerCode", "providerBusinessCode", "reason")))
+
+
 _START_PLAN_PROVIDERS = frozenset(f"account:{family}-start-plan" for family in ("bigmodel", "zai"))
 _SUBSCRIPTION_PROVIDER = re.compile(r"account:(?:bigmodel|zai)-(?:individual|team)-coding-plan")
 # zcode.cjs 内部把 builtin:* 规范化为 account:*/api provider id；两侧都要识别。
@@ -379,10 +393,16 @@ def _quota_receipt(result: dict) -> dict:
     exhausted, limited = bool(codes & _QUOTA_CODES), bool(codes & _RATE_CODES)
     if not exhausted and not limited:
         return result
-    return {**result, "quotaObserved": True,
-            "error_code": QUOTA_EXHAUSTED if exhausted else RATE_LIMITED,
-            "quotaKind": "exhausted" if exhausted else "rate_limit",
-            "dispatchState": NOT_SENT if result.get("requestAccepted") is False else UNKNOWN}
+    receipt = {**result, "quotaObserved": True,
+               "error_code": QUOTA_EXHAUSTED if exhausted else RATE_LIMITED,
+               "quotaKind": "exhausted" if exhausted else "rate_limit",
+               "dispatchState": NOT_SENT if result.get("requestAccepted") is False else UNKNOWN}
+  # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable），
+  # 不再用全局正则文本层改写自由文本。
+    if _model_scoped_only(native) or _model_scoped_only(data):
+        receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
+                       modelScopedLimit=True)
+    return receipt
 
 
 def _providers(seed: Path) -> dict:
@@ -493,7 +513,7 @@ def decode_os_credential(value: str, os_key: bytes) -> str | None:
 
 
 def encode_isolated_credential(value: str, secret: str) -> str:
-    """与 vendor/zcode_credentials.mjs:encodeCredential 同构：sha256(secret)+aes-256-gcm。"""
+    """与 bridges/zcode_credentials.mjs:encodeCredential 同构：sha256(secret)+aes-256-gcm。"""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     iv = secrets.token_bytes(12)
     key = hashlib.sha256(secret.encode("utf-8")).digest()
@@ -613,13 +633,14 @@ def _turn_cfg(prompt: str, cwd: Path, run_dir: Path, home: Path, native_home: Pa
     return cfg
 
 
-def _drive_turn(run_dir: Path, cfg: dict, timeout_s: int | None) -> dict:
-    """_run/_managed_run 共用的驱动执行：套餐路由校正 + 守护运行。"""
+def _drive_turn(run_dir: Path, cfg: dict, timeout_s: int | None, account: str) -> dict:
+    """_run/_managed_run 共用的驱动执行：套餐路由校正 + 按账号守护运行。"""
     return _restore_model_mismatch(guarded_run_driver(
         lambda: run_driver("zcode_turn.mjs", run_dir / "zcode-turn-cfg.json", cfg,
                            None if timeout_s is None else timeout_s + 90),
         timeout_s=timeout_s,
         cancel_file=Path(cfg["cancelRequestFile"]),
+        account=account,
     ))
 
 
@@ -648,7 +669,7 @@ def _zcode_receipt(result: dict, profile: dict, provider: str) -> DispatchReceip
 
 def _run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeout_s: int | None,
          *, attachments=None) -> DispatchReceipt:
-    """ZCode CLI 单次真实发送（zcode.cjs app-server --stdio，vendor/zcode_app_server.mjs 适配器原文复用）。
+    """ZCode CLI 单次真实发送（zcode.cjs app-server --stdio，bridges/zcode_app_server.mjs 适配器原文复用）。
     隔离数据根 owned；发送一次不重发；收尾 stdin.end()，不 taskkill。
     timeout_s=None 完成驱动：等原生 turn 终态事件，不设任务截止。"""
     prompt, attachment_error = merge_attachments(prompt, attachments)
@@ -667,7 +688,7 @@ def _run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeo
     seed_info = {"nativeProfile": True, "dataBaseDir": str(home)}
     cfg = _turn_cfg(prompt, cwd, run_dir, home, native_home, entry, provider, model,
                     start_plan, profile, timeout_s, permission)
-    result = _drive_turn(run_dir, cfg, timeout_s)
+    result = _drive_turn(run_dir, cfg, timeout_s, str(profile["account"]))
     result["isolation"] = seed_info
     result["argv_flags"] = {"permissionMode": permission, "model": model, "reusedConversation": False,
                             "adapter": "zcode_app_server.mjs",
@@ -710,7 +731,7 @@ def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfil
     cfg = _turn_cfg(prompt, cwd, run_dir, home, native_home, entry, provider, model,
                     start_plan, profile, timeout_s, permission,
                     resume=resume or None, progress=True)
-    result = _drive_turn(run_dir, cfg, timeout_s)
+    result = _drive_turn(run_dir, cfg, timeout_s, str(profile["account"]))
     result["isolation"] = seed_info
     result["account"] = profile["account"]
     result["managedCredentialFingerprint"] = fingerprint
@@ -944,7 +965,7 @@ _LOGIN_CHOICES = tuple(
 )
 
 BACKENDS = {
-    "zcode_cli": Backend(_run, _models, (),
+    "zcode": Backend(_run, _models, (),
                          ZCODE_DEFAULT_MODEL, _PERMISSION, automatic_order=50,
                          stall_seconds=600,
                          install_paths=(NODE, ZCODE_CJS, ZCODE_ELECTRON),

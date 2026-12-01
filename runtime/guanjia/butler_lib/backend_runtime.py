@@ -9,11 +9,11 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
-from typing import NamedTuple, NotRequired, TypedDict
+from typing import NamedTuple, NotRequired, Protocol, TypedDict
 from urllib.parse import unquote, urlsplit
 
+from . import executor_contract
 from .account_login import BrowserLogin
 from .dispatch_contract import (AccountBinding, DispatchReceipt, ExecutionProfile, NOT_SENT,
                                 derive_facts)
@@ -67,11 +67,6 @@ class ModelDiscovery(NamedTuple):
 
 Discover = Callable[[list[AccountBinding]], tuple[list[ModelRecord], int, str] | ModelDiscovery]
 
-@lru_cache(maxsize=32)
-def _bundled_digest(path: Path, _size: int, _mtime: int) -> str:
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
-
 @dataclass(frozen=True)
 class CatalogPolicy:
     cache_tag: str = "models-v2"
@@ -82,6 +77,60 @@ class CatalogPolicy:
 
     def panel_options(self) -> dict:
         return {"cacheFirst": self.cache_first, "entitlements": self.entitlements}
+
+# 统一结局的结构化特例：只认上游错误结构体里的显式字段，绝不做自由文本正则猜测。
+# 单模型限额/该模型未开通 → E_ACCOUNT_MODEL_UNAVAILABLE（契约归类 model_unavailable）；
+# 401/凭据失效 → E_ACCOUNT_AUTH_REQUIRED（契约归类 account_unavailable）。
+_MODEL_SCOPE_FLAGS = ("modelScopedLimit", "modelScoped", "perModelLimit")
+_MODEL_SCOPE_CODES = frozenset({"model_rate_limited", "model_quota_exceeded",
+                                "model_not_available", "e_model_not_allowed"})
+_AUTH_STATES = frozenset({"authentication_required", "credential_invalid", "unauthorized",
+                          "identity_unknown"})
+_AUTH_STATUS_KEYS = ("httpStatus", "statusCode", "httpStatusCode")
+
+
+def _special_outcome_code(receipt: dict) -> str | None:
+    """回执显式结构化字段 → 统一契约标准错误码；无明确证据返回 None。
+
+    只读识别，不改写原回执；其余分类一律交 executor_contract.outcome_from_receipt。
+    """
+    if any(receipt.get(key) is True for key in _MODEL_SCOPE_FLAGS):
+        return "E_ACCOUNT_MODEL_UNAVAILABLE"
+    if str(receipt.get("error_code") or "").casefold() in _MODEL_SCOPE_CODES:
+        return "E_ACCOUNT_MODEL_UNAVAILABLE"
+    native = receipt.get("nativeError")
+    if isinstance(native, dict):
+        data = native.get("data")
+        if isinstance(data, dict) and any(data.get(key) is True for key in _MODEL_SCOPE_FLAGS):
+            return "E_ACCOUNT_MODEL_UNAVAILABLE"
+        if any(str(native.get(key) or "").casefold() in _MODEL_SCOPE_CODES
+               for key in ("code", "providerCode", "providerBusinessCode")):
+            return "E_ACCOUNT_MODEL_UNAVAILABLE"
+    if any(receipt.get(key) in (401, "401") for key in _AUTH_STATUS_KEYS):
+        return "E_ACCOUNT_AUTH_REQUIRED"
+    if receipt.get("credentialStatus") in _AUTH_STATES:
+        return "E_ACCOUNT_AUTH_REQUIRED"
+    return None
+
+
+class ExecutorAdapter(Protocol):
+    """Formal adapter contract satisfied by all registered executors."""
+
+    default_model: str
+    default_account: str
+    reply_only: bool
+    native_accounts_only: bool
+    managed_account_selection: bool
+    managed_efforts: tuple[str, ...]
+    can_set_context: bool
+    display_name: str
+
+    def installed(self) -> bool: ...
+    def availability(self) -> dict: ...
+    def default_pool(self) -> list: ...
+    def parse_model(self, model: str) -> tuple[str, str | None]: ...
+    def classify_outcome(self, receipt: dict, *, has_side_effect: bool = False) -> executor_contract.TurnOutcome: ...
+
 
 @dataclass(frozen=True)
 class Backend:
@@ -121,6 +170,12 @@ class Backend:
     def panel_permissions(self) -> list[dict]:
         return [{"id": mode, "label": label} for mode, label in self.permission_options]
 
+    def classify_outcome(self, receipt: dict, *, has_side_effect: bool = False) -> executor_contract.TurnOutcome:
+        """单轮回执 → 统一结局分类：结构化特例折叠成统一错误码后交统一契约裁定。"""
+        code = _special_outcome_code(receipt)
+        folded = {**receipt, "error_code": code} if code else receipt
+        return executor_contract.outcome_from_receipt(folded, has_side_effect=has_side_effect)
+
     def parse_model(self, model: str) -> tuple[str, str | None]:
         return self.model_selection(model) if self.model_selection else (model, None)
 
@@ -156,17 +211,13 @@ class Backend:
 
     def runtime_fingerprint(self) -> str:
         paths = (*self.required_paths, *(setting.value() for setting in self.install_paths))
-        bundled_node = os.environ.get("GUANJIA_BUNDLED_NODE")
         evidence = []
         for value in paths:
             path = Path(value)
             try:
                 path = path.resolve()
                 info = path.stat()
-                if path.is_file() and (path.is_relative_to(ROOT) or (bundled_node and path == Path(bundled_node).resolve())):
-                    evidence.append((path.name, _bundled_digest(path, info.st_size, info.st_mtime_ns)))
-                else:
-                    evidence.append((str(path), info.st_size, info.st_mtime_ns))
+                evidence.append((str(path), info.st_size, info.st_mtime_ns))
             except OSError:
                 evidence.append((value, None, None))
         return hashlib.sha256(json.dumps(evidence).encode()).hexdigest()
@@ -211,7 +262,7 @@ def same_path(left, right) -> bool:
         return os.path.normcase(str(a)) == os.path.normcase(str(b))
     return a == b
 
-# Windows CreateProcess 命令行上限 32767 字符（§2.4）：经 -p argv 传 Prompt 的执行者
+# Windows CreateProcess 命令行上限 32767 字符：经 -p argv 传 Prompt 的执行者
 # 须先做长度预检，超限明确报错，绝不静默裁剪后继续。
 WIN_CMDLINE_LIMIT = 32767
 
@@ -365,7 +416,7 @@ def driver_result_receipt(result: dict | None, *, stdout: str, stderr: str, exit
     result["exit_code"] = exit_code
     result["stderr_tail"] = redact(stderr[-600:]) or None
     result.update(logs)
-  # 退出码与结构化回执交叉校验（§4.2.4）：驱动声称 accepted 却非零退出
+  # 退出码与结构化回执交叉校验：驱动声称 accepted 却非零退出
   # （打印结果后崩溃等）→ 终态降级 unknown，不伪造 completed。
     if result.get("accepted") is True and exit_code != 0:
         result["accepted"] = False

@@ -1,7 +1,7 @@
 import { pathToFileURL } from 'node:url';
-import { QoderSDKAdapter as QoderCN } from '../vendor/qoder_sdk_qodercn.mjs';
-import { QoderSDKAdapter as QoderWork } from '../vendor/qoder_sdk_workcn.mjs';
-import { QoderSDKAdapter as QoderIntl } from '../vendor/qoder_sdk_qoder.mjs';
+import { QoderSDKAdapter as QoderCN } from '../bridges/qoder_sdk_qodercn.mjs';
+import { QoderSDKAdapter as QoderWork } from '../bridges/qoder_sdk_workcn.mjs';
+import { QoderSDKAdapter as QoderIntl } from '../bridges/qoder_sdk_qoder.mjs';
 
 const ADAPTERS = { qoder_cn: QoderCN, qoderwork_cn: QoderWork, qoder: QoderIntl };
 
@@ -31,7 +31,9 @@ export function modelRows(models) {
     if (model.supportsDisabled === true && !efforts.includes('disabled')) efforts.push('disabled');
     const contextWindows = Array.isArray(model.availableContextWindows)
       ? model.availableContextWindows.filter(value => Number.isSafeInteger(value) && value > 0) : [];
-    return [{ id: name, nativeId: key, name, enabled: model.isEnabled !== false, creditMultiplier: rate,
+    // 全量收上游真实目录：isEnabled=false（额度 0）的模型照样可选，只以
+    // enabled:false 作为微弱状态提示；selectable 恒 true，禁止从下拉隐藏。
+    return [{ id: name, nativeId: key, name, enabled: model.isEnabled !== false, selectable: true, creditMultiplier: rate,
       efforts, contextWindows, ...(Number.isSafeInteger(model.defaultContextWindow) && model.defaultContextWindow > 0
         ? {contextWindow: model.defaultContextWindow} : {}) }];
   });
@@ -43,7 +45,6 @@ async function main(config) {
   const adapter = new Adapter({
     cliPath: config.command.join('|'), cwd: config.cwd, configDir: config.profile || config.cwd,
     nativeProfile: Boolean(config.profile), authDir: config.authDir,
-    desktopIdentityDigest: config.desktopIdentityDigest,
     modelId: 'Auto', permissionMode: 'accept_edits',
   });
   try {

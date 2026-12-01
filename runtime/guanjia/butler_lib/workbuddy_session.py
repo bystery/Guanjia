@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 from .backend_runtime import NO_WINDOW, redact, same_path
-from .dispatch_contract import RATE_LIMITED, model_config_fact
+from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED, model_config_fact
 from .storage import write_json
 from .workbuddy_account import identity, token_from_config
 from . import workbuddy_context
@@ -29,6 +29,18 @@ INTERRUPT_REQUEST_ID = "guanjia-interrupt"
 # 明确表达“已取消”的 result subtype（大小写不敏感；stream-json 各实现有
 # Cancelled/canceled/interrupted 等变体）。
 CANCEL_SUBTYPES = frozenset(("cancelled", "canceled", "interrupted"))
+
+# 单模型限额/该模型未开通只认上游错误结构体的显式标记，不读自由文本、无全局正则层。
+_MODEL_SCOPE_FLAGS = ("modelScopedLimit", "modelScoped", "perModelLimit")
+_MODEL_SCOPE_CODES = frozenset({"model_rate_limited", "model_quota_exceeded",
+                                "model_not_available", "e_model_not_allowed",
+                                "e_account_model_unavailable"})
+
+
+def _model_scoped_only(data: dict) -> bool:
+    return (any(data.get(key) is True for key in _MODEL_SCOPE_FLAGS)
+            or any(str(data.get(key) or "").casefold() in _MODEL_SCOPE_CODES
+                   for key in ("code", "providerCode", "reason")))
 
 
 def _cancel_terminal(subtype) -> bool:
@@ -452,7 +464,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                        and item.get("category") == "quota"), None)
     if not accepted and not cancelled and structured:
         rate_limited = structured.get("code") in (14003, "14003")
-        receipt.update(error_code=RATE_LIMITED if rate_limited else "E_QUOTA_EXHAUSTED",
+        receipt.update(error_code=RATE_LIMITED if rate_limited else QUOTA_EXHAUSTED,
                        quotaObserved=True,
                        quotaKind="rate_limit" if rate_limited else "exhausted",
                        providerErrorCode=structured.get("code"),
@@ -460,6 +472,11 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         for key in ("retryAt", "retryAfterSeconds"):
             if key in structured:
                 receipt[key] = structured[key]
+  # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable），
+  # 不再用全局正则文本层改写自由文本；上游给出的 retryAt 已在上方原样透传。
+        if _model_scoped_only(structured):
+            receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
+                           modelScopedLimit=True)
   # Only the provider's explicit refusal can establish that no work was accepted.
         if result.get("requestAccepted") is False:
             receipt["dispatchState"] = "not_sent"

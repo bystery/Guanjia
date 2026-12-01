@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import math
 import os
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -18,6 +20,15 @@ from .storage import write_json
 
 COOLDOWN_SECONDS = 300
 MAX_QUEUE_SECONDS = 120
+
+
+def _slot_directory(key: str) -> Path:
+    """按账号隔离的派工保护目录：active.lock/hold.json 只约束同一账号的
+    并发轮次与异常退出冷却，不同账号之间互不阻塞（单号并发上限由统一队列
+    的 maxAccountInFlight 负责）。"""
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    label = re.sub(r"[^A-Za-z0-9_.-]+", "_", key).strip("._")[:40] or "account"
+    return data_dir() / "zcode-dispatch" / ("%s-%s" % (label, digest))
 
 
 def _refuse(code: str, message: str, **evidence) -> dict:
@@ -78,12 +89,13 @@ def _uncertain_teardown(result: dict) -> bool:
 
 
 def guarded_run_driver(
-    driver: Callable[[], dict], *, timeout_s: int | None, cancel_file: Path
+    driver: Callable[[], dict], *, timeout_s: int | None, cancel_file: Path, account: str
 ) -> dict:
-    """Keep one slot across the native turn, usage readback and teardown.
+    """Keep one slot per account across the native turn, usage readback and teardown.
     timeout_s=None 完成驱动：排队不设固定上限（槽位空出或用户取消即止），
-    在途保护靠心跳续期，崩溃后按宽限期自动失效。"""
-    directory = data_dir() / "zcode-dispatch"
+    在途保护靠心跳续期，崩溃后按宽限期自动失效。account 决定隔离目录：
+    不同 ZCode 账号可真实并发，同账号轮次仍串行保护共享数据根。"""
+    directory = _slot_directory(account)
     state_path = directory / "hold.json"
     deadline = None if timeout_s is None else time.monotonic() + min(MAX_QUEUE_SECONDS, max(0, timeout_s))
     storage_error = "无法读取或保存 ZCode 派工保护状态，任务尚未发送。"

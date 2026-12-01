@@ -24,7 +24,12 @@ import stat
 import time
 from pathlib import Path
 
+from . import db, fs_safety
+from .path_security import normalized_path, within
 from .storage import RESERVED_RUNS_NAMES, file_lock, now_iso, write_json
+
+_is_link = fs_safety.is_link_or_junction
+_remove_tree = fs_safety.rmtree_force
 
 RETRY_FILENAME = "orphan-gc-retry.json"
 RETRY_SCHEMA = "butler-orphan-gc-retry/1"
@@ -61,29 +66,6 @@ _SECRET_NAMES = frozenset({
 # ---------------------------------------------------------------------------
 # 基础判定
 # ---------------------------------------------------------------------------
-
-def _is_link(path) -> bool:
-    """符号链接/junction：junction 在 Windows 上 is_symlink() 为 False，
-    必须显式识别；判定失败按链接处理（不碰）。"""
-    try:
-        if os.path.islink(path):
-            return True
-        is_junction = getattr(os.path, "isjunction", None)
-        return bool(is_junction and is_junction(path))
-    except OSError:
-        return True
-
-
-def _norm(value):
-    try:
-        return os.path.normcase(os.path.abspath(os.fspath(value)))
-    except (TypeError, ValueError, OSError):
-        return None
-
-
-def _within(path, root) -> bool:
-    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
-
 
 def _tree_stats(path: Path) -> tuple[int, float]:
     """(子树文件字节数, 子树最新 mtime)。不跟随链接/junction，不穿透删除面；
@@ -128,23 +110,6 @@ def _kind(path: Path) -> str:
     if all(part.parts[0] in (".bin", ".qoder-cn") for part in files):
         return "bin"
     return "profile"
-
-
-def _remove_tree(path: Path) -> None:
-    """自底向上删除，遇链接/junction 只删链接本身，绝不穿透到目标。"""
-    for entry in list(os.scandir(path)):
-        if _is_link(entry.path):
-            if os.path.islink(entry.path):
-                os.unlink(entry.path)
-            else:
-                os.rmdir(entry.path)  # junction：只移除重解析点
-            continue
-        if entry.is_dir(follow_symlinks=False):
-            _remove_tree(Path(entry.path))
-            continue
-        os.chmod(entry.path, stat.S_IWRITE)
-        os.unlink(entry.path)
-    os.rmdir(path)
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +204,14 @@ def _runs_root(data_dir: Path) -> Path:
 
 def _reference_index(data_dir: Path) -> _References:
     refs = _References()
+    if db.db_path(data_dir).is_file():
+        try:
+            with db.connect(data_dir) as conn:
+                for row in conn.execute("SELECT backend, meta_json FROM account_pools").fetchall():
+                    if _BACKEND.fullmatch(row["backend"]):
+                        _collect(json.loads(row["meta_json"]), row["backend"], refs, "账号池")
+        except Exception as exc:
+            refs.failures.append(f"guanjia.db: {exc}")
     try:
         pools = _load(data_dir / "account-pools.json")
     except (OSError, ValueError) as exc:
@@ -408,7 +381,7 @@ def _probe_usage(path: Path, records) -> tuple[bool, str | None]:
     snapshot = records()
     if snapshot is None:
         return True, "无法枚举进程（psutil 不可用或进程表不可读），按占用保留"
-    target = _norm(path)
+    target = normalized_path(path)
     for record in snapshot:
         if not isinstance(record, dict):
             return True, "进程快照记录形状无效，无法判定"
@@ -423,8 +396,8 @@ def _probe_usage(path: Path, records) -> tuple[bool, str | None]:
         for item in record.get("openFiles") or ():
             values.append(getattr(item, "path", item))
         for value in values:
-            candidate = _norm(value)
-            if candidate and target and _within(candidate, target):
+            candidate = normalized_path(value)
+            if candidate and target and within(candidate, [target]):
                 return True, "进程 %s 正在使用该档案" % record.get("pid", "?")
         cmdline = record.get("cmdline")
         if isinstance(cmdline, str) and cmdline and target:
@@ -450,7 +423,7 @@ def _evaluate(backend: str, ref: str, path: Path, backend_root: Path,
             verdict["reason"] = "不是档案目录或为符号链接/junction，不处理"
             return verdict
         resolved = path.resolve()
-        if _norm(resolved) != _norm(path) or not _within(_norm(resolved), _norm(backend_root.resolve())):
+        if normalized_path(resolved) != normalized_path(path) or not within(resolved, [backend_root]):
             verdict["reason"] = "解析后不在 native-accounts 归档目录内"
             return verdict
         verdict["kind"] = _kind(path)
@@ -512,7 +485,7 @@ def _retry_target(entry: dict, root: Path) -> tuple[str, str, Path] | None:
     if len(parts) != 2 or not _BACKEND.fullmatch(parts[0]) or not _REF.fullmatch(parts[1]):
         return None
     path = root / parts[0] / parts[1]
-    if _norm(path) != _norm(candidate):
+    if normalized_path(path) != normalized_path(candidate):
         return None
     return parts[0], parts[1], path
 
@@ -597,7 +570,7 @@ def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = Fal
             if not path.is_dir():
                 continue  # 已被删除或从未存在
             out["examined"] += 1
-            handled.add(_norm(path))
+            handled.add(normalized_path(path))
             verdict = _evaluate(backend, ref, path, root / backend, refs, cutoff, current, records)
             if verdict["action"] == "remove":
                 try:
@@ -625,7 +598,7 @@ def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = Fal
     queued: list[dict] = []
     for backend, path in candidates:
         out["examined"] += 1
-        if _norm(path) in handled:
+        if normalized_path(path) in handled:
             continue
         verdict = _evaluate(backend, path.name, path, root / backend,
                             refs, cutoff, current, records)
@@ -655,8 +628,8 @@ def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = Fal
     if dry_run:
         out["retryQueued"] = len(queued)
     else:
-        merged = {_norm(entry.get("path")): entry for entry in remaining}
-        merged.update({_norm(entry["path"]): entry for entry in queued})
+        merged = {normalized_path(entry.get("path")): entry for entry in remaining}
+        merged.update({normalized_path(entry["path"]): entry for entry in queued})
         _write_retry(data, list(merged.values()))
         out["retryQueued"] = len(merged)
 

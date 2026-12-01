@@ -1,0 +1,55 @@
+# -*- coding: utf-8 -*-
+"""Single source of truth for assembling and parameterizing the panel HTML."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+
+def app_version() -> str:
+    configured = os.environ.get("GUANJIA_PLUGIN_VERSION")
+    if configured:
+        return configured
+    manifest = Path(__file__).resolve().parents[3] / ".qoder-plugin" / "plugin.json"
+    try:
+        return json.loads(manifest.read_text(encoding="utf-8"))["version"]
+    except (OSError, ValueError, KeyError):
+        return "dev"
+
+
+def default_panel_entry() -> Path:
+    return Path(__file__).resolve().parents[2] / "mcp" / "panel" / "index.html"
+
+
+def render_panel_html(
+    page: Path | None = None,
+    *,
+    version: str | None = None,
+    key: str | None = None,
+) -> str:
+    entry = Path(page) if page is not None else default_panel_entry()
+    if entry.is_dir():
+        entry = entry / "index.html"
+    html = entry.read_text(encoding="utf-8-sig")
+    if entry.name == "index.html":
+        css_path = entry.with_name("panel.css")
+        js_path = entry.with_name("panel.js")
+        if css_path.is_file():
+            html = html.replace("/* __GUANJIA_PANEL_CSS__ */", css_path.read_text(encoding="utf-8-sig"))
+        if js_path.is_file():
+            html = html.replace("/* __GUANJIA_PANEL_JS__ */", js_path.read_text(encoding="utf-8-sig"))
+    ver = version if version is not None else app_version()
+    html = html.replace('"__GUANJIA_APP_VERSION__"', json.dumps(ver))
+    if key is not None:
+        html = html.replace('"__GUANJIA_PANEL_KEY__"', json.dumps(key))
+    return html
+
+
+def render_panel_bytes(
+    page: Path | None = None,
+    *,
+    version: str | None = None,
+    key: str | None = None,
+) -> bytes:
+    return render_panel_html(page, version=version, key=key).encode("utf-8")

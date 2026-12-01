@@ -14,9 +14,9 @@ from .dispatch_contract import (NOT_SENT, QUOTA_PROMPT_REPLY_WARNING, DispatchRe
                                 ExecutionProfile, detect_quota_prompt_reply,
                                 derive_facts, merge_config_facts, model_config_fact,
                                 normalize_model_id, not_sent_refusal)
-from .backend_runtime import (Backend, ModelDiscovery, NO_WINDOW, merge_attachments, native_path,
-                              parse_json_object, redact, same_path, cmdline_transport_error,
-                              timeout_logs, timeout_receipt, write_io_logs)
+from .backend_runtime import (Backend, ModelDiscovery, NO_WINDOW,
+                              merge_attachments, native_path, parse_json_object, redact, same_path,
+                              cmdline_transport_error, timeout_logs, timeout_receipt, write_io_logs)
 from .antigravity_network import AGY_EXE
 
 AGY_MODEL = "gemini-3.8-flash-low"
@@ -320,7 +320,7 @@ def _managed_facts(result: dict, profile: dict) -> dict:
 
 
 BACKENDS = {
-    "antigravity_cli": Backend(_run, _models, (), AGY_MODEL, _PERMISSION,
+    "antigravity": Backend(_run, _models, (), AGY_MODEL, _PERMISSION,
                                permission_options=(("full", "--dangerously-skip-permissions"),
                                                    ("accept-edits", "--mode accept-edits")),
                                display_name="Antigravity", aliases=(r"antigravity", r"(?-i:\bAG\b)"),

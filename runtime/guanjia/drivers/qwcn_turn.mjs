@@ -1,14 +1,14 @@
-import { observeQoder, qoderReceipt } from '../vendor/qoder_observer.mjs';
+import { observeQoder, qoderReceipt } from '../bridges/qoder_observer.mjs';
 // qwcn_turn.mjs — QW CN CLI 单轮驱动（薄封装，零协议重造）。
 // 权限档：permissionMode='bypass_permissions' 仅作用于本驱动自 spawn 的 owned 隔离
 // CLI 子进程（非用户实例）；预检 fail-closed，拒发即 E_PREFLIGHT_FAILED，不静默继续。
-// 适配器原文复用 vendor/qoder_sdk_workcn.mjs（qoderclicn.exe SDK NDJSON 协议 +
+// 适配器原文复用 bridges/qoder_sdk_workcn.mjs（qoderclicn.exe SDK NDJSON 协议 +
 // auth-v2.dat DPAPI 只读解密，原文未改；实际以运行时探针为准）。
 // 约束：--model 必须显式给（Auto 被额度门拒，error_code 118）；bypass_permissions=完全访问。
 // 用法：node qwcn_turn.mjs <cfg.json>；cfg = {cwd,prompt,model,rawLogPath,turnTimeoutMs}
 // 输出：stdout 一行 JSON 汇总。发送一次，不重发；收尾 stopTurn 只作用于本驱动自己
 // spawn 的 CLI 子进程，不触碰任何共享/用户进程。
-import { QoderSDKAdapter } from '../vendor/qoder_sdk_workcn.mjs';
+import { QoderSDKAdapter } from '../bridges/qoder_sdk_workcn.mjs';
 import { readFileSync, mkdirSync, existsSync } from 'fs';
 import { dirname, join } from 'path';
 
@@ -64,7 +64,7 @@ function preflight() {
 }
 const pf = preflight();
 
-const out = { route: 'qoderwork_cn_cli', model: cfg.model, cliPath: CLI_PATH, cliVersion: '1.1.26',
+const out = { route: 'qoderwork_cn', model: cfg.model, cliPath: CLI_PATH, cliVersion: '1.1.26',
   permissionMode: PERMISSION_MODE, dispatchState: 'not_sent' };
 if (!pf.ok) {
   out.accepted = false;
@@ -92,7 +92,7 @@ try {
     effortLevel: cfg.effortLevel,
     contextWindow: cfg.contextWindow,
     rawLogPath: cfg.rawLogPath,
-    // null=完成驱动：vendor SDK 等原生 result 事件，无任务级截止，不注入固定预算。
+    // null=完成驱动：协议桥 等原生 result 事件，无任务级截止，不注入固定预算。
     turnTimeoutMs: cfg.turnTimeoutMs ?? null,
   });
   out.start = await adapter.start();

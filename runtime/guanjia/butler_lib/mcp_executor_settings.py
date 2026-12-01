@@ -107,26 +107,27 @@ def configure(backend: str, args: dict, *, session_scope: str | None = None) -> 
     except (OSError, ValueError, TypeError) as exc:
         raise ToolError("E_BAD_EXECUTOR_SETTINGS", str(exc)) from exc
     model = adapter.default_model if adapter.reply_only else target or row.get("defaultModel") or adapter.default_model
-    scope = accounts.quota_scope(model, [entry for entry in pool if entry.get("enabled") is not False])
     quota_account = args.get("quotaAccount")
+    probe = None
     if quota_account is not None:
         entry = next((item for item in pool if item["account"] == quota_account), None)
         if entry is None:
             raise ToolError("E_UNKNOWN_ACCOUNT", "额度查询需要一个已配置账号")
-        quota = adapter.quota({**entry, "quotaModel": model}) if adapter.quota else {"status": "unsupported"}
-        accounts.record_quota_observation(backend, quota_account, quota,
-                                          scope=scope if adapter.quota_model_scoped and not entry.get("nativeProfile") else None)
-    try:
-        ledger = accounts.load_ledger()
-    except accounts.AccountLedgerInvalid:
-        ledger = {}
-        ledger_error = "E_ACCOUNT_LEDGER_INVALID"
-    else:
-        ledger_error = None
-    status = accounts.status_summary(ledger, backend, scope, pool)
+        # 只读即时探测：结果随本次回执返回给面板，不再落任何额度台账。
+        probe = adapter.quota({**entry, "quotaModel": model}) if adapter.quota else {"status": "unsupported"}
+    status = accounts.status_summary(backend, pool)
+    if probe is not None:
+        for item in status:
+            if item["account"] != quota_account:
+                continue
+            item["quota"] = probe
+            state = probe.get("status")
+            item["loginStatus"] = ("authentication_required" if state == "authentication_required"
+                                   else "observed" if state in ("observed", "authenticated")
+                                   else item["loginStatus"])
     effective_row = {**row, "access": executor_policy.execution_access(row)}
     return {"backend": backend, "settings": {**effective_row, **session_policy}, "globalSettings": effective_row, "selection": selection,
-            "sessionAccountPolicy": session_policy, "model": model, "quotaScope": scope,
+            "sessionAccountPolicy": session_policy, "model": model,
             "installed": adapter.installed(), "dependenciesReady": adapter.availability()["available"],
             "accountSelection": adapter.managed_account_selection,
             "replyOnlyExecutor": adapter.reply_only,
@@ -135,5 +136,4 @@ def configure(backend: str, args: dict, *, session_scope: str | None = None) -> 
             "browserLogin": bool(adapter.browser_login and adapter.availability()["available"]),
             "loginProviders": [{"id": provider, "label": label}
                                for provider, label, _ in adapter.browser_login_choices],
-            "quotaLedgerError": ledger_error,
             "accounts": status}

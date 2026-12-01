@@ -54,7 +54,8 @@ def attach_partial_receipt(run_dir: Path, receipt: dict) -> dict:
 def auth_fingerprint(auth_dir: str, product: str) -> str:
     """凭据指纹：auth 文件 + Local State 的内容摘要（不解密、不外传）。
     凭据更新/账号轮换 → 指纹变化 → 续聊 fail-closed（E_MANAGED_ACCOUNT_CHANGED）。"""
-    auth_file = {"qoder_cn": "auth.v1.dat", "qoder": "auth.v1.dat"}.get(product, "auth-v2.dat")
+    # 国际版 qoder 仅网页 OAuth 隔离登录（nativeProfile），无桌面快照凭据文件。
+    auth_file = {"qoder_cn": "auth.v1.dat"}.get(product, "auth-v2.dat")
     digest = hashlib.sha256()
     for name in (auth_file, "Local State"):
         digest.update(name.encode())
@@ -166,8 +167,7 @@ def run(driver: str, config_name: str, cfg: dict, adapter: str, auth_dir: str, p
     runs_root = run_dir.parent
     resume = profile.get("nativeSessionId")
     fingerprint = ("qoder-profile:" + native_profile.name if native_profile
-                   else "qoder-snapshot:" + Path(auth_dir).name + ":" + cfg["desktopIdentityDigest"]
-                   if cfg.get("desktopIdentityDigest") else auth_fingerprint(auth_dir, product))
+                   else auth_fingerprint(auth_dir, product))
     meta = {"mode": "fresh_managed", "nativeResumeSupported": True}
     if resume:
         if profile.get("managedCredentialFingerprint") != fingerprint:

@@ -1,43 +1,29 @@
-"""User preferences for executors, separate from account credentials and catalog evidence."""
+# -*- coding: utf-8 -*-
+"""User preferences for executors backed by SQLite."""
 from __future__ import annotations
 
 import json
+import time
 
+from . import db
 from .dispatch_contract import normalize_model_id
-from .runtime_config import data_dir
-from .storage import file_lock, write_json
 
 DEFAULT_ACCESS = "full"
 ACCESS_MODES = ("full", "accept-edits")
 
 
-def _path():
-    return data_dir() / "executor-policy.json"
-
-
-def _read() -> dict:
-    try:
-        state = json.loads(_path().read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    if not isinstance(state, dict):
-        raise ValueError("执行者设置必须是 JSON 对象")
-    return state
-
-
 def read(backend: str) -> dict:
-    row = _read().get(backend, {})
-    if not isinstance(row, dict):
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT policy_json FROM executor_policies WHERE backend = ?", (backend,)
+        ).fetchone()
+    data = json.loads(row["policy_json"]) if row is not None else {}
+    if not isinstance(data, dict):
         raise ValueError("执行者设置格式无效")
-    return _normalize(backend, row)
+    return _normalize(backend, data)
 
 
 def normalize_id(backend: str, model) -> str:
-    """按后端规范化规则归一模型 ID（ZCode 经 adapter.parse_model casefold）。
-
-    校验与落盘共用此口径：modelOptions / allowedModels / defaultModel 的比较
-    必须先归一，否则 ZCode 全小写 ID 与前端原样拼写会在校验期失配。
-    """
     from .backends import get_backend
 
     if not isinstance(model, str):
@@ -75,20 +61,32 @@ def _normalize(backend: str, row: dict) -> dict:
 
 
 def update(backend: str, changes: dict) -> dict:
-    path = _path()
-    with file_lock(path.with_suffix(".lock")):
-        state = _read()
-        current = _normalize(backend, {**_normalize(backend, state.get(backend, {})), **changes})
+    now = time.time()
+    with db.transaction() as conn:
+        existing_row = conn.execute(
+            "SELECT policy_json FROM executor_policies WHERE backend = ?", (backend,)
+        ).fetchone()
+        existing = json.loads(existing_row["policy_json"]) if existing_row is not None else {}
+        if not isinstance(existing, dict):
+            raise ValueError("执行者设置格式无效")
+        current = _normalize(backend, {**_normalize(backend, existing), **changes})
         allow = current.get("allowedModels")
         default = current.get("defaultModel")
-        if allow is None or (allow and default != allow[0]):
+        if allow is None or allow == [] or changes.get("orderedModels") is False:
             current.pop("orderedModels", None)
         if allow is not None and default and default not in allow:
             raise ValueError("该执行者的默认模型必须在允许名单中")
         if isinstance(allow, list) and isinstance(current.get("modelOptions"), dict):
-            current["modelOptions"] = {model: options for model, options in current["modelOptions"].items()
-                                       if model in allow}
-        write_json(path, {**state, backend: current})
+            current["modelOptions"] = {
+                model: options for model, options in current["modelOptions"].items()
+                if model in allow
+            }
+        conn.execute(
+            """INSERT INTO executor_policies (backend, policy_json, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(backend) DO UPDATE SET policy_json = excluded.policy_json,
+                                                  updated_at = excluded.updated_at""",
+            (backend, json.dumps(current, ensure_ascii=False), now),
+        )
     return current
 
 
@@ -97,18 +95,37 @@ def ordered_models(row: dict) -> tuple:
     return tuple(allowed) if row.get("orderedModels") is True and isinstance(allowed, list) else ()
 
 
+def resolved_ordered_models(backend: str, default_model: str | None = None) -> tuple[str, ...]:
+    try:
+        policy = read(backend)
+    except (OSError, ValueError):
+        return (default_model,) if default_model else ()
+    ordered = ordered_models(policy)
+    if ordered:
+        return ordered
+    allowed = policy.get("allowedModels")
+    default = policy.get("defaultModel")
+    if isinstance(allowed, list) and allowed:
+        if isinstance(default, str) and default in allowed:
+            return tuple([default] + [m for m in allowed if m != default])
+        return tuple(allowed)
+    fallback = default or default_model
+    return (fallback,) if fallback else ()
+
+
 def denies(row: dict, model: str) -> str | None:
     if row.get("enabled") is False:
         return "E_EXECUTOR_DISABLED"
     allow = row.get("allowedModels")
-    if allow is not None and (not isinstance(allow, list)
-                              or normalize_model_id(model) not in {normalize_model_id(m) for m in allow}):
+    if allow is not None and (
+        not isinstance(allow, list)
+        or normalize_model_id(model) not in {normalize_model_id(m) for m in allow}
+    ):
         return "E_MODEL_NOT_ALLOWED"
     return None
 
 
 def canonical_model(row: dict, model: str) -> str:
-    """别名 → 白名单内的规范 ID（驱动只认规范拼写）；无白名单或未命中保持原样。"""
     allow = row.get("allowedModels")
     if isinstance(allow, list):
         key = normalize_model_id(model)

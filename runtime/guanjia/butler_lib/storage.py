@@ -1,13 +1,13 @@
 """Small persistence primitives shared by the runtime and MCP entry point."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from datetime import datetime
 
 
 RESERVED_RUNS_NAMES = ("managed-sessions", "notifications", "session-gate")  # runs 根下的非 run 目录（单一事实源：inflight 扫描/reap/GC 三处共用；session-gate 是会话建立槽位锁目录）
@@ -18,13 +18,21 @@ def now_iso() -> str:
     """本地时间 ISO 戳（含时区偏移）：账本/通知/监视事件的统一时间格式。"""
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()) + time.strftime("%z")
 
-def sha256_file(p) -> str:
-    """文件字节 sha256（产物校验/附件清单完整性）的唯一实现：分块读取。"""
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def iso_epoch(value) -> float | None:
+    """落盘 ISO 时间戳（含时区，旧记录可能无时区）→ epoch 秒；坏值 → None。
+
+    用 datetime.fromisoformat 而非 time.mktime：后者在部分平台忽略 %z 的
+    tm_gmtoff，按本地时区硬转，跨时区旧记录会把宽限期算偏数小时。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
 
 def write_json(path: Path, value: dict, *, indent: int = 2) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)

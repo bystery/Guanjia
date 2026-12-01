@@ -45,11 +45,7 @@
   注入的 executor 必须线程安全：不得共享可变状态（GUI 驱动各任务用独立
   executor 实例，不共享）；orchestrator 保证派发期间不修改 state，executor
   只读 ctx/task。
-- 改派=有限换执行者：plan task 可选字段 "fallback_backends": [str]
-  （首为主 backend，语义由 executor 解释）。orchestrator 不自行选路，只把
-  task 的 fallback_backends 透传进 executor ctx：ctx 含 "backend"（主）、
-  "fallback_backends"（列表）、"attempt"（当前尝试序号，1 基），是否换路线
-  由 executor（/decider 接线在调用方）决定。
+- 执行者与账号由统一队列分配，子任务失败时由队列处理故障转移。
 - runId 透传：executor 返回值可带 "run_id"；orchestrator 把它记录在
   任务状态（成功 → task["run_id"]；失败 → history 追加含 run_id 的
   dispatch_failed 轨迹），保证"原 runId 关联"在状态文件 history 中可见。
@@ -66,6 +62,7 @@ import time
 from pathlib import Path
 
 from . import dispatch_contract
+from .runtime_config import runs_root
 from .storage import STATE_FILENAME as ORCHESTRATOR_STATE_FILENAME, write_json
 
 try:
@@ -186,13 +183,13 @@ def _artifact_details(chain: dict, receipt: dict) -> list:
     out = []
     for a in ((chain.get("acceptance") or {}).get("artifacts") or []):
         if isinstance(a, dict) and a.get("path"):
-            out.append({"path": a["path"], "sha256": a.get("sha256"), "bytes": a.get("bytes")})
+            out.append({"path": a["path"]})
     if not out:
         for a in (receipt.get("artifacts") or []):
             if isinstance(a, dict) and a.get("path"):
-                out.append({"path": a["path"], "sha256": a.get("sha256"), "bytes": a.get("bytes")})
+                out.append({"path": a["path"]})
             elif isinstance(a, str) and a:
-                out.append({"path": a, "sha256": None, "bytes": None})
+                out.append({"path": a})
     return out
 
 def _reply_summary(reply: str) -> str:
@@ -391,8 +388,7 @@ class Orchestrator:
     def _resolve_runs_root(self) -> Path:
         if self.runs_root is not None:
             return Path(self.runs_root)
-        import routes  # 账本根唯一权威 routes.runs_root()（延迟 import 防循环）
-        return routes.runs_root()
+        return runs_root()
 
     def public_result(self, run_id) -> dict:
         """唯一权威终态派生入口：读 runs/<runId>/receipt+chain+order → derive_public_result。
@@ -419,15 +415,13 @@ class Orchestrator:
 
     def _task_ctx(self, tid: str, state: dict) -> tuple[dict, dict]:
         """主线程构造派发入参：(task 副本, ctx)。ctx 含 plan_revision/state_dir/
-        attempt/backend（executor 闭包按 backend 分发路线）；另透传
-        fallback_backends（task 可选字段，缺省空列表）。"""
+        attempt/backend（executor 闭包按 backend 分发路线）和 attachments。"""
         task = dict(self.dag.task(tid) or {"id": tid})
         ctx = {
             "plan_revision": state.get("plan_revision"),
             "state_dir": str(self.state_dir),
             "attempt": state["tasks"][tid]["attempts"],
             "backend": task.get("backend", ""),
-            "fallback_backends": list(task.get("fallback_backends") or []),
   # 授权附件随派工入参透传（executor 组单后以 keyword-only
   # attachments=order.get("attachments") or [] 调 backend，见 rotation/recipes）。
             "attachments": list(task.get("attachments") or []),

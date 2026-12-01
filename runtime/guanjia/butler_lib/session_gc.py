@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import db, fs_safety
 from .dispatch_contract import settlement_state
 from .storage import RESERVED_RUNS_NAMES, file_lock, now_iso, write_json
 
@@ -38,23 +39,21 @@ RETRY_FILENAME = "session-gc-retry.json"
 RETRY_SCHEMA = "butler-session-gc-retry/1"
 EXAMPLES_LIMIT = 10
 
-# 后端 id → native-accounts 目录名（目录按产品落盘，与后端 id 不同名）。
-BACKEND_DIRS = {
-    "antigravity_cli": "antigravity",
-    "zcode_cli": "zcode",
-    "qoder_cn_cli": "qoder_cn",
-    "qoderwork_cn_cli": "qoderwork_cn",
-    "workbuddy_cli": "workbuddy",
-    "workbuddy_ai_cli": "workbuddy_ai",
-}
+# native-accounts uses product IDs directly.
+NATIVE_ACCOUNT_BACKENDS = frozenset({
+    "antigravity", "zcode", "qoder", "qoder_cn", "qoderwork_cn",
+    "codex", "workbuddy", "workbuddy_ai",
+})
 
 # 只有可能持有某个档案的进程才值得读环境/打开文件：按执行者二进制标记预筛，
 # 避免对所有系统进程逐个 open_files（慢且大面积权限不足）。
 PROCESS_MARKERS = {
     "antigravity": ("agy",),
     "zcode": ("zcode",),
+    "qoder": ("qoder",),
     "qoder_cn": ("qoder",),
     "qoderwork_cn": ("qoder",),
+    "codex": ("codex",),
     "workbuddy": ("workbuddy", "codebuddy"),
     "workbuddy_ai": ("workbuddy", "codebuddy"),
 }
@@ -76,58 +75,14 @@ class _Candidate:
     profile: str | None = None
 
 
-def _read_json(path: Path) -> dict:
-    """只读解析；缺失/损坏返回空 dict。调用方按"缺证据=未定态"保护，绝不据此删除。"""
-    try:
-        value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
-def _is_link(path: Path) -> bool:
-    """符号链接/junction 判定：junction 的 is_symlink() 为 False，必须显式识别。"""
-    try:
-        if path.is_symlink():
-            return True
-        is_junction = getattr(path, "is_junction", None)
-        return bool(is_junction and is_junction())
-    except OSError:
-        return True  # 判定失败按链接处理：不碰
-
-
-def _newest_mtime(path: Path) -> float | None:
-    """条目内部最新 mtime（不跟随链接）；读不到时间返回 None（按保留处理）。"""
-    newest = None
-
-    def take(candidate: Path) -> None:
-        nonlocal newest
-        try:
-            stamp = candidate.lstat().st_mtime
-        except OSError:
-            return
-        newest = stamp if newest is None else max(newest, stamp)
-
-    if _is_link(path):
-        take(path)
-        return newest
-    if path.is_dir():
-        try:
-            for dirpath, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
-                current = Path(dirpath)
-                dirnames[:] = [name for name in dirnames if not _is_link(current / name)]
-                for name in dirnames:
-                    take(current / name)
-                for name in filenames:
-                    take(current / name)
-        except OSError:
-            return None
-    take(path)
-    return newest
+_read_json = fs_safety.read_json_dict
+_is_link = fs_safety.is_link_or_junction
+_newest_mtime = fs_safety.newest_mtime
+_os_reason = fs_safety.os_reason
+_rmtree_force = fs_safety.rmtree_force
 
 
 def _iter_files(directory: Path) -> list:
-    """目录内普通文件（递归、不跟随链接）；目录不可读返回空列表。"""
     if not directory.is_dir() or _is_link(directory):
         return []
     found = []
@@ -146,22 +101,6 @@ def _same_dir(value, profile: Path) -> bool:
         return Path(value).resolve() == profile.resolve()
     except (OSError, RuntimeError, TypeError):
         return False
-
-
-def _os_reason(exc: OSError) -> str:
-    detail = getattr(exc, "strerror", None) or str(exc)
-    return f"{type(exc).__name__}: {detail}"[:200]
-
-
-def _rmtree_force(path: Path) -> None:
-    """Windows 只读文件会让 rmtree 失败：先解除只读再删；单文件仍失败向上抛。"""
-    for root, _dirs, files in os.walk(path):
-        for name in files:
-            try:
-                os.chmod(os.path.join(root, name), stat.S_IWRITE)
-            except OSError:
-                pass
-    shutil.rmtree(path)
 
 
 def _ctypes_processes() -> list | None:
@@ -520,12 +459,24 @@ def _settled(receipt: dict) -> bool:
     return isinstance(chain_receipt, dict) and settlement_state(chain_receipt) is not None
 
 
+def _load_pools_for_gc(data_dir: Path) -> dict:
+    pools = _read_json(data_dir / "account-pools.json")
+    if db.db_path(data_dir).is_file():
+        try:
+            with db.connect(data_dir) as conn:
+                for row in conn.execute("SELECT backend, meta_json FROM account_pools").fetchall():
+                    pools.setdefault(row["backend"], []).append(json.loads(row["meta_json"]))
+        except Exception:
+            pass
+    return pools
+
+
 def _scan_references(runs_root: Path, data_dir: Path) -> _References:
     """收集受保护的 native 会话/账号：非终态或仍为续聊链头的 run。"""
     refs = _References()
     if not runs_root.is_dir():
         return refs
-    pools = _read_json(data_dir / "account-pools.json")
+    pools = _load_pools_for_gc(data_dir)
     heads = set()
     managed_dir = runs_root / "managed-sessions"
     if managed_dir.is_dir():
@@ -554,7 +505,7 @@ def _scan_references(runs_root: Path, data_dir: Path) -> _References:
             continue
         backend = (order.get("backend") or chain.get("backend")
                    or receipt.get("backend") or turn.get("backend"))
-        directory = BACKEND_DIRS.get(str(backend))
+        directory = backend if backend in NATIVE_ACCOUNT_BACKENDS else None
         for source in (receipt, chain, turn, order):
             sid = (source.get("native_session_id") or source.get("nativeSessionId")
                    or source.get("conversationId"))
@@ -685,6 +636,28 @@ def _scan_qoder(ctx: _Context) -> None:
              ".bin 为厂商运行时，均不删除；run/managed home 的会话随 run 由现有 GC 回收")
 
 
+def _scan_logs_and_cache(ctx: _Context, backend: str, folders) -> None:
+    """只回收可再生的 logs/cache；会话、凭据与产品配置一律保留。"""
+    for profile in _profile_dirs(ctx, backend):
+        busy = ctx.profile_busy(profile, backend)
+        profile_key = str(profile)
+        for folder, kind in folders:
+            for path in _iter_files(profile / folder):
+                ctx.consider(_Candidate(path, backend, kind, _newest_mtime(path),
+                                        None, profile_key),
+                             "profile in use" if busy else None)
+
+
+def _scan_qoder_cli(ctx: _Context) -> None:
+    _scan_logs_and_cache(ctx, "qoder", (("logs", "log"), (".cache", "cache")))
+    ctx.note("qoder: 会话/项目/凭据目录无经核验的离线清理路径，保留；只回收 logs/.cache")
+
+
+def _scan_codex(ctx: _Context) -> None:
+    _scan_logs_and_cache(ctx, "codex", (("logs", "log"), ("cache", "cache")))
+    ctx.note("codex: auth.json/sessions/*.sqlite 为凭据与会话权威，保留；只回收 logs/cache")
+
+
 def _scan_workbuddy(ctx: _Context) -> None:
     for backend in ("workbuddy", "workbuddy_ai"):
         for profile in _profile_dirs(ctx, backend):
@@ -740,6 +713,8 @@ def collect_session_residue(data_dir, runs_root, *, older_than_days: float = 1.0
     _scan_antigravity(ctx)
     _scan_zcode(ctx)
     _scan_qoder(ctx)
+    _scan_qoder_cli(ctx)
+    _scan_codex(ctx)
     _scan_workbuddy(ctx)
     if not ctx.dry_run:
         ctx.save_ledger()

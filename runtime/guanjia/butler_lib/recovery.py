@@ -21,13 +21,12 @@ import hashlib
 import json
 import os
 import time
-from datetime import datetime
 from pathlib import Path
 
 from . import dispatch_contract, process_identity, runtime_config
 from .dispatch_contract import settlement_state as _settlement_state
 from .path_security import scoped_file
-from .storage import (STATE_FILENAME, file_lock,
+from .storage import (STATE_FILENAME, file_lock, iso_epoch,
                       read_journal as _read_journal, write_json as _write_json)
 IN_FLIGHT_STATUSES = ("dispatched", "submitted")  # 两次 _save 之间的"回执不明"态
 DEFAULT_QUIET_MINUTES = 5  # mtime 冻结默认观察窗
@@ -516,22 +515,6 @@ def observe_lost(runs_root: Path, run_id: str, *,
 # pid 缺失/探活失败（fail-closed 视为存活）一律不写——绝不把在跑任务判成取消。
 # 本函数绝不 taskkill/terminate/发信号：恢复只补账，不做执行。
 
-def _iso_epoch(value):
-    """落盘 ISO 时间戳（含时区，旧记录可能无时区）→ epoch 秒；坏值 → None。
-
-    用 datetime.fromisoformat 而非 time.mktime：后者在部分平台忽略 %z 的
-    tm_gmtoff，按本地时区硬转，跨时区旧记录会把宽限期算偏数小时。"""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        return datetime.fromisoformat(text).timestamp()
-    except ValueError:
-        return None
-
-
 def _iso_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()) + time.strftime("%z")
 
@@ -547,7 +530,7 @@ def cancel_request_info(run_dir: Path, *,
     if not request_path.is_file():
         return None
     request = _managed_read(request_path)
-    requested = _iso_epoch(request.get("requestedAt"))
+    requested = iso_epoch(request.get("requestedAt"))
     if requested is None:
         try:
             requested = request_path.stat().st_mtime
@@ -592,7 +575,7 @@ def repair_cancelled_terminal(run_dir: Path, run_id: str, *,
         return {"runId": run_id, "state": "not_requested",
                 "detail": "无 cancel-request.json（未请求停止）"}
     request = _managed_read(request_path)
-    requested = _iso_epoch(request.get("requestedAt"))
+    requested = iso_epoch(request.get("requestedAt"))
     if requested is None:
         try:
             requested = request_path.stat().st_mtime

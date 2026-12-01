@@ -1,7 +1,7 @@
 // zcode_turn.mjs — ZCode CLI 单轮驱动（薄封装，零协议重造）。
 // 权限档：permissionMode='yolo' 仅允许在 cfg.dataBaseDir 指定的隔离数据根上运行，
 // 非用户实例；预检 fail-closed，拒发即 E_PREFLIGHT_FAILED，绝不读 ~/.zcode/v2。
-// 适配器原文复用 vendor/zcode_app_server.mjs（zcode.cjs app-server --stdio，经
+// 适配器原文复用 bridges/zcode_app_server.mjs（zcode.cjs app-server --stdio，经
 // ZCode.exe ELECTRON_RUN_AS_NODE；支持 dataBaseDir 隔离数据根 + provider env 解析，
 // 原文未改；实际以运行时探针为准）。
 // 约束：隔离数据根自持 provider_config/config/credentials/onboarding-record 四文件
@@ -15,7 +15,7 @@
 // 协议证据=zcode.cjs 内建 schema {sessionId,workspace?}，会话库持久在 ZCODE_DATA_BASE_DIR
 // 下，隔离数据根即续聊载体）。停止：cancelRequestFile 指向的文件出现即转发原生
 // session/stop（stopTurn），并记录转发/确认证据；停止后终态由原生回执判定，不推测。
-import { ZCodeAppServerAdapter } from '../vendor/zcode_app_server.mjs';
+import { ZCodeAppServerAdapter } from '../bridges/zcode_app_server.mjs';
 import { matchesProfileIdentity } from './zcode_quota.mjs';
 import { startPlanHost } from './zcode_start_plan.mjs';
 import { readFileSync, existsSync, writeFileSync, renameSync } from 'fs';
@@ -60,7 +60,7 @@ function preflight() {
 const pf = preflight();
 
 const out = {
-  route: 'zcode_cli', model: cfg.model, providerId: cfg.providerId,
+  route: 'zcode', model: cfg.model, providerId: cfg.providerId,
   dataBaseDir: cfg.dataBaseDir, reasoningLevel: cfg.reasoningLevel || null,
   dispatchState: 'not_sent',
   product: 'zcode.cjs app-server --stdio (ZCode.exe ELECTRON_RUN_AS_NODE)',

@@ -17,7 +17,10 @@ import stat
 import time
 from pathlib import Path
 
-from . import orphan_gc, session_gc
+from . import fs_safety, orphan_gc, session_gc
+
+_is_link = fs_safety.is_link_or_junction
+_inside = fs_safety.is_within
 
 # 保留窗：超过 7 天未被动过的锁/旧版文件/缓存文件才进入清理范围。
 STALE_DAYS = 7
@@ -51,25 +54,6 @@ _PROTECTED_SUFFIXES = (".dat",)
 def _new_report(dry_run: bool) -> dict:
     return {"examined": 0, "removed": 0, "skipped": 0, "errors": 0,
             "dryRun": bool(dry_run)}
-
-
-def _is_link(path: Path) -> bool:
-    """符号链接/junction 判定：junction 在 Windows 上 is_symlink() 为 False，
-    os.walk 仍会进入——必须显式识别，否则清理会穿透到链接目标。"""
-    try:
-        if path.is_symlink():
-            return True
-        is_junction = getattr(path, "is_junction", None)
-        return bool(is_junction and is_junction())
-    except OSError:
-        return True  # 判定失败按链接处理：不碰
-
-
-def _inside(root: Path, path: Path) -> bool:
-    try:
-        return path.resolve().is_relative_to(root.resolve())
-    except (OSError, RuntimeError):
-        return False
 
 
 def _protected(name: str) -> bool:

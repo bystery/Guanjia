@@ -1,12 +1,10 @@
-"""Host identity and storage resolved from the plugin launcher."""
+# -*- coding: utf-8 -*-
+"""Host identity, storage root, and per-session host context."""
 from __future__ import annotations
 
-import json
 import os
-import sys
 import time
 from pathlib import Path
-
 
 _CLIENT_NAMES = {
     "qoder cn": "qoder_cn",
@@ -17,6 +15,10 @@ _CLIENT_NAMES = {
     "zcode": "zcode",
 }
 _reported_host: str | None = None
+
+HOST_CONTEXT_MAX_SESSIONS = 8
+HOST_CONTEXT_FRESH_SECONDS = 300.0
+_HOST_CONTEXT_REFRESH_SECONDS = 20.0
 
 
 def observe_client(info) -> None:
@@ -42,12 +44,6 @@ def host_id() -> str:
 
 
 def data_dir() -> Path:
-    """单一数据根：hook 与 MCP 必须读同一处，否则宿主上下文/回执会分裂成两份。
-
-    优先级 GUANJIA_DATA_DIR > GUANJIA_QODER_DATA_DIR > ~/.qoder-cn/guanjia。
-    不再参考 ZCODE_PLUGIN_DATA：它指向宿主插件数据目录，取值后落到 .zcode/...
-    父目录，与已装 Qoder 的 ~/.qoder-cn/guanjia 不是同一棵树。既有 runs 原地保留，
-    不迁移、不删除。"""
     for key in ("GUANJIA_DATA_DIR", "GUANJIA_QODER_DATA_DIR"):
         configured = os.environ.get(key, "").strip()
         if configured:
@@ -55,20 +51,38 @@ def data_dir() -> Path:
     return Path.home() / ".qoder-cn" / "guanjia"
 
 
-# 开箱自动填充：宿主经 UserPromptSubmit hook 明确提供的授权工作区/会话身份。
-# hook 已读到 session_id+cwd，这里把它落盘成 MCP 服务可回读的宿主上下文
-# （复用 data_dir+storage.write_json，不新造来源）。自动填充只消费宿主明确给出的值，绝不猜测。
-# 落盘结构是按主会话隔离的映射：全局单记录会被后到的会话覆盖，
-# 导致先前的会话自动填充时错用别人的 cwd/ownerSessionId。
-HOST_CONTEXT_FILENAME = "host-context.json"
-HOST_CONTEXT_SCHEMA = "butler-host-context/2"
-HOST_CONTEXT_MAX_SESSIONS = 8  # LRU 上限（超限淘汰最久未写入的会话记录）
-HOST_CONTEXT_FRESH_SECONDS = 300.0  # 判定"本轮仍在写"的新鲜窗；窗内多个会话 = 并发主对话
+def runs_root() -> Path:
+    configured = os.environ.get("GUANJIA_RUNS_ROOT", "").strip()
+    return Path(configured or Path(__file__).resolve().parents[1] / "runs").resolve()
+
+
+def panel_port(override: int | None = None) -> int:
+    if override is not None:
+        if type(override) is not int or not 0 <= override <= 65535:
+            raise ValueError(f"端口必须是 0..65535 的整数，得到 {override!r}")
+        return override
+    raw = os.environ.get("GUANJIA_PICKER_PORT", "").strip()
+    if not raw:
+        return 18765
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"GUANJIA_PICKER_PORT 必须是整数端口，得到 {raw!r}") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"GUANJIA_PICKER_PORT 必须是 1..65535 的端口，得到 {raw!r}")
+    return port
+
+
+def panel_url(port: int | None = None) -> str:
+    return f"http://127.0.0.1:{panel_port(port)}/"
 
 
 def _valid_owner(owner) -> bool:
-    return (isinstance(owner, str) and 1 <= len(owner) <= 200
-            and all(ch.isalnum() or ch in "-_:" for ch in owner))
+    return (
+        isinstance(owner, str)
+        and 1 <= len(owner) <= 200
+        and all(ch.isalnum() or ch in "-_:" for ch in owner)
+    )
 
 
 def _norm_path(value) -> str:
@@ -78,81 +92,52 @@ def _norm_path(value) -> str:
         return ""
 
 
-def _updated_at(value) -> float:
-    try:
-        return float((value or {}).get("updatedAt") or 0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _clean_session_record(value) -> dict | None:
-    """单条会话记录清洗：cwd 缺失/非法 → 不带 cwd 的空记录；非 dict → None。"""
-    if not isinstance(value, dict):
-        return None
-    cwd = value.get("cwd")
-    if isinstance(cwd, str) and cwd.strip() and Path(cwd).is_absolute():
-        return {"cwd": cwd}
+def _clean_record(cwd_raw) -> dict:
+    if isinstance(cwd_raw, str) and cwd_raw.strip() and Path(cwd_raw).is_absolute():
+        return {"cwd": cwd_raw}
     return {}
 
 
-def _migrate_host_context(data: dict) -> dict:
-    """旧版单记录 {ownerSessionId, cwd} → v2 会话映射（只迁移内存态；写盘时
-    统一落 v2 结构）。已是 v2 → 原样返回。"""
-    sessions = data.get("sessions")
-    if isinstance(sessions, dict):
-        return data
-    if _valid_owner(data.get("ownerSessionId")):
-        rec = _clean_session_record(data) or {}
-        return {"sessions": {data["ownerSessionId"]: rec}}
-    return {"sessions": {}}
-
-
 def host_context(owner_session_id=None, cwd_hint=None) -> dict:
-    """回读宿主上下文（按主会话隔离，多会话互不串用）。
+    from . import db
 
-    - owner_session_id 给定 → 只返回该会话自己的记录；查不到 → {}（绝不
-      回退到其他会话的记录，避免跨会话污染）；
-    - 否则（MCP 服务无自身份时的兜底）：先按 cwd_hint 归一化匹配，有匹配就
-      只在匹配集内选；候选恰好 1 个 → 直接返回；候选里 updatedAt 在
-      HOST_CONTEXT_FRESH_SECONDS 内的算"新鲜"，恰好 1 个新鲜 → 返回它；
-      多个新鲜（或无新鲜但多候选）→ 返回 {"ambiguous": True, "candidateCount": n}
-      且**不带 ownerSessionId**——并发主对话时绝不猜 owner，否则就是串会话；
-      所有候选同 cwd 时仍带该 cwd（目录可安全复用）。
-    - 缺失/损坏/非法 → {}（调用方据此不填充、不猜测）。"""
-    try:
-        data = json.loads((data_dir() / HOST_CONTEXT_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    sessions = _migrate_host_context(data).get("sessions") or {}
-    if owner_session_id is not None:
-        if not _valid_owner(owner_session_id):
-            return {}
-        rec = _clean_session_record(sessions.get(owner_session_id))
-        return {"ownerSessionId": owner_session_id, **rec} if rec is not None else {}
-    entries = []
-    for sid, value in sessions.items():
-        rec = _clean_session_record(value)
-        if rec is None:
-            continue
-        entries.append((sid, rec, _updated_at(value)))
+    base = data_dir()
+    with db.connect(base) as conn:
+        if owner_session_id is not None:
+            if not _valid_owner(owner_session_id):
+                return {}
+            row = conn.execute(
+                "SELECT cwd FROM host_contexts WHERE owner_session_id = ?",
+                (owner_session_id,),
+            ).fetchone()
+            if row is None:
+                return {}
+            return {"ownerSessionId": owner_session_id, **_clean_record(row["cwd"])}
+        rows = conn.execute(
+            "SELECT owner_session_id, cwd, updated_at FROM host_contexts ORDER BY updated_at DESC"
+        ).fetchall()
+
+    entries = [
+        (row["owner_session_id"], _clean_record(row["cwd"]), float(row["updated_at"] or 0.0))
+        for row in rows
+    ]
     if not entries:
         return {}
     if cwd_hint:
         hint = _norm_path(cwd_hint)
         if hint:
-            matches = [item for item in entries
-                       if isinstance(item[1].get("cwd"), str)
-                       and _norm_path(item[1]["cwd"]) == hint]
+            matches = [
+                item
+                for item in entries
+                if isinstance(item[1].get("cwd"), str) and _norm_path(item[1]["cwd"]) == hint
+            ]
             if matches:
                 entries = matches
     if len(entries) == 1:
         sid, rec, _ = entries[0]
         return {"ownerSessionId": sid, **rec}
     now = time.time()
-    fresh = [item for item in entries
-             if item[2] and now - item[2] <= HOST_CONTEXT_FRESH_SECONDS]
+    fresh = [item for item in entries if item[2] and now - item[2] <= HOST_CONTEXT_FRESH_SECONDS]
     if len(fresh) == 1:
         sid, rec, _ = fresh[0]
         return {"ownerSessionId": sid, **rec}
@@ -164,36 +149,32 @@ def host_context(owner_session_id=None, cwd_hint=None) -> dict:
 
 
 def save_host_context(owner_session_id, cwd) -> None:
-    """hook 侧按会话原子落盘宿主上下文（同会话重复触发只更新自身记录，不产生重复条目）。
-    v2 结构 {"schema","sessions":{owner:{cwd,updatedAt}}}，LRU 上限
-    HOST_CONTEXT_MAX_SESSIONS；非法输入静默忽略；旧文件读时自动迁移。
-    多会话 hook 并发触发时 read-modify-write 必须
-    持锁（与 session_access.update_allowed 同款 file_lock），否则后写覆盖先写、
-    会话记录成片丢失——多项目×多会话并发是常态。"""
-    from .storage import file_lock, write_json
+    from . import db
+
     if not _valid_owner(owner_session_id):
         return
-    path = data_dir() / HOST_CONTEXT_FILENAME
-    try:
-        with file_lock(path.with_suffix(".lock")):
-            data: dict = {"sessions": {}}
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    data = _migrate_host_context(raw)
-            except (OSError, ValueError):
-                pass
-            sessions = {sid: v for sid, v in (data.get("sessions") or {}).items()
-                        if _clean_session_record(v) is not None and sid != owner_session_id}
-            record: dict = {"updatedAt": time.time()}
-            if isinstance(cwd, str) and cwd.strip() and Path(cwd).is_absolute():
-                record["cwd"] = str(Path(cwd))
-            sessions = {owner_session_id: record, **sessions}  # 写前置顶（LRU 新鲜序）
-            if len(sessions) > HOST_CONTEXT_MAX_SESSIONS:
-                sessions = dict(sorted(sessions.items(), key=lambda item: _updated_at(item[1]),
-                                       reverse=True)[:HOST_CONTEXT_MAX_SESSIONS])
-            write_json(path, {"schema": HOST_CONTEXT_SCHEMA, "sessions": sessions})
-    except (OSError, ValueError) as exc:
-        if sys.stderr is not None:
-            print("guanjia: save_host_context failed: %s" % exc, file=sys.stderr)
-        return
+    clean_cwd = str(Path(cwd)) if isinstance(cwd, str) and cwd.strip() and Path(cwd).is_absolute() else None
+    now = time.time()
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT cwd, updated_at FROM host_contexts WHERE owner_session_id = ?", (owner_session_id,)
+        ).fetchone()
+        if row is not None and row["cwd"] == clean_cwd and now - row["updated_at"] < _HOST_CONTEXT_REFRESH_SECONDS:
+            return
+
+    with db.transaction() as conn:
+        result = conn.execute(
+            """INSERT INTO host_contexts (owner_session_id, cwd, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(owner_session_id) DO UPDATE SET cwd = excluded.cwd,
+                   updated_at = excluded.updated_at
+               WHERE host_contexts.cwd IS NOT excluded.cwd OR host_contexts.updated_at <= ?""",
+            (owner_session_id, clean_cwd, now, now - _HOST_CONTEXT_REFRESH_SECONDS),
+        )
+        if result.rowcount:
+            conn.execute(
+                """DELETE FROM host_contexts WHERE owner_session_id NOT IN (
+                       SELECT owner_session_id FROM host_contexts
+                       ORDER BY updated_at DESC LIMIT ?
+                   )""",
+                (HOST_CONTEXT_MAX_SESSIONS,),
+            )

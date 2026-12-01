@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { lookupReasoningTiers } from '../vendor/zcode_app_server.mjs';
-import { readCredential } from '../vendor/zcode_credentials.mjs';
+import { lookupReasoningTiers } from '../bridges/zcode_app_server.mjs';
+import { readCredential } from '../bridges/zcode_credentials.mjs';
 
 function userDigest(identity) {
   const profile = identity?.rawProfile && typeof identity.rawProfile === 'object' ? identity.rawProfile : identity;

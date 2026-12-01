@@ -4,7 +4,7 @@ import { unlink, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { encodeCredential } from '../vendor/zcode_credentials.mjs';
+import { encodeCredential } from '../bridges/zcode_credentials.mjs';
 
 const api = 'https://zcode.z.ai/api/v1/oauth/';
 

@@ -106,7 +106,7 @@ def _child_entry(root, run_id: str) -> dict:
     receipt = managed_cli.read(run_dir / "receipt.json")
     chain = managed_cli.read(run_dir / "chain-result.json")
     acceptance = chain.get("acceptance") or {} if isinstance(chain, dict) else {}
-    artifacts = [{"path": a.get("path"), "sha256": a.get("sha256"), "bytes": a.get("bytes")}
+    artifacts = [{"path": a.get("path")}
                  for a in (acceptance.get("artifacts") or [])
                  if isinstance(a, dict) and a.get("path")]
     return {"runId": run_id, "state": terminal_state(receipt, chain),

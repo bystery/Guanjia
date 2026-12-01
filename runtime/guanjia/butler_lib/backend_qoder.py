@@ -16,7 +16,6 @@ from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, ModelDiscover
                               ROOT, merge_attachments, run_driver)
 
 from .install_paths import InstallPath, windows_product_path
-from .storage import file_lock
 
 _QW_REL = "resources/bin/qoderclicn.exe"
 QW_CLI = windows_product_path("GUANJIA_QW_CLI", "QoderWork CN", _QW_REL)
@@ -29,7 +28,6 @@ Q_RUNTIME = windows_product_path("GUANJIA_Q_RUNTIME", "Qoder", _Q_REL)
 _PERMISSION = "bypass_permissions"
 _PERMISSIONS = (("full", _PERMISSION), ("accept-edits", "accept_edits"))
 _EFFORTS = ("disabled", "low", "medium", "high", "xhigh", "max")
-_SNAPSHOT = "desktop_snapshot"
 # CLI 冷启动观测基线：国际版 qoder-worker-runtime.obf.mjs（1.1.79-hotfix.18）
 # 冷启动实测约 19s（getDataPolicy 阶段 httpdns 挂起），12s 硬窗必然超时，把健康
 # 账号误判为 identity_unknown 并触发上层鉴权冷却。身份窗口取 35s（≈1.8 倍冷启动
@@ -41,38 +39,9 @@ _CATALOG_TIMEOUT_S = 60
 
 
 def _native_profile(product: str, entry: dict) -> Path | None:
+    # 仅网页 OAuth 隔离登录的原生档案目录；桌面快照入口已剥离。
     reference = entry.get("nativeProfile")
-    return profile_directory(product, reference) if reference and entry.get("authSource") != _SNAPSHOT else None
-
-
-def _snapshot(product: str, entry: dict) -> tuple[dict, dict | None]:
-    if entry.get("authSource") != _SNAPSHOT:
-        return {}, None
-    digest = entry.get("identityDigest")
-    reference = entry.get("nativeProfile")
-    if not digest or not reference:
-        return {}, {"status": "identity_unknown", "reason": "identity_mismatch"}
-    directory = profile_directory(product, reference)
-    if not directory.is_dir():
-        return {}, {"status": "authentication_required", "reason": "credential_missing"}
-    config = {"authDir": str(directory), "desktopIdentityDigest": digest}
-    try:
-        with file_lock(directory / "desktop-auth.lock"):
-            result = _quota_driver({"product": product, **config, "desktopSnapshotCheck": True,
-                                    "refreshSnapshot": True}, timeout=18)
-    except OSError:
-        result = {"status": "unknown", "reason": "credential_refresh_failed"}
-    return (config, None) if result.get("status") == "authenticated" else ({}, result)
-
-
-def _snapshot_refusal(error: dict, profile: dict) -> dict:
-    if error.get("reason") == "identity_mismatch" and profile.get("nativeSessionId"):
-        code = "E_MANAGED_ACCOUNT_CHANGED"
-    elif error.get("status") in ("authentication_required", "identity_unknown"):
-        code = "E_ACCOUNT_AUTH_REQUIRED"
-    else:
-        code = "E_ACCOUNT_IDENTITY_UNVERIFIED"
-    return not_sent_refusal(code)
+    return profile_directory(product, reference) if reference else None
 
 
 def _login_identity(command: tuple[InstallPath, ...], directory: Path, product: str) -> dict | None:
@@ -183,13 +152,7 @@ def _run(driver: str, config_name: str, command: tuple[InstallPath, ...], label:
                     timeout_s, command, prompt=prompt, auth_dir=auth_dir or None)
     if native_profile:
         cfg.update(nativeProfile=True, nativeConfigDir=str(native_profile))
-    snapshot, error = _snapshot(product, profile["accountEntry"])
-    if error:
-        return _snapshot_refusal(error, profile)
-    if snapshot:
-        cfg.update(snapshot, nativeConfigDir=str(run_dir / "qoder-home"))
-        Path(cfg["nativeConfigDir"]).mkdir(exist_ok=True)
-  # 驱动等待：None=完成驱动（vendor SDK 等原生 result 事件，无任务截止）；
+  # 驱动等待：None=完成驱动（协议桥 等原生 result 事件，无任务截止）；
   # 显式预算仅作为本地观察窗口，保留收尾宽限。
     result = run_driver(driver, run_dir / config_name, cfg,
                         None if timeout_s is None else timeout_s + 60)
@@ -213,14 +176,10 @@ def _managed_run(driver: str, config_name: str, command: tuple[InstallPath, ...]
     if error:
         return error
     auth_dir = entry.get("authDir")
-    snapshot, error = _snapshot(product, entry)
-    if error:
-        return _snapshot_refusal(error, profile)
-    if not native_profile and not auth_dir and not snapshot.get("authDir"):
+    if not native_profile and not auth_dir:
         return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED")
     cfg = _turn_cfg(cwd, run_dir, profile, profile.get("effort", "product_default"),
                     timeout_s, command, auth_dir=auth_dir)
-    cfg.update(snapshot)
     auth_dir = cfg.get("authDir") or str(native_profile)
     result = qoder_session.run(driver, config_name, cfg, adapter, auth_dir, product,
                                prompt, Path(cwd), run_dir, profile, timeout_s, native_profile=native_profile)
@@ -228,14 +187,11 @@ def _managed_run(driver: str, config_name: str, command: tuple[InstallPath, ...]
 
 
 def _sdk_catalog(product: str, command: tuple[InstallPath, ...], entry: dict, directory: Path | None):
-    snapshot, error = _snapshot(product, entry)
-    if error:
-        return [], error
     try:
         with tempfile.TemporaryDirectory(prefix="guanjia-qoder-catalog-", ignore_cleanup_errors=True) as cwd:
             request = {"product": product, "command": [part.require() for part in command],
                        "cwd": cwd, "profile": str(directory) if directory else None,
-                       "authDir": entry.get("authDir"), **snapshot}
+                       "authDir": entry.get("authDir")}
             proc = subprocess.run([NODE.require(), str(DRIVERS_DIR / "qoder_models.mjs")],
                                   input=json.dumps(request), capture_output=True, encoding="utf-8",
                                   timeout=_CATALOG_TIMEOUT_S, creationflags=NO_WINDOW,
@@ -264,25 +220,25 @@ def _models(product: str, command: tuple[InstallPath, ...], pool: list) -> tuple
     for entry, (models, error) in zip(pool, native):
         if error:
             diagnostics.append(error)
+        # 目录聚合口径：上游真实模型全部入选（含 isEnabled=false 的 0 额度模型），
+        # selectable 恒 True 保证下拉完整、校验放行；enabled 仅作展示层微弱状态提示。
         for model in models:
             row = rows.setdefault(model["id"], {"id": model["id"], "name": model["name"], "offers": []})
             row["offers"].append({"account": entry["account"], "creditMultiplier": model["creditMultiplier"],
-                                  "nativeId": model["nativeId"], "selectable": model["enabled"],
+                                  "nativeId": model["nativeId"], "selectable": model.get("selectable", True),
+                                  "enabled": model.get("enabled", True),
                                   "efforts": model.get("efforts", []), "contextWindows": model.get("contextWindows", []),
                                   **({"contextWindow": model["contextWindow"]} if "contextWindow" in model else {}),
                                   "evidence": "native_sdk_catalog"})
     for row in rows.values():
         row["selectable"] = any(offer["selectable"] for offer in row["offers"])
+        row["enabled"] = any(offer["enabled"] for offer in row["offers"])
     return ModelDiscovery(list(rows.values()), sum(not models for models, _ in native),
                           "Qoder 原生 SDK 账号目录", diagnostics)
 
 
 def _quota(product: str, command: tuple[InstallPath, ...], entry: dict) -> dict:
     request = {"product": product, "authDir": entry.get("authDir")}
-    snapshot, error = _snapshot(product, entry)
-    if error:
-        return error
-    request.update(snapshot)
     if directory := _native_profile(product, entry):
         error = _profile_error(command, directory, entry, product)
         if error:
@@ -318,7 +274,7 @@ def _quota_driver(request: dict, *, timeout: int = 13) -> dict:
 def _backend(driver: str, config_name: str, command: tuple[InstallPath, ...], adapter: str,
              model: str, order: int | None = None, extra: tuple[str, ...] = (),
              product: str = "qoder_cn") -> Backend:
-    required = (str(ROOT / "vendor" / adapter), *extra)
+    required = (str(ROOT / "bridges" / adapter), *extra)
     display = {"qoder_cn": "Qoder CN", "qoder": "Qoder"}.get(product, "QoderWork CN")
     alias = {"qoder_cn": (r"qoder\s*cn",), "qoder": (r"qoder(?!\s*cn)",)}.get(
         product, (r"qoderwork(?:\s*cn)?",))
@@ -331,20 +287,23 @@ def _backend(driver: str, config_name: str, command: tuple[InstallPath, ...], ad
                    managed_run=partial(_managed_run, driver, config_name, command, adapter, product),
                    managed_account_selection=True, managed_efforts=_EFFORTS,
                    can_set_context=True, stall_seconds=120, native_accounts_only=True,
-                   catalog_policy=CatalogPolicy(cache_tag="sdk-v2", offer_evidence="native_sdk_catalog",
+                   # sdk-v3：qoder_models.mjs 改为全量收目录、selectable 恒 true，
+                   # 必须换缓存代数强制重探，避免旧 sdk-v2 缓存里的
+                   # selectable:false 在派工前置门把已配模型全部误杀。
+                   catalog_policy=CatalogPolicy(cache_tag="sdk-v3", offer_evidence="native_sdk_catalog",
                                                 cache_first=True),
                    quota=partial(_quota, product, command),
                    browser_login=_browser_login(command, product))
 
 
 BACKENDS = {
-    "qoderwork_cn_cli": _backend("qwcn_turn.mjs", "qwcn-turn-cfg.json", (QW_CLI,),
+    "qoderwork_cn": _backend("qwcn_turn.mjs", "qwcn-turn-cfg.json", (QW_CLI,),
                                  "qoder_sdk_workcn.mjs", "Qwen3.8-Flash", 30,
                                  product="qoderwork_cn"),
-    "qoder_cn_cli": _backend("qoder_cn_turn.mjs", "qcn-turn-cfg.json", (NODE, QCN_RUNTIME),
+    "qoder_cn": _backend("qoder_cn_turn.mjs", "qcn-turn-cfg.json", (NODE, QCN_RUNTIME),
                              "qoder_sdk_qodercn.mjs", "Auto", None,
                              product="qoder_cn"),
-    "qoder_cli": _backend("qoder_turn.mjs", "q-turn-cfg.json", (NODE, Q_RUNTIME),
+    "qoder": _backend("qoder_turn.mjs", "q-turn-cfg.json", (NODE, Q_RUNTIME),
                           "qoder_sdk_qoder.mjs", "Auto", None,
                           product="qoder"),
 }

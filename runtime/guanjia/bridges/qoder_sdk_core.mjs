@@ -49,7 +49,6 @@
 // qoder_auth.mjs (Electron safeStorage v10: DPAPI + AES-256-GCM). Expired device
 // tokens refresh via Qoder openapi (native fetch — no shell, no temp file).
 //
-// Reference: 知识库 QODER_CONTROL.md §3-§4
 
 import { spawn } from 'child_process';
 import { existsSync, writeFileSync, rmSync, appendFileSync } from 'fs';
@@ -102,6 +101,12 @@ export class QoderSDKCore {
     this._profile = profile;
     this.cliPath = config.cliPath || profile.defaultCli;
     this.modelId = config.modelId || DEFAULT_MODEL;
+    // spawn 期模型：profile 可指定安全默认（如 intl 的 Auto）。CLI 启动校验在
+    // 目录同步完成前执行，app 专属槽位（免费模型等）此时不可见，直接 --model
+    // 会被 "Invalid model" 硬拒；先以商业默认过校验，sendTurn 前再 set_model
+    // 切到目标模型（与 GUI 桌面端切模同一控制通道）。未指定 safeSpawnModel 的
+    // 产品维持旧行为：目标模型直接进 --model。
+    this._spawnModelId = profile.safeSpawnModel || this.modelId;
     this.resumeSessionId = config.resumeSessionId || null;
     this.mcpConfig = config.mcpConfig || null;
     this.configDir = config.configDir || null;
@@ -224,7 +229,7 @@ export class QoderSDKCore {
       '--output-format', 'stream-json',
       '--input-format', 'stream-json',
       '--permission-mode', this.permissionMode,
-      '--model', this.modelId,
+      '--model', this._spawnModelId,
     ];
     if (this.resumeSessionId) spawnArgs.push('--resume', this.resumeSessionId);
     if (this.mcpConfig) spawnArgs.push('--strict-mcp-config', '--mcp-config', this.mcpConfig);
@@ -238,6 +243,17 @@ export class QoderSDKCore {
       env: {
         ...env,
         ...(this.configDir ? {QODERCN_CONFIG_DIR: this.configDir, QODER_CONFIG_DIR: this.configDir} : {}),
+        // 对齐 butler_lib/qoder_login.py:31-34（profile_env 隔离口径）：仅国际版
+        // 产品（authProfile=='qoder'，与登录路径 product=="qoder" 同一命名）且
+        // 隔离 profile 目录在位时注入 HOME=隔离目录 —— 国际版 CLI 在
+        // QODER_CONFIG_DIR 缺失分支会回退 os.homedir() 解析 ~/.qoder，HOME 兜底
+        // 指向隔离目录防止凭据落回宿主 ~/.qoder。CN 产品（qoder_cn/qoderwork_cn）
+        // 登录路径未注入，保持一致同样不注入。
+        ...(this.configDir && this._profile.authProfile === 'qoder' ? {HOME: this.configDir} : {}),
+        // QODER_AGENT_SDK_ENTRYPOINT 仅用于快照凭据（payload 鉴权）路径：SDK 模式
+        // 强制要求 QODER_SDK_AUTH_PAYLOAD_FILE，与隔离档原生鉴权互斥（实测 exit 41
+        // "SDK mode requires QODER_SDK_AUTH_PAYLOAD_FILE"），故 nativeProfile 不设。
+        // 目标模型的启动校验问题由 safeSpawnModel + set_model 方案解决，不经此开关。
         ...(this._nativeProfile ? {} : {QODER_AGENT_SDK_ENTRYPOINT: 'sdk-ts'}),
         QODER_AGENT_SDK_VERSION: this._profile.sdkVersion,
         QODER_AGENT_SDK_LANGUAGE: this._profile.language || 'zh-CN',
@@ -332,6 +348,32 @@ export class QoderSDKCore {
     });
     this._child.stdin.write(msg + '\n');
     return reqId;
+  }
+
+  // 目录行是否命中目标模型：原生 key（modelId/value）或显示名（displayName，
+  // 大小写不敏感——目录 id 与配置口径都可能是显示名，如 HungerG/GLM-5.4）。
+  _matchesTarget(model, target) {
+    if (model == null || typeof target !== 'string') return false;
+    const key = model.modelId ?? model.value;
+    const name = model.displayName ?? model.name;
+    return key === target
+      || (typeof name === 'string' && name.toLowerCase() === target.toLowerCase());
+  }
+
+  // 单次控制请求：request_id 匹配的 control_response resolve（成功/失败都算
+  // "有回音"，由调用方按 subtype 裁决），超时 reject 并清理解析器。
+  _controlOnce(subtype, extra, timeoutMs) {
+    const reqId = this._sendControl(subtype, extra || {});
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this._pendingControlResolve.delete(reqId);
+        reject(new Error(`Qoder ${subtype} timeout`));
+      }, timeoutMs);
+      this._pendingControlResolve.set(reqId, (response) => {
+        clearTimeout(timeout);
+        resolve(response);
+      });
+    });
   }
 
   _sendControlResponse(reqId, response) {
@@ -517,6 +559,42 @@ export class QoderSDKCore {
     }
     if (process.env.QODER_DEBUG) {
       console.error(`[qoder-sendTurn] initReceived=${this._initReceived} after ${Date.now() - sendTurnStart}ms wait`);
+    }
+
+    // 目标模型 ≠ spawn 模型时，先对齐目录再切换，两步都必须显式成功：
+    // 1) get_models（cache→live）把 worker 内存目录同步到当前身份（app 身份下
+    //    才含免费槽位），并消除磁盘旧缓存的陈旧视图——启动校验/路由器读的就是
+    //    这份内存目录；不预热时 cache-first 会拿陈旧缓存硬判 10404 模型不存在。
+    // 2) set_model 切到目标模型（与 GUI 桌面端切模同一控制通道）。
+    // 目录非空却无目标模型 → 显式失败（此时派发必被路由器拒绝，不许蒙混发回
+    // 合）；目录为空（同步全失败）→ 放行，对齐 worker 的 pass-through 语义，
+    // 由服务端最终裁决。
+    if (this._spawnModelId !== this.modelId) {
+      let models = [];
+      for (const strategy of ['cache', 'live']) {
+        try {
+          const resp = await this._controlOnce('get_models', { fetchStrategy: strategy }, 20000);
+          const rows = resp?.subtype === 'success' ? resp.response?.models : null;
+          if (Array.isArray(rows) && rows.length) {
+            models = rows;
+            if (strategy === 'live'
+                || models.some(m => this._matchesTarget(m, this.modelId))) break;
+          }
+        } catch { /* 该档失败降级到下一档；全失败按空目录放行 */ }
+      }
+      // 配置口径可能是目录 id（显示名）或原生 key（如 hmodel）：以目录行把
+      // 两种写法都归一到原生 key —— set_model/推理层只认原生 key，显示名不
+      // 归一会在路由器处 10404。
+      const row = models.find(m => this._matchesTarget(m, this.modelId));
+      if (models.length && !row) {
+        throw new Error(`Qoder catalog (${models.length} models, current identity) has no model "${this.modelId}"`);
+      }
+      const nativeKey = row ? (row.modelId || row.value) : this.modelId;
+      const modelResp = await this._controlOnce('set_model', { model: nativeKey }, 30000);
+      if (modelResp?.subtype !== 'success') {
+        throw new Error(`Qoder set_model error: ${JSON.stringify(modelResp)}`);
+      }
+      this._spawnModelId = this.modelId;
     }
 
     // Send user message

@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${QODER_PLUGIN_ROOT}/runtime/python/pythonw.exe",
+            "command": "python",
             "args": ["-X", "utf8", "${QODER_PLUGIN_ROOT}/bin/first_run.py"],
             "name": "guanjia-first-use",
             "timeout": 5

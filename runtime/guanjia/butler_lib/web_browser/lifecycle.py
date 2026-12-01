@@ -65,339 +65,41 @@ Stdlib only. No network imports: transport/adapter are injected.
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+from . import attachments as _att
+from . import lifecycle_gates as _gates
 from .cdp_stream import CommandTimeout, ConditionContractError
 from .dom_input import AttachmentUploadError
 from .evidence import EvidenceStore, build_evidence_payload
 from .identity import (MessageIdentity, attribute_user_message, chat_id_from_url,
-                       freeze_baseline, sha256_file, sha256_text)
+                       freeze_baseline, sha256_text)
 from .journal import (RECONCILABLE_STATES, DuplicateSendError, SendJournal,
                       duplicate_guard, is_terminal)
+from .lifecycle_models import (
+    STATUS_BLOCKED, STATUS_FAILED, STATUS_FINISHED, STATUS_INTERRUPTED,
+    STATUS_OBSERVATION_UNKNOWN, AttachmentUnsupportedError, LifecycleAdapter,
+    LifecycleResult, _FrameRecorder, _has,
+)
 from .reply_contract import Binding, collect_reply
 
-STATUS_FINISHED = "finished"
-STATUS_OBSERVATION_UNKNOWN = "observation_unknown"
-STATUS_BLOCKED = "blocked"
-STATUS_FAILED = "failed"
-STATUS_INTERRUPTED = "interrupted"
+RECOVERABLE_ATTACHMENT_ERRORS = _gates.RECOVERABLE_ATTACHMENT_ERRORS
+OBSERVATION_READBACK_SECONDS = _gates.OBSERVATION_READBACK_SECONDS
+DELIVERY_UNCERTAIN = _gates.DELIVERY_UNCERTAIN
+SEND_RETRY_MAX_CLICKS = _gates.SEND_RETRY_MAX_CLICKS
+SEND_RETRY_BACKOFF_S = _gates.SEND_RETRY_BACKOFF_S
+SEND_RETRY_ACCEPTANCE_TIMEOUT_S = _gates.SEND_RETRY_ACCEPTANCE_TIMEOUT_S
 
-class AttachmentUnsupportedError(RuntimeError):
-    """The site has no native upload entry. Reported honestly with the site
-    reason; other sites are never blocked by it."""
+_page_effect_ref = _gates.page_effect_ref
+_is_generic_title = _gates.is_generic_title
+_title_change_ref = _gates.title_change_ref
+_gate_round_summary = _gates.gate_round_summary
+_gates_summary = _gates.gates_summary
+_send_retry_gate_round = _gates.send_retry_gate_round
 
-    error_code = "E_ATTACHMENT_UNSUPPORTED"
-
-class LifecycleAdapter(Protocol):
-    """Required coarse API (backend_browser compatible). Optional fine-grained
-    hooks are documented in the module docstring and detected via getattr."""
-
-    site_id: str
-    target_url: str
-    target_id: str
-
-    def chat_id_from_url(self, url: str) -> Optional[str]: ...
-    async def wait_ready(self) -> None: ...
-    async def pre_send_baseline(self) -> dict: ...
-    async def send_and_confirm(self, prompt: str, *, request_id: str, baseline: dict) -> Binding: ...
-    def make_sampler(self, binding: Binding, *, prompt: str) -> Callable: ...
-
-@dataclass
-class LifecycleResult:
-    """Site-neutral lifecycle outcome (the backend maps it to a DispatchReceipt)."""
-
-    ok: bool
-    status: str
-    site: str = ""
-    request_id: str = ""
-    turn_id: str = ""
-    error_code: str = ""
-    error: str = ""
-    identity: Dict[str, Any] = field(default_factory=dict)
-    user_message: Dict[str, Any] = field(default_factory=dict)
-    assistant_message: Dict[str, Any] = field(default_factory=dict)
-    reply_text: str = ""
-    reply_sha256: str = ""
-    reply_path: str = ""
-    raw_html: str = ""
-    content_preserved: bool = False
-    completion_evidence: Dict[str, Any] = field(default_factory=dict)
-    config: Dict[str, Any] = field(default_factory=dict)
-    site_terminal: Dict[str, Any] = field(default_factory=dict)
-    observation: Dict[str, Any] = field(default_factory=dict)
-    send_state: Dict[str, Any] = field(default_factory=dict)
-    attachments: Dict[str, Any] = field(default_factory=dict)
-    journal_path: str = ""
-    cached: bool = False
-    recovered: bool = False
-    resend_allowed: bool = False
-    delivery_uncertain: bool = False
-    warnings: List[Dict[str, Any]] = field(default_factory=list)
-
-
-class _FrameRecorder:
-    def __init__(self, sampler: Callable):
-        self._sampler = sampler
-        self.last: Any = None
-        self.polls = 0
-
-    async def __call__(self, remaining_s: float):
-        frame = await self._sampler(remaining_s)
-        self.polls += 1
-        if frame is not None:
-            self.last = frame
-        return frame
-
-
-def _has(adapter: Any, name: str) -> bool:
-    return callable(getattr(adapter, name, None))
-
-
-# 卡片未出现 / 站点预拒这两种上传失败，材料本身没错、消息也没发出，可以改用
-# 正文内联；其它附件错误（不存在/超限/无上传入口）仍直接按 not_sent 落账。
-RECOVERABLE_ATTACHMENT_ERRORS = frozenset({"E_ATTACHMENT_DROPPED", "E_ATTACHMENT_REJECTED"})
-# 观察预算耗尽后的只读补证窗口：不改任务期限、不取消远端，只给"刚好在
-# 预算边界完成"的回答一次被证实的机会。仍不成立则如实 observation_unknown，
-# 由后续查询/恢复继续对账；绝不把"没看到终态"冒充成站点失败。
-OBSERVATION_READBACK_SECONDS = 30.0
-DELIVERY_UNCERTAIN = "E_DELIVERY_UNCERTAIN"
-# 发送确认失败的"有门补 click"预算：仍是同一次发送尝试内的确认重试（journal
-# 停留在 submitted），不是事后补发——每轮先退避、再取新快照过五重门（四重门
-# + stopVisible==0：stop 已出现=首次点击多半已触发生成，补点会把生成中的回答
-# 点停），门过零延迟立即点击（门数据必须反映点击瞬间的页面；先门后睡是
-# TOCTOU——睡醒后页面可能已变，补点打空或打错），且补 click 投递一旦未知就
-# 立即收手。上限 2 次、退避 4s（3-5s 窗口）、确认窗口缩到 12s。
-SEND_RETRY_MAX_CLICKS = 2
-SEND_RETRY_BACKOFF_S = 4.0
-SEND_RETRY_ACCEPTANCE_TIMEOUT_S = 12.0
-
-
-def _page_effect_ref(base: Dict[str, Any], snap: Optional[Dict[str, Any]],
-                     prompt_sha: str) -> Optional[Dict[str, Any]]:
-    """发送确认的页效应兜底（纯函数）：文本身份匹配失败后，只有"编辑器已清空
-    且面板/助手节点较基线新增"同时成立，才认定本轮已被站点接受。
-
-    单条件都不够：编辑器清空可能只是点击时站点清空了输入，面板增长也可能
-    来自别的 turn；两者同时发生才是强证据。user-query 下标用局部 uqCount-1，
-    与混合 items 列表的 index 不同源，绝不混用。缺省一律不成立（fail-closed）。
-    """
-    if not base or not isinstance(snap, dict):
-        return None
-    if snap.get("editorEmpty") is not True:
-        return None
-    grew = False
-    if "panelCount" in base:
-        try:
-            grew = int(snap.get("panelCount") or 0) > int(base.get("panelCount") or 0)
-        except (TypeError, ValueError):
-            grew = False
-    elif "asstCount" in base:
-        asst = snap.get("asstCount")
-        if asst is None:
-            asst = sum(1 for it in (snap.get("items") or []) if it.get("assistant"))
-        try:
-            grew = int(asst or 0) > int(base.get("asstCount") or 0)
-        except (TypeError, ValueError):
-            grew = False
-    if not grew:
-        return None
-    try:
-        uq_cnt = int(snap.get("uqCount") or 0)
-    except (TypeError, ValueError):
-        uq_cnt = 0
-  # 适配器提供了基线 user-query 数时，必须同时看到它的增长：只清空编辑器
-  # 或只有历史面板重排，都不足以证明本轮消息已被站点接受。未提供基线的
-  # 旧适配器保持原双条件，避免把已有站点误判成未发送。
-    if "uqCount" in base:
-        try:
-            base_uq = int(base.get("uqCount") or 0)
-        except (TypeError, ValueError):
-            return None
-        if uq_cnt <= base_uq:
-            return None
-    return {"key": None,
-            "index": uq_cnt - 1 if uq_cnt > 0 else None,
-            "textSha256": prompt_sha,
-            "via": "page_effect_double_condition"}
-
-
-# 第三验收信号（标题变化∧编辑器已清空）的占位符/通用标题黑名单。站点通用名
-# 取两适配器 site 常量对应的真实页面 <title>（gemini.py site_id="gemini" 的
-# 页面标题是 "Google Gemini"；deepseek.py site_id="deepseek" 的页面标题是
-# "Chat DeepSeek"），小写化+空白折叠后全等比较；新建态词同样全等匹配
-# （WHY：子串匹配会误拦真实标题——任务以模型名开头很常见，如
-# "DeepSeek-R1 与 o1 有什么区别"；"整理一份无标题文档的排版规范"）。
-# WHY：SPA 水合期抓到的 baseline.title 可能是空串/站点名/新建态默认
-# 词，随后页面自动渲染出默认标题并叠加焦点重置清空编辑器 → 不过滤会把
-# "没发出的消息"误判成已送达（假阳性比假阴性更危险：会漏掉补 click）。
-_GENERIC_SITE_TITLES = frozenset(
-    {"google gemini", "gemini", "chat deepseek", "deepseek"})
-# 站点默认页标题常带副标题（如 "DeepSeek - 探索未至之境" / "Google Gemini - ..."），
-# 全等匹配拦不住；用站点名前缀正则兜住。连字符前必须空白：
-# "DeepSeek-R1"/"gemini-cli" 是真实标题的产品名写法，不是站点默认页。
-_GENERIC_SITE_TITLE_RE = re.compile(
-    r"^(?:chat\s+)?(?:deepseek|google\s+gemini|gemini)(?:\s+[-–—|].*)?$", re.I)
-_GENERIC_NEW_CHAT_TITLES = frozenset(
-    {"new chat", "new conversation", "新对话", "新会话", "untitled", "无标题"})
-
-
-def _is_generic_title(title: str) -> bool:
-    """占位符/通用标题判定（纯函数）：空/纯空白、站点通用名（全等或站点名
-    前缀变体）或新建态词（全等）→ True。仅作黑名单过滤，绝不当成功证据。"""
-    t = " ".join(title.split())
-    if not t:
-        return True
-    low = t.lower()
-    if low in _GENERIC_SITE_TITLES or _GENERIC_SITE_TITLE_RE.match(t):
-        return True
-    return low in _GENERIC_NEW_CHAT_TITLES
-
-
-def _title_change_ref(base: Dict[str, Any], snap: Optional[Dict[str, Any]],
-                      prompt_sha: str) -> Optional[Dict[str, Any]]:
-    """发送确认的第三信号兜底（纯函数，fail-closed）：文本身份与页效应双条件
-    都未命中时，"会话标题较点击前基线发生变化 且 编辑器已清空"同时成立才认定
-    本轮已被站点接受。标题变化单独可能是无关 UI（侧栏刷新/手动改名），双条件
-    缺一不可，绝不放宽为单条件；基线标题或当前标题缺失/不可读（非字符串）一律
-    不成立（旧 journal 与未补 title 字段的适配器自动回到原两信号路径，判定不变）。
-    title 基线与快照 title 同源：adapter pre_send_baseline / snapshot 的 title 字段。
-
-    占位符/通用标题黑名单（SPA 水合时序防护）：水合期抓到的 baseline.title
-    可能是空串/站点通用名（"Google Gemini"/"Chat DeepSeek" 等，见上方黑名单
-    常量）/新建态默认词，随后页面自动渲染出默认标题并叠加焦点重置清空编辑器
-    ——不过滤会把"没发出的消息"误判成已送达。判定规则：
-      - 新标题必须是"真实标题"（非空、非站点通用名、不含新建态词，大小写不
-        敏感）才可能成立；新标题是占位符/空 → 一律不成立；
-      - 基线侧对称：基线是占位符（空/站点名/新建态词）而新标题是真实标题 →
-        变化成立（占位→真实 = 水合后新会话建立，这正是水合场景的正确方向）；
-        基线是真实标题而新标题变成占位符/空 → 不成立（上一条已拦）。
-    多轮复用同一会话时标题通常不再变化，第三信号主要覆盖"新开会话首轮"的
-    标题从占位符到真实标题的跳变；既有会话的送达确认仍以文本身份/页效应
-    双条件为主。"""
-    if not base or not isinstance(snap, dict):
-        return None
-    if snap.get("editorEmpty") is not True:
-        return None
-    before = base.get("title")
-    after = snap.get("title")
-    if not isinstance(before, str) or not isinstance(after, str):
-        return None
-    before, after = before.strip(), after.strip()
-    if not after or before == after:
-        return None
-    if _is_generic_title(after):
-      # 新标题是占位符/空（站点通用名/新建态词）→ 一律不成立：真实标题被
-      # "占位符化"可能是水合重渲染/会话被清空，绝不据此认送达。
-        return None
-  # after 已是真实标题：before 为占位符（空串/站点名/新建态词，含水合期抓空）
-  # → 占位→真实成立（新会话建立）；before 为真实标题 → 真实→真实且不同成立。
-  # before 为空串不再按"不可读"拦截——水合期抓空是可判定的占位符状态。
-    return {"key": None, "index": None, "textSha256": prompt_sha,
-            "via": "title+editor-cleared",
-            "titleBefore": before, "titleAfter": after}
-
-
-def _count_or_none(value: Any) -> Optional[int]:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _gate_set(gates: Dict[str, Dict[str, Any]], name: str, ok: bool, reason: str,
-              observed: Any = None) -> None:
-    gates[name] = {"pass": bool(ok), "reason": str(reason)}
-    if observed is not None:
-        gates[name]["observed"] = observed
-
-
-def _gates_summary(gates: Dict[str, Dict[str, Any]]) -> str:
-    return "gates[" + ",".join(
-        "%s=%s" % (name, ("pass" if g.get("pass") else "fail:%s" % g.get("reason")))
-        for name, g in gates.items()) + "]"
-
-
-def _gate_round_summary(rounds: List[Dict[str, Any]]) -> str:
-    """每轮门判定 + 补 click 结果的单行摘要（receipt error / diagnostics 用），
-    与 journal/evidence 里的结构化 rounds 同源，排障不用猜。"""
-    return " | ".join("r%s:%s" % (entry.get("round"), entry.get("summary"))
-                      for entry in rounds if entry.get("summary"))
-
-
-def _send_retry_gate_round(snap: Optional[Dict[str, Any]], ref: Dict[str, Any],
-                           chat_id_fn: Optional[Callable] = None) -> Dict[str, Any]:
-    """补 click 五重门（纯函数，fail-closed）。snap 是补 click 前的新快照，ref
-    是首次点击前冻结的参照（baseline 计数 + journal identity）。任一门数据
-    缺失/不可读都按"不满足"处理并如实记 reason——绝不在页面状态未知时补发
-    同一条消息。五门语义：
-      editorNonEmpty  编辑器仍非空（草稿还在 = 消息未发出；已清空可能是上一
-                      击已生效，补发即重复消息）；
-      uqUnchanged     user-query 计数与点击前一致（没有新 turn 出现）；
-      chatUnchanged   chatUrl/chatId 均未变化（会话没被切换）；
-      panelUnchanged  面板计数无增长（没有任何新 turn/回复渲染）；
-      stopNotVisible  停止按钮不可见（发送与停止同槽位：stop 已出现 = 首次
-                      点击已触发生成，此时补点会把生成中的回答点停）。
-    """
-    if not isinstance(snap, dict) or not snap:
-        return {"allowed": False,
-                "gates": {"snapshot": {"pass": False, "reason": "snapshot-unavailable"}},
-                "snapshot": {}}
-    gates: Dict[str, Dict[str, Any]] = {}
-    snap_editor = snap.get("editorEmpty")
-    _gate_set(gates, "editorNonEmpty", snap_editor is False,
-              "draft-still-present" if snap_editor is False
-              else ("editor-emptied" if snap_editor is True else "editor-state-unknown"),
-              snap_editor)
-    snap_uq = _count_or_none(snap.get("uqCount"))
-    ref_uq = _count_or_none(ref.get("uqCount"))
-    if ref_uq is None:
-        _gate_set(gates, "uqUnchanged", False, "pre-click-uq-missing", snap_uq)
-    elif snap_uq is None:
-        _gate_set(gates, "uqUnchanged", False, "uq-count-unreadable", None)
-    else:
-        _gate_set(gates, "uqUnchanged", snap_uq == ref_uq,
-                  "unchanged" if snap_uq == ref_uq else "new-user-query", snap_uq)
-    snap_url = snap.get("href")
-    ref_url = ref.get("chatUrl")
-    if not ref_url:
-        _gate_set(gates, "chatUnchanged", False, "pre-click-identity-missing", snap_url)
-    elif not snap_url:
-        _gate_set(gates, "chatUnchanged", False, "href-unreadable", None)
-    else:
-        snap_chat = chat_id_from_url(snap_url, chat_id_fn)
-        ok_chat = snap_url == ref_url and snap_chat == ref.get("chatId")
-        _gate_set(gates, "chatUnchanged", ok_chat, "unchanged" if ok_chat else "chat-switched",
-                  {"chatUrl": snap_url, "chatId": snap_chat})
-    snap_panel = _count_or_none(snap.get("panelCount"))
-    ref_panel = _count_or_none(ref.get("panelCount"))
-    if ref_panel is None:
-        _gate_set(gates, "panelUnchanged", False, "pre-click-panel-missing", snap_panel)
-    elif snap_panel is None:
-        _gate_set(gates, "panelUnchanged", False, "panel-count-unreadable", None)
-    else:
-        _gate_set(gates, "panelUnchanged", snap_panel == ref_panel,
-                  "unchanged" if snap_panel == ref_panel else "panel-count-changed", snap_panel)
-  # 第五重门：发送与停止按钮同槽位。补 click 的快照里 stop 可见 = 生成进行中
-  # （首次点击已生效、acceptance 只是没赶上确认窗口），此时再点发送坐标就是
-  # 点停止，会把生成中的回答拦腰截断。stopVisible 缺失/不可读按不满足处理
-  # （fail-closed），与其余四门同口径。
-    snap_stop = _count_or_none(snap.get("stopVisible"))
-    if snap_stop is None:
-        _gate_set(gates, "stopNotVisible", False, "stop-count-unreadable", None)
-    else:
-        _gate_set(gates, "stopNotVisible", snap_stop == 0,
-                  "no-stop-control" if snap_stop == 0 else "stop-visible-generating",
-                  snap_stop)
-    return {"allowed": all(g["pass"] for g in gates.values()),
-            "gates": gates,
-            "snapshot": {"editorEmpty": snap_editor, "uqCount": snap.get("uqCount"),
-                         "panelCount": snap.get("panelCount"), "chatUrl": snap_url,
-                         "stopVisible": snap.get("stopVisible"),
-                         "chatId": chat_id_from_url(snap_url, chat_id_fn) if snap_url else None}}
 
 class ChatLifecycle:
     """One adapter + one journal path + optional evidence store.
@@ -487,89 +189,70 @@ class ChatLifecycle:
 
   # -- fresh send ---------------------------------------------------------
 
-    async def _run_fresh(self, prompt: str, *, request_id: str, turn_id: str,
-                         purpose: str,
-                         allow_queue: bool,
-                         attachments: Optional[List[str]] = None,
-                         expected_chat_id: Optional[str] = None) -> LifecycleResult:
-        adapter = self.adapter
-  # 能力是静态声明——请求附件而站点不支持时，在开 tab/等页面之前
-  # 立即如实拒收（not_sent），不消耗任何浏览器操作，也不被页面未就绪掩盖。
-  # 传输选择：声明 native_upload 的站点走既有原生上传链
-  # （动态 input + setFileInputFiles + 新卡增量证据）；只有当探测发现站点
-  # 上传入口未挂载（服务端菜单变体）时才回退"正文内联"（文本类材料且在
-  # 预算内）。纯内联站点维持原路径：开浏览器前快速失败，不消耗浏览器操作。
-        cap: Dict[str, Any] = {}
-        cap_err = None
-        if attachments:
-  # 能力门先算出 cap_err 但不提前 return：supported:False 但声明 inline 的
-  # 站点必须仍能走到内联回退。
-            cap_err = self._attachment_capability_error(request_id)
-            raw_cap = getattr(adapter, "upload_capability", None)
-            cap = raw_cap if isinstance(raw_cap, dict) else {}
-        native_first = bool(attachments) and bool(cap.get("native_upload")) \
-            and _has(adapter, "upload_attachments")
-        inline: Optional[Tuple[str, Dict[str, Any]]] = None
-        if attachments and not native_first:
+    async def _prepare_inline_if_needed(
+        self, prompt: str, attachments: Optional[List[str]], *, request_id: str,
+    ) -> Tuple[str, Optional[Tuple[str, Dict[str, Any]]], bool, Optional[LifecycleResult]]:
+        """Pre-check capability and inline attachments before or after wait_ready."""
+        if not attachments:
+            return prompt, None, False, None
+        cap_err = self._attachment_capability_error(request_id)
+        raw_cap = getattr(self.adapter, "upload_capability", None)
+        cap = raw_cap if isinstance(raw_cap, dict) else {}
+        native_first = bool(cap.get("native_upload")) and _has(self.adapter, "upload_attachments")
+        if not native_first:
             inline, inline_err = self._inline_attachments(attachments, request_id=request_id)
             if inline is None:
-                return inline_err if inline_err is not None \
-                    else (cap_err if cap_err is not None else self._result(
+                return prompt, None, False, (
+                    inline_err or cap_err or self._result(
                         STATUS_BLOCKED, "E_ATTACHMENT_UNSUPPORTED",
                         "站点不适用内联传输且未声明原生上传（见 attachments 契约文案）",
                         request_id=request_id))
-            prompt = prompt + inline[0]
+            return prompt + inline[0], inline, False, None
+        return prompt, None, True, None
+
+    async def _run_fresh(self, prompt: str, *, request_id: str, turn_id: str,
+                         purpose: str, allow_queue: bool,
+                         attachments: Optional[List[str]] = None,
+                         expected_chat_id: Optional[str] = None) -> LifecycleResult:
+        adapter = self.adapter
+        prompt, inline, native_first, pre_err = await self._prepare_inline_if_needed(
+            prompt, attachments, request_id=request_id)
+        if pre_err is not None:
+            return pre_err
         await adapter.wait_ready()
         if native_first:
-  # 上传入口探测：常驻 input 的站点（如 DeepSeek）无需探测，默认可达；
-  # 菜单挂载型站点（如 Gemini）用 can_upload_natively 轻探测。入口未
-  # 挂载 → 内联回退（回退失败=预算外/非文本 → 原样回报内联精确错误）。
             mounted = True
             if _has(adapter, "can_upload_natively"):
                 try:
                     mounted = await adapter.can_upload_natively()
                 except Exception:
-                    mounted = False  # 探测异常按未挂载处理 → 内联回退，绝不中断派工
+                    mounted = False
             if not mounted:
-                inline, inline_err = self._inline_attachments(attachments, request_id=request_id)
+                inline, inline_err = self._inline_attachments(attachments or [], request_id=request_id)
                 if inline is None:
-                    return inline_err if inline_err is not None else self._result(
+                    return inline_err or self._result(
                         STATUS_BLOCKED, "E_ATTACHMENT_UNSUPPORTED",
                         "站点上传入口未挂载且材料不满足内联契约（见 attachments 契约文案）",
                         request_id=request_id)
                 prompt = prompt + inline[0]
         identity, disc = await self._discover_identity()
-
-  # 会话身份前置门：continue 模式必须钉在记录的会话上。
-  # SPA 会把已失效/异账号的会话 URL 重定向回站点首页，静默落进新对话等于
-  # 把上下文发丢——早于任何输入/上传拦截。仅当期望侧能解析出 chatId 才
-  # 启用本门（解析不了说明该站点无法核对会话身份，绝不凭猜测挡派工）；
-  # 页面落在首页（chatId=None）同样算错位。
-        if expected_chat_id is not None:
-            landed = identity.get("chatId")
-            if landed != expected_chat_id:
-                return self._result(
-                    STATUS_BLOCKED, "E_CHAT_MISMATCH",
-                    "续聊会话错位：期望会话 %s，页面实际 %s（未输入未上传未发送）；"
-                    "原会话可能已在站点端删除/过期，请改用全新派工"
-                    % (expected_chat_id, landed or "站点首页"),
-                    request_id=request_id, identity=identity)
-
+        if expected_chat_id is not None and identity.get("chatId") != expected_chat_id:
+            return self._result(
+                STATUS_BLOCKED, "E_CHAT_MISMATCH",
+                "续聊会话错位：期望会话 %s，页面实际 %s（未输入未上传未发送）；"
+                "原会话可能已在站点端删除/过期，请改用全新派工"
+                % (expected_chat_id, identity.get("chatId") or "站点首页"),
+                request_id=request_id, identity=identity)
         if disc.get("stopVisible") and not allow_queue:
             return self._result(STATUS_BLOCKED, "E_SITE_BUSY",
                                 "site is generating; refusing to send a second message",
                                 request_id=request_id, identity=identity,
                                 site_terminal={"stopVisible": disc.get("stopVisible")})
-
-  # attachment gate BEFORE any persistence/upload: capability, existence,
-  # authorization scope (upstream), site size limit — fail honestly here
         files: Optional[List[Dict[str, Any]]] = None
         if attachments and inline is None:
-            files, att_err = self._validate_attachments(attachments, request_id=request_id,
-                                                        identity=identity)
+            files, att_err = self._validate_attachments(attachments, request_id=request_id, identity=identity)
             if att_err is not None:
                 return att_err
-
         baseline = await adapter.pre_send_baseline()
         snap = await self._snapshot()
         core_baseline = (freeze_baseline(snap.get("items", []), identity.get("chatId"),
@@ -584,51 +267,36 @@ class ChatLifecycle:
         self._log(journal, "prepared intent persisted (sha256=%s, len=%d)"
                   % (sha256_text(prompt)[:12], len(prompt)))
         if inline is not None:
-  # 内联替代传输如实落账（无上传/绑定链，绝不冒充已上传）；
-  # evidence 记录的是实际发送的完整 prompt（含材料全文）。
             journal.update(attachments={"state": "inline_text", **inline[1]})
-            self._log(journal, "attachments delivered inline in prompt text (%d files)"
-                      % inline[1]["count"])
+            self._log(journal, "attachments delivered inline in prompt text (%d files)" % inline[1]["count"])
         if self.evidence is not None:
             self.evidence.write_prompt(prompt)
-
         if files:
-  # material sha256 manifest lands BEFORE the upload: a
-  # changed file is refused later, never silently sent
             journal.update(attachments={"state": "validated", "files": files})
-            self._log(journal, "attachment manifest persisted (%d files, sha256 before upload)" % len(files))
+            self._log(journal, "attachment manifest persisted (%d files, size+mtime before upload)" % len(files))
             try:
-                up_err = await self._upload_attachments(journal, files, request_id,
-                                                        raise_on_recoverable=True)
+                up_err = await self._upload_attachments(journal, files, request_id, raise_on_recoverable=True)
             except AttachmentUploadError as exc:
-  # 卡片未出现/站点预拒 ≠ 材料不可用：同一批材料在发送前可改走正文内联。
-  # 只有页面确认无残留卡时才内联（防同一材料重复送达），否则如实 not_sent。
                 appendix, fallback_err = await self._inline_after_upload_failure(
                     journal, list(attachments or []), exc, request_id)
                 if fallback_err is not None:
                     return fallback_err
                 prompt = prompt + appendix
                 files = None
-  # 实际送出的正文变了：journal 与 prompt 证据都必须是真正发送的全文，
-  # 否则事后对账会把内联材料当成没发过。
                 journal.update(prompt={"sha256": sha256_text(prompt), "length": len(prompt)})
                 if self.evidence is not None:
                     self.evidence.write_prompt(prompt)
                 up_err = None
             if up_err is not None:
                 return up_err
-
         fine = (_has(adapter, "type_prompt") and _has(adapter, "click_send") and snap is not None)
-        if fine:
-            binding, user_ref, err = await self._send_fine(journal, prompt, request_id, baseline)
-        else:
-            binding, user_ref, err = await self._send_coarse(journal, prompt, request_id, baseline)
+        binding, user_ref, err = await (
+            self._send_fine(journal, prompt, request_id, baseline) if fine
+            else self._send_coarse(journal, prompt, request_id, baseline))
         if err is not None:
             return err
         if files:
-  # upload proof binds to the NATIVE accepted user message only now
             self._bind_attachments(journal, user_ref or {}, binding)
-  # new-chat mode: the conversation URL may have changed on send; refresh identity
         self._refresh_chat_identity(journal, binding.conversation_id)
         return await self._observe(journal, binding, prompt, request_id)
 
@@ -737,274 +405,40 @@ class ChatLifecycle:
 
   # -- attachments (upload lifecycle) -------------------------------------
 
-  # 正文内联替代传输（无原生上传站点）：文本类授权材料全文随本轮 prompt 送达。
-  # 预算常量是公开契约（backend_browser 的契约文案从同一来源生成，防数值漂移）。
-    INLINE_TEXT_MAX_TOTAL_BYTES = 96 * 1024
-    INLINE_TEXT_MAX_FILES = 8
-    _INLINE_TEXT_SUFFIXES = frozenset(
-        ".txt .md .markdown .rst .py .js .mjs .cjs .ts .tsx .jsx .json .jsonc "
-        ".yaml .yml .toml .ini .cfg .conf .csv .tsv .html .htm .css .xml .svg "
-        ".sh .bash .bat .cmd .ps1 .sql .java .c .h .cpp .hpp .cc .go .rs .rb "
-        ".php .kt .swift .log".split())
+    STATUS_FINISHED = STATUS_FINISHED
+    STATUS_BLOCKED = STATUS_BLOCKED
+    INLINE_TEXT_MAX_TOTAL_BYTES = _att.INLINE_TEXT_MAX_TOTAL_BYTES
+    INLINE_TEXT_MAX_FILES = _att.INLINE_TEXT_MAX_FILES
+    _INLINE_TEXT_SUFFIXES = _att.INLINE_TEXT_SUFFIXES
 
     def _inline_attachments(self, attachments: List[str],
                             *, request_id: str) -> Tuple[Optional[Tuple[str, Dict[str, Any]]],
                                                          Optional[LifecycleResult]]:
-        """无原生上传站点的可靠替代传输：把**文本类**授权材料全文拼进
-        本轮 prompt（同一已验证的编辑器输入通路；type_prompt 逐字回读校验照常
-        生效，超限截断会被当场拦成 honest 失败，不会静默少送）。
-        返回 (payload, precise_error)：payload 非 None = 可内联；
-        payload 为 None 且 precise_error 非 None = 材料不满足内联契约，当场
-        如实拒收（E_ATTACHMENT_INLINE_LIMIT / E_ATTACHMENT_INVALID /
-        E_ATTACHMENT_NOT_FOUND，原因含具体数值，调用方直接采用）；
-        两者皆 None = 适配器未声明内联能力，调用方维持
-        E_ATTACHMENT_UNSUPPORTED 如实拒收。本方法绝不降低拒收标准，
-        也绝不伪造上传回执。"""
-        cap = getattr(self.adapter, "upload_capability", None)
-        cap = cap if isinstance(cap, dict) else {}
-        if cap.get("inline_text") is not True:
-            return None, None
-        limit = int(cap.get("inline_text_max_total_bytes")
-                    or ChatLifecycle.INLINE_TEXT_MAX_TOTAL_BYTES)
-        if len(attachments) > ChatLifecycle.INLINE_TEXT_MAX_FILES:
-            return None, self._result(
-                STATUS_BLOCKED, "E_ATTACHMENT_INLINE_LIMIT",
-                "内联材料 %d 个文件，超过上限 %d 个（正文内联限额）；"
-                "请合并为 ≤%d 个文本文件后重派"
-                % (len(attachments), ChatLifecycle.INLINE_TEXT_MAX_FILES,
-                   ChatLifecycle.INLINE_TEXT_MAX_FILES),
-                request_id=request_id)
-        blocks: List[str] = []
-        metas: List[Dict[str, Any]] = []
-        total = 0
-        for raw in attachments:
-            p = Path(str(raw).strip()).expanduser()
-            if not p.is_absolute() or not p.is_file():
-                return None, self._result(
-                    STATUS_BLOCKED, "E_ATTACHMENT_NOT_FOUND",
-                    "内联材料不存在或不是常规文件：%s" % p,
-                    request_id=request_id)
-            if p.suffix.lower() not in ChatLifecycle._INLINE_TEXT_SUFFIXES:
-                return None, self._result(
-                    STATUS_BLOCKED, "E_ATTACHMENT_INVALID",
-                    "%s 的后缀 %s 不在正文内联纯文本白名单内；文本类材料请改存"
-                    " .txt/.md/.py 等纯文本后缀后重派" % (p.name, p.suffix or "(无后缀)"),
-                    request_id=request_id)
-            try:
-                size = p.stat().st_size
-                text = p.read_text(encoding="utf-8")
-                digest = sha256_file(p)
-            except (OSError, UnicodeDecodeError, ValueError) as exc:
-                return None, self._result(
-                    STATUS_BLOCKED, "E_ATTACHMENT_INVALID",
-                    "%s 不可读或不是 UTF-8 文本（%s）" % (p.name, type(exc).__name__),
-                    request_id=request_id)
-            if "\x00" in text:
-                return None, self._result(
-                    STATUS_BLOCKED, "E_ATTACHMENT_INVALID",
-                    "%s 含 NUL 字节（二进制特征），不作为文本内联" % p.name,
-                    request_id=request_id)
-            total += size
-            if total > limit:
-                return None, self._result(
-                    STATUS_BLOCKED, "E_ATTACHMENT_INLINE_LIMIT",
-                    "内联材料累计 %d 字节，超过预算 %d 字节（%dKB）；"
-                    "请精简或分轮派工" % (total, limit, limit // 1024),
-                    request_id=request_id)
-            blocks.append("----- 附件材料：%s -----\n%s" % (p.name, text))
-  # 内联材料同样落 sha256 入 journal（与原生上传链同口径，
-  # 材料被改动可事后对账）
-            metas.append({"name": p.name, "bytes": size, "sha256": digest})
-        appendix = ("\n\n【随本轮消息内联送达的授权材料（当前站点无原生附件上传，"
-                    "材料全文如下，请直接阅读并据此工作）】\n\n" + "\n\n".join(blocks))
-        return (appendix, {"count": len(metas), "totalBytes": total, "files": metas}), None
+        return _att.inline_attachments(self, attachments, request_id=request_id)
 
     def _attachment_capability_error(self, request_id: str,
                                      identity: Optional[Dict[str, Any]] = None) -> Optional[LifecycleResult]:
-        """站点附件能力静态判定（唯一权威）：不支持 → 如实 E_ATTACHMENT_UNSUPPORTED。"""
-        adapter = self.adapter
-        cap = getattr(adapter, "upload_capability", None)
-        cap = cap if isinstance(cap, dict) else {}
-        if cap.get("supported") is False or not _has(adapter, "upload_attachments"):
-            reason = cap.get("reason") or "adapter exposes no native upload entry (upload_attachments)"
-            return self._result(STATUS_BLOCKED, "E_ATTACHMENT_UNSUPPORTED",
-                                "%s: %s（文本类材料可随正文内联送达；二进制/超限材料请改用"
-                                "支持附件的站点或 CLI 执行者）"
-                                % (getattr(adapter, "site_id", "site"), reason),
-                                request_id=request_id, identity=identity)
-        return None
+        return _att.attachment_capability_error(self, request_id, identity)
 
     def _validate_attachments(self, attachments: List[str], *, request_id: str,
                               identity: Dict[str, Any]) -> Tuple[Optional[List[Dict[str, Any]]],
                                                                  Optional[LifecycleResult]]:
-        """Resolve + validate BEFORE any journal/upload: absolute path, existence,
-        readability, size. Capability already gated pre-browser by
-        _attachment_capability_error. Paths arrive user-authorized from the
-        dispatch chain; nothing here widens that scope."""
-        adapter = self.adapter
-        cap = getattr(adapter, "upload_capability", None)
-        cap = cap if isinstance(cap, dict) else {}
-        limit = cap.get("max_file_size") or self.attachment_max_bytes
-        files: List[Dict[str, Any]] = []
-        for raw in attachments:
-            if not isinstance(raw, str) or not raw.strip():
-                return None, self._result(STATUS_BLOCKED, "E_ATTACHMENT_INVALID",
-                                          "attachment entries must be non-empty path strings",
-                                          request_id=request_id, identity=identity)
-            p = Path(raw.strip()).expanduser()
-            if not p.is_absolute():
-                return None, self._result(STATUS_BLOCKED, "E_ATTACHMENT_INVALID",
-                                          "attachment path must be absolute: %r" % raw,
-                                          request_id=request_id, identity=identity)
-            p = p.resolve()
-            if not p.is_file():
-                return None, self._result(STATUS_BLOCKED, "E_ATTACHMENT_NOT_FOUND",
-                                          "attachment missing or not a regular file: %s" % p,
-                                          request_id=request_id, identity=identity)
-            size = p.stat().st_size
-            if size > limit:
-                return None, self._result(STATUS_BLOCKED, "E_ATTACHMENT_TOO_LARGE",
-                                          "%s is %d bytes, over the %d byte limit; not silently shrunk"
-                                          % (p.name, size, limit),
-                                          request_id=request_id, identity=identity)
-            try:
-                digest = sha256_file(p)
-            except OSError as exc:
-                return None, self._result(STATUS_BLOCKED, "E_ATTACHMENT_NOT_FOUND",
-                                          "attachment unreadable: %s (%s)" % (p, exc),
-                                          request_id=request_id, identity=identity)
-            files.append({"path": str(p), "name": p.name, "size": size, "sha256": digest})
-        return files, None
+        return _att.validate_attachments(self, attachments, request_id=request_id, identity=identity)
 
     async def _upload_attachments(self, journal: SendJournal, files: List[Dict[str, Any]],
                                   request_id: str, *,
                                   raise_on_recoverable: bool = False) -> Optional[LifecycleResult]:
-        """Site upload + THIS turn's new-card evidence, strictly before any
-        typing/click. Failure -> not_sent (the message was never submitted).
-
-        raise_on_recoverable=True: 卡片未出现/站点预拒（RECOVERABLE_ATTACHMENT_ERRORS）
-        不落 not_sent、不 transition，直接抛给调用方决定是否改走正文内联；
-        其它错误保持原行为（当场 not_sent）。"""
-        adapter = self.adapter
-        try:
-            evidence = await adapter.upload_attachments(
-                files, timeout_s=self.upload_timeout_s, interval_s=self.upload_interval_s,
-                clock=self._clock, sleeper=self._sleeper)
-        except (AttachmentUnsupportedError, AttachmentUploadError) as exc:
-            if (raise_on_recoverable and isinstance(exc, AttachmentUploadError)
-                    and exc.error_code in RECOVERABLE_ATTACHMENT_ERRORS):
-                self._log(journal, "attachment upload failed recoverably (%s); "
-                                   "nothing sent yet, caller decides inline fallback"
-                          % exc.error_code)
-                raise
-            journal.transition("not_sent", lastError=exc.error_code,
-                               attachmentError=str(exc), attachmentDetail=getattr(exc, "detail", {}) or {})
-            self._log(journal, "attachment upload refused (%s); nothing sent" % exc.error_code)
-            return self._result(STATUS_BLOCKED, exc.error_code, str(exc),
-                                request_id=request_id, journal=journal)
-        except Exception as exc:
-            journal.transition("not_sent", lastError="E_ATTACHMENT_FAILED",
-                               attachmentError="%s: %s" % (type(exc).__name__, exc))
-            return self._result(STATUS_BLOCKED, "E_ATTACHMENT_FAILED",
-                                "upload failed before any send click (%s: %s)" % (type(exc).__name__, exc),
-                                request_id=request_id, journal=journal)
-  # integrity: the material must not have changed between manifest and upload
-        for f in files:
-            try:
-                changed = sha256_file(f["path"]) != f["sha256"]
-            except OSError:
-                changed = True
-            if changed:
-                journal.transition("not_sent", lastError="E_MATERIAL_HASH_MISMATCH",
-                                   attachmentError="material changed after manifest: %s" % f["name"])
-                return self._result(STATUS_BLOCKED, "E_MATERIAL_HASH_MISMATCH",
-                                    "attachment %s changed since the pre-upload manifest; refusing to send"
-                                    % f["name"], request_id=request_id, journal=journal)
-        record = {"state": "uploaded_unsent", "files": files,
-                  "upload": dict(evidence or {}), "uploadedAt": self._clock()}
-        self._record_attachments(journal, record)
-        self._log(journal, "attachments uploaded_unsent (new-card evidence; card != read != sent)")
-        return None
-
-    def _attachment_fallback_refused(self, journal: SendJournal, exc: AttachmentUploadError,
-                                     request_id: str, reason: str) -> LifecycleResult:
-        """内联兜底被否：如实 not_sent + 原始上传错误 + 可操作建议（绝不冒充
-        已上传，也绝不带着残留卡重复送达同一材料）。"""
-        detail = dict(getattr(exc, "detail", None) or {})
-        journal.transition("not_sent", lastError=exc.error_code, attachmentError=str(exc),
-                           attachmentDetail=detail, inlineFallbackSkipped=reason)
-        self._log(journal, "attachment upload failed (%s); inline fallback skipped: %s"
-                  % (exc.error_code, reason))
-        return self._result(STATUS_BLOCKED, exc.error_code,
-                            "%s（未内联：%s；请改用支持附件的站点/CLI 执行者，"
-                            "或把材料改存纯文本、精简体积后重派）" % (str(exc), reason),
-                            request_id=request_id, journal=journal)
+        return await _att.upload_attachments(
+            self, journal, files, request_id, raise_on_recoverable=raise_on_recoverable)
 
     async def _inline_after_upload_failure(
             self, journal: SendJournal, attachments: List[str], exc: AttachmentUploadError,
             request_id: str) -> Tuple[Optional[str], Optional[LifecycleResult]]:
-        """上传失败（卡未出现/站点预拒）后、发送前的内联兜底：同一批已授权
-        材料改走正文内联。
-
-        放行条件：页面确认没有残留附件卡（detail.after 全 0，或适配器的
-        clear_attachments 清空成功），否则同一材料会既以卡又以正文重复送达。
-        本方法只允许在"尚未点击发送"时调用——已发送/发送确认未知之后内联就是
-        重复消息。返回 (appendix, None) 或 (None, 如实拒绝结果)。"""
-        detail = dict(getattr(exc, "detail", None) or {})
-        after = detail.get("after")
-        residual = True
-        if isinstance(after, dict):
-            residual = False
-            for value in after.values():
-                try:
-                    if int(value or 0) > 0:
-                        residual = True
-                        break
-                except (TypeError, ValueError):
-  # 计数不可读 = 卡片状态未知，按有残留处理（fail-closed）
-                    residual = True
-                    break
-        elif exc.error_code != "E_ATTACHMENT_REJECTED":
-  # 丢弃类错误没带计数 = 卡片状态未知，按有残留处理（fail-closed）
-            residual = True
-        # 即使本轮计数看似 0，也必须在适配器有 clear_attachments 时实清一次：
-  # 卡片的渲染可能恰好晚于计数超时窗口；跳过清理再内联，会让同一材料
-  # 以"原生卡 + 正文"重复送达。清理失败一律 fail-closed。
-        clear = getattr(self.adapter, "clear_attachments", None)
-        cleared = False
-        if callable(clear):
-            try:
-                cleared = bool(await clear())
-            except Exception as clear_exc:
-                self._log(journal, "clear_attachments failed: %r" % (clear_exc,))
-                cleared = False
-        if residual or callable(clear):
-            if not cleared:
-                return None, self._attachment_fallback_refused(
-                    journal, exc, request_id, "页面仍有残留附件卡，内联会重复送达同一材料")
-        inline, _inline_err = self._inline_attachments(list(attachments or []),
-                                                       request_id=request_id)
-        if inline is None:
-            return None, self._attachment_fallback_refused(
-                journal, exc, request_id, "材料不满足正文内联契约（二进制/超限/超文件数）")
-        upload_error = {"errorCode": exc.error_code, "error": str(exc)}
-        for key in ("missing", "before", "after", "domTexts"):
-            if key in detail:
-                upload_error[key] = detail[key]
-        self._record_attachments(journal, {"state": "inline_text_fallback", **inline[1],
-                                           "uploadError": upload_error})
-        self._log(journal, "attachment upload failed (%s) with no residual cards; "
-                           "the same materials go inline in prompt text" % exc.error_code)
-        return inline[0], None
+        return await _att.inline_after_upload_failure(self, journal, attachments, exc, request_id)
 
     def _bind_attachments(self, journal: SendJournal, user_ref: Dict[str, Any],
                           binding: Binding) -> None:
-        record = dict(journal.data.get("attachments") or {})
-        record.update(state="sent", sendLink="bound_on_native_accept",
-                      userMessage=dict(user_ref), userMessageId=binding.user_message_id,
-                      sentBoundAt=self._clock())
-        self._record_attachments(journal, record)
-        self._log(journal, "attachments bound to native accepted user message (sent)")
+        _att.bind_attachments(self, journal, user_ref, binding)
 
     def _record_attachments(self, journal: SendJournal, evidence: Dict[str, Any]) -> None:
   # SendJournal.record_attachments is the authority; the update() fallback
@@ -1652,5 +1086,5 @@ async def recover(journal: Union[SendJournal, str, Path, Dict, None], adapter: A
 __all__ = [
     "STATUS_FINISHED", "STATUS_OBSERVATION_UNKNOWN", "STATUS_BLOCKED", "STATUS_FAILED", "STATUS_INTERRUPTED",
     "AttachmentUnsupportedError", "AttachmentUploadError",
-    "sha256_file", "LifecycleAdapter", "LifecycleResult", "ChatLifecycle", "recover",
+    "LifecycleAdapter", "LifecycleResult", "ChatLifecycle", "recover",
 ]

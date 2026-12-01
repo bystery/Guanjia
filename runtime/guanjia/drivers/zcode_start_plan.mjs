@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { arch, platform, version } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { readCredential } from '../vendor/zcode_credentials.mjs';
+import { readCredential } from '../bridges/zcode_credentials.mjs';
 import { readDeviceMid, storeIdentityDigest } from './zcode_quota.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');

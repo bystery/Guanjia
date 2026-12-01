@@ -544,8 +544,8 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                            error="turn completed without an agent message")
             return out
       # turn 中途失败（error 通知 willRetry=false / 非完成终态）：与 SessionError
-      # 分支同口径分类——配额/限流/鉴权拒绝必须产出结构化错误码，否则会被上游
-      # 当普通业务失败（Class C），额度/风控记账完全失真。
+      # 分支同口径分类——配额/限流/鉴权拒绝必须产出结构化错误码，否则上游会把
+      # 限流误当额度耗尽或普通业务失败，记账与重试处置均失真。
         kind = classify_error(state.turn_error)
         if kind == "auth":
             quota_fields = {"error_code": "E_ACCOUNT_AUTH_REQUIRED"}
@@ -679,9 +679,9 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
     except SessionError as exc:
         _write_state(run_dir, state="unknown", nativeSessionId=state.thread_id,
                      cancelForwarded=sent_cancel, projectPath=project)
-        # 分类错误：auth → E_ACCOUNT_AUTH_REQUIRED；exhausted → 额度耗尽（Class A，
-        # 记模型耗尽窗）；rate_limit → E_RATE_LIMITED（Class B 鉴权/风控/429，走
-        # 防风控阶梯，严禁记模型额度耗尽——与 dispatch_queue RISK_ERROR_CODES 对齐）。
+        # 分类错误：auth → E_ACCOUNT_AUTH_REQUIRED；exhausted → 额度耗尽，记模型
+        # 耗尽窗；rate_limit → E_RATE_LIMITED（429/限流，不计模型额度耗尽），由
+        # 统一队列按 rate_limited 短喘息处理。
         if exc.kind == "auth":
             fields = {"error_code": "E_ACCOUNT_AUTH_REQUIRED"}
         elif exc.kind == "exhausted":
@@ -718,14 +718,14 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
 
 
 def probe_static(exe, home) -> dict:
-    """Tier-2 只读探测：initialize → initialized 通知 → account/read(refreshToken=false)
+    """只读探测：initialize → initialized 通知 → account/read(refreshToken=false)
     → account/rateLimits/read。未登录时 rateLimits 会按协议拒绝（-32600 auth
-    required），如实保留 reason。透出任务书 Tier-2 字段 workspaceRouting /
+    required），如实保留 reason。透出字段 workspaceRouting /
     rateLimitReachedType / ordinaryUsageAllowed（缺失保留 None，不编造）。"""
     started = time.monotonic()
 
     def done(**fields):
-        # 失败路径不重复手写缺省：Tier-2 字段恒有缺失态（None）占位。
+        # 失败路径不重复手写缺省：协议字段恒有缺失态（None）占位。
         return {"workspaceRouting": None, "rateLimitReachedType": None,
                 "ordinaryUsageAllowed": None, **fields,
                 "elapsed_ms": int((time.monotonic() - started) * 1000)}
@@ -751,8 +751,8 @@ def probe_static(exe, home) -> dict:
     try:
         account = session.call("account/read", {"refreshToken": False},
                                deadline=time.monotonic() + INITIALIZE_TIMEOUT_S)
-        # 登录态判定唯一依据是 account 对象本身：0.167.0 实测 requiresOpenaiAuth 在
-        # 已登录（chatgpt, planType=plus）时也为 true，不能当"未登录"信号。
+        # 登录态判定唯一依据是 account 对象本身：requiresOpenaiAuth 在已登录
+        # （chatgpt, planType=plus）时也为 true，不能当"未登录"信号。
         inner = account.get("account") if isinstance(account.get("account"), dict) else None
         # workspaceRouting 真实结构在 result 顶层（未登录实测 account=null 时同级返回
         # workspaceRouting）；account 对象内若也携带则以对象值为准。

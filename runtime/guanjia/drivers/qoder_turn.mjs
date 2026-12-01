@@ -1,12 +1,12 @@
-import { observeQoder, qoderReceipt } from '../vendor/qoder_observer.mjs';
+import { observeQoder, qoderReceipt } from '../bridges/qoder_observer.mjs';
 // qoder_turn.mjs — international Qoder CLI 路线驱动（butler 入口注册表调用）。
 // 权限档：permissionMode='bypass_permissions' 仅作用于本驱动自 spawn 的 owned 隔离
 // CLI 子进程（非用户实例）；预检 fail-closed，拒发即 E_PREFLIGHT_FAILED，不静默继续。
-// 适配器原文复用 vendor/qoder_sdk_qoder.mjs（实际以运行时探针为准；单轮 sendTurn；
+// 适配器原文复用 bridges/qoder_sdk_qoder.mjs（实际以运行时探针为准；单轮 sendTurn；
 // usage tokens 恒 0，产品限制）。权限走 SDK argv 注入，CLI 无产品级弹窗。
 // 用法：node qoder_turn.mjs --order '<json>' --receipt <path>
 //   order: { cwd, prompt, model?, turnTimeoutMs? }
-import { QoderSDKAdapter } from '../vendor/qoder_sdk_qoder.mjs';
+import { QoderSDKAdapter } from '../bridges/qoder_sdk_qoder.mjs';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs';
 import { join } from 'path';
 
@@ -58,20 +58,12 @@ function preflight() {
   const missing = [];
   if (!existsSync(NODE_EXE)) missing.push(NODE_EXE);
   if (!RUNTIME_MJS || !existsSync(RUNTIME_MJS)) missing.push(RUNTIME_MJS || 'GUANJIA_Q_RUNTIME');
-  const authDir = (order && order.authDir) ? String(order.authDir) : null;
-  const auth = authDir ? join(authDir, 'auth.v1.dat') : null;
-  const localState = authDir ? join(authDir, 'Local State') : null;
   const installMissing = missing.length > 0 || (order.cwd && !existsSync(order.cwd));
-  if (order.nativeProfile) {
-    if (!order.nativeConfigDir || !existsSync(join(order.nativeConfigDir, '.auth', 'user'))) {
-      missing.push('native CLI account profile');
-    }
-  } else {
-    if (!auth || !localState) missing.push('isolated authDir');
-    else {
-      if (!existsSync(auth)) missing.push(auth);
-      if (!existsSync(localState)) missing.push(localState);
-    }
+  // 国际版仅网页 OAuth(qoder.com) 隔离登录：凭据只认 nativeProfile 隔离目录，
+  // 桌面快照通道已剥离，无回退分支。
+  if (!order.nativeProfile || !order.nativeConfigDir
+      || !existsSync(join(order.nativeConfigDir, '.auth', 'user'))) {
+    missing.push('isolated web-OAuth account profile');
   }
   if (order.cwd && !existsSync(order.cwd)) missing.push('cwd: ' + order.cwd);
   if (missing.length > 0) return { ok: false, reason: '缺少运行依赖或账号凭据', missing,
@@ -81,7 +73,7 @@ function preflight() {
 const pf = preflight();
 
 const out = {
-  route: 'qoder_cli', at: new Date().toISOString(),
+  route: 'qoder', at: new Date().toISOString(),
   cliVersion: '1.1.79-hotfix.18', sdkVersionEnv: '1.1.79',
   model, permissionMode: PERMISSION_MODE, cwd: order.cwd, dispatchState: 'not_sent',
   dialogHandling: [{ step: 'cli_no_product_dialog',
@@ -110,13 +102,12 @@ try {
     resumeSessionId: order.nativeSessionId || null,
     configDir: order.nativeConfigDir || null,
     nativeProfile: order.nativeProfile === true,
-    authDir: order.authDir || null, // 账号池凭据目录副本（缺省产品默认）
-    desktopIdentityDigest: order.desktopIdentityDigest,
+    authDir: order.authDir || null,
     permissionMode: PERMISSION_MODE,
     effortLevel: order.effortLevel,
     contextWindow: order.contextWindow,
     rawLogPath: order.rawLogPath || join(runDir, 'native-io.log'),
-    // null=完成驱动：vendor SDK 等原生 result 事件，无任务级截止，不注入固定预算。
+    // null=完成驱动：协议桥 等原生 result 事件，无任务级截止，不注入固定预算。
     turnTimeoutMs: order.turnTimeoutMs ?? null,
   });
   out.start = await adapter.start();
@@ -127,7 +118,7 @@ try {
   out.reply = turn.reply || '';
   Object.assign(out, qoderReceipt(adapter));
   out.turn = { isError: turn.isError, usage: turn.usage, replyFull: turn.reply };
-  out.usage = { cost_usd: 'teams_included_quota_credits（非现金；最终定性待用户确认）',
+  out.usage = { cost_usd: 'teams_included_quota_credits（非现金）',
                 credits: turn.usage && turn.usage.credits !== undefined ? turn.usage.credits : 'unknown',
                 tokens: 'result.usage 恒 0（产品限制）' };
   out.diagnostics = adapter.getDiagnostics();
@@ -138,9 +129,21 @@ try {
   out.status = out.ok ? 'PASS' : 'FAILED';
   exitCode = out.ok ? 0 : 1;
 } catch (e) {
+  const message = String(e && e.message || e || '');
   out.status = 'FAILED';
   out.error = String(e && e.stack || e).replace(/eyJ[A-Za-z0-9_.=-]+/g, '[redacted]');
-  if (out.dispatchState === 'not_sent' && e?.code === 'E_ACCOUNT_AUTH_REQUIRED') out.error_code = e.code;
+  if (e?.code === 'E_ACCOUNT_AUTH_REQUIRED') {
+    out.error_code = e.code;
+    out.dispatchState = 'not_sent';
+  } else if (/has no model|set_model error/i.test(message)) {
+    // sendTurn 的目录对齐/切模在发送前失败（SDK core 抛错）：映射为模型不可用，
+    // 交上层内层切模型/外层换号，绝不落成 task_failed 直接终止。
+    out.error_code = 'E_ACCOUNT_MODEL_UNAVAILABLE';
+    out.dispatchState = 'not_sent';
+  } else if (e?.status === 429 || e?.statusCode === 429
+      || e?.code === 429 || e?.code === '429') {
+    out.error_code = 'E_RATE_LIMITED';
+  }
   if (adapter) out.diagnostics = adapter.getDiagnostics();
   out.ok = false; out.accepted = false;
   if (adapter) { try { out.stop = await adapter.stopTurn(); } catch {} }

@@ -1,0 +1,181 @@
+# -*- coding: utf-8 -*-
+"""MCP 工具面与工作流隔离的离线回归测试。
+
+全部读写限制在 tempfile.TemporaryDirectory()：不真实派工、不联网、不触碰
+安装副本或用户运行目录。sys.path 自举本工作副本的 runtime/guanjia 与
+runtime/mcp，并显式摘掉宿主注入的运行时根/数据根环境变量后再导入模块。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_RUNTIME = _REPO_ROOT / "runtime"
+for _entry in (str(_RUNTIME / "guanjia"), str(_REPO_ROOT)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+_ENV_KEYS = ("GUANJIA_DATA_DIR", "GUANJIA_RUNS_ROOT", "GUANJIA_RUNTIME_ROOT",
+             "ZCODE_PLUGIN_ROOT", "GUANJIA_QODER_DATA_DIR")
+
+_VISIBLE_TOOLS = {
+    "guanjia_status", "guanjia_dispatch", "guanjia_result", "guanjia_wait",
+    "guanjia_stop", "guanjia_workflow", "guanjia_workflow_resume",
+}
+_STATUS_MINIMAL_FIELDS = {
+    "available", "maxConcurrency", "idleSlots", "queuedTasks",
+    "directWebBackends", "reason",
+}
+
+
+class McpAndWorkflowTests(unittest.TestCase):
+    """每个类只建一个临时数据根；全部用例离线，runner 启动一律打桩。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._saved_env = {key: os.environ.get(key) for key in _ENV_KEYS}
+        # 宿主注入的运行时根可能指向安装副本；离线测试必须先摘掉，让 mcp_server
+        # 从本工作副本的 __file__ 上溯自举（repo_fallback）。
+        for key in ("GUANJIA_RUNTIME_ROOT", "ZCODE_PLUGIN_ROOT", "GUANJIA_QODER_DATA_DIR"):
+            os.environ.pop(key, None)
+        cls._tmp = tempfile.TemporaryDirectory(prefix="guanjia-mcp-test-")
+        cls._base = Path(cls._tmp.name)
+        os.environ["GUANJIA_DATA_DIR"] = str(cls._base)
+        os.environ["GUANJIA_RUNS_ROOT"] = str(cls._base / "runs")
+
+        # 队列 admit 在无可用账号时拒绝（E_QUEUE_ZERO_ACCOUNTS）。临时数据根内
+        # 造一个最小 native 账号，仅用于跑通回执形状，不读取任何真实凭据。
+        (cls._base / "account-pools.json").write_text(
+            json.dumps({"zcode": [{"account": "offline", "nativeProfile": "offline"}]},
+                       ensure_ascii=False),
+            encoding="utf-8")
+        (cls._base / "native-accounts" / "zcode" / "offline").mkdir(parents=True, exist_ok=True)
+
+        global mcp_server, mcp_tools_dispatch, mcp_tools_query
+        global mcp_workflow_runner, dispatch_queue
+        from runtime.mcp import mcp_server
+        from runtime.mcp import mcp_tools_dispatch
+        from runtime.mcp import mcp_tools_query
+        from butler_lib import dispatch_queue, mcp_workflow_runner
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+        for key, value in cls._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def test_tools_list_visible_set(self):
+        tools = mcp_server._tools_for_host()
+        self.assertEqual(len(tools), 7)
+        self.assertEqual({tool["name"] for tool in tools}, _VISIBLE_TOOLS)
+        total = sum(len(json.dumps(tool, ensure_ascii=False)) for tool in tools)
+        self.assertLessEqual(total, 3500, "可见工具 Schema 总字符数超限：%d" % total)
+
+    def test_status_brief_minimal(self):
+        payload = mcp_server._tool_status_visible({"detail": "brief"})
+        self.assertEqual(set(payload), _STATUS_MINIMAL_FIELDS)
+        self.assertIsInstance(payload["available"], bool)
+
+    def test_dispatch_rejects_explicit_cli_backend(self):
+        out = mcp_tools_dispatch._tool_dispatch(mcp_server._context,
+            {"goal": "x", "cwd": str(self._base), "backend": "workbuddy"})
+        self.assertIs(out.get("accepted"), False)
+        self.assertEqual(out.get("error"), "E_BACKEND_QUEUE_HINT")
+        self.assertNotIn("runId", out)
+
+    def test_dispatch_receipt_shape(self):
+        from butler_lib import backend_runtime
+        with patch.object(backend_runtime.Backend, "installed", return_value=True), \
+                patch.object(mcp_server._context, "spawn_runner_detached", return_value=(None, True)):
+            out = mcp_tools_dispatch._tool_dispatch(mcp_server._context, {"goal": "x", "cwd": str(self._base)})
+        run_id = out.get("runId")
+        self.assertIsInstance(run_id, str)
+        try:
+            allowed = {"runId", "status", "queued", "completionMonitor"}
+            self.assertLessEqual(set(out), allowed)
+            if os.name == "nt":
+                self.assertEqual(set(out), allowed)
+            text = json.dumps(out, ensure_ascii=False)
+            for leaked in ("attempts", '"receipt"', "Traceback"):
+                self.assertNotIn(leaked, text)
+        finally:
+            if run_id:
+                dispatch_queue.cancel(run_id)
+
+    def test_result_does_not_leak_internals(self):
+        rid = "w-butler-" + "b" * 32
+        run_dir = self._base / "runs" / rid
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "receipt.json").write_text(json.dumps({
+            "runId": rid, "accepted": True, "dispatchState": "completed",
+            "ok": True, "reply": "offline reply", "elapsed_ms": 1,
+        }, ensure_ascii=False), encoding="utf-8")
+        (run_dir / "chain-result.json").write_text(json.dumps({
+            "runId": rid, "run_id": rid, "accepted": True,
+            "dispatchState": "completed", "reply": "offline reply",
+            "artifacts": [{"path": "out.txt"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        # 辅助文件带内部字段/堆栈样本：结果投影既不能读取它，也不能回显它。
+        (run_dir / "attempts.json").write_text(json.dumps({
+            "attempts": [{"n": 1, "error": "Traceback (most recent call last): boom"}],
+            "receipt": {"internal": True},
+        }, ensure_ascii=False), encoding="utf-8")
+
+        # 查询结果只有固定投影，detail 不会暴露内部字段。
+        out = mcp_tools_query._tool_result(mcp_server._context, {"runId": rid, "detail": "summary"})
+        self.assertEqual(out.get("status"), "ok")
+        self.assertEqual(out.get("reply"), "offline reply")
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertNotIn("attempts", text)
+        self.assertNotIn('"receipt"', text)
+        self.assertNotIn("Traceback", text)
+
+    def test_isolation_groups_and_wc_ignore(self):
+        plan = {"cwd": str(self._base), "tasks": [
+            {"id": "t1", "backend": None, "goal": "g1"},
+            {"id": "t2", "backend": None, "goal": "g2"},
+        ]}
+        groups = mcp_workflow_runner._isolation_groups(plan)
+        self.assertIn(str(self._base.resolve()), groups)
+        self.assertEqual({task["id"] for task in groups[str(self._base.resolve())]},
+                         {"t1", "t2"})
+
+        ignored = mcp_workflow_runner._wc_ignore(str(self._base),
+                                                 ["runs", "workcopies", "a.py"])
+        self.assertIn("runs", ignored)
+        self.assertIn("workcopies", ignored)
+        self.assertNotIn("a.py", ignored)
+
+    def test_launch_mcp_probe_and_first_run_hook(self):
+        import subprocess
+        env = {**os.environ, "GUANJIA_DATA_DIR": str(self._base / "probe-data"), "GUANJIA_RUNS_ROOT": str(self._base / "probe-runs")}
+        probe = subprocess.run(
+            [sys.executable, str(_REPO_ROOT / "bin" / "launch_mcp.py"), "--probe"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        payload = json.loads(probe.stdout)
+        self.assertTrue(payload["found"])
+
+        hook = subprocess.run(
+            [sys.executable, str(_REPO_ROOT / "bin" / "first_run.py")],
+            input=json.dumps({"session_id": "test-sess-1", "cwd": str(self._base)}),
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(hook.returncode, 0, hook.stderr)
+        hook_out = json.loads(hook.stdout)
+        ctx = hook_out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("test-sess-1", ctx)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,9 +8,8 @@
 // (`node <runtime> --version` => 1.1.79-hotfix.18), so this adapter spawns
 // [node, runtimePath, ...sdkArgs] and cliPath has the shape "nodeExe|runtimeMjs"
 // (default: bundled node + GUANJIA_Q_RUNTIME).
-// Auth: desktop-snapshot source is a safeStorage v10 auth.v1.dat envelope
-// (token/refreshToken/expiresAt top-level — same envelope as Qoder CN);
-// 目录由账号池条目提供，本适配器从不拼宿主路径。
+// Auth: 国际版仅网页 OAuth(qoder.com) 隔离登录 —— 凭据只认 nativeProfile
+// 隔离目录里的原生 CLI 档案；桌面快照通道已剥离，本适配器无凭据文件解密分支。
 // CLI config root: ~/.qoder (untouched). Openapi base: openapi.qoder.sh;
 // SDK language env: en.
 //
@@ -34,6 +33,23 @@ const PROFILE = {
   sdkVersion: '1.1.79', // intl Qoder 1.1.79-hotfix.18 @qoder-ai/qoder-agent-sdk
   apiBase: 'https://openapi.qoder.sh',
   language: 'en',
+  // spawn 期用 Auto 过 CLI 启动模型校验，sendTurn 前经 set_model 切到目标模型：
+  // 免费槽位（hmodel 等）只在目录同步完成后可见，spawn 期校验必拒（见 core
+  // _spawnModelId 注释）。Auto 在 qoder 任何身份目录里都存在（默认模型槽位）。
+  safeSpawnModel: 'Auto',
+};
+
+// App 桌面身份 env：worker 的模型目录同步与 --model 启动校验按客户端身份取模型集。
+// CLI 默认身份（BUSINESS_PRODUCT=cli/SCENE=assistant）目录只有商业模型；app 身份与
+// GUI daemon 同源取数（实测 18 行，含免费槽位 hmodel：priceFactor=0、isFree=true、
+// tags=["free"]），`--model hmodel` 才能通过 "Invalid model" 校验真实派发。四个值与
+// GUI 桌面进程给 worker 注入的 env 逐字一致（app.asar 实测：clientType=10、
+// businessProduct/sessionType/scene 均 "app"）。
+const APP_IDENTITY_ENV = {
+  QODER_BUSINESS_PRODUCT: 'app',
+  QODER_SCENE: 'app',
+  QODER_SESSION_TYPE: 'app',
+  QODER_CLIENT_TYPE: '10',
 };
 
 export class QoderSDKAdapter extends QoderSDKCore {
@@ -49,9 +65,10 @@ export class QoderSDKAdapter extends QoderSDKCore {
     }
   }
 
-  // Spawn node with the worker runtime mjs, then the SDK flags.
+  // Spawn node with the worker runtime mjs, then the SDK flags (app 身份 env 一并注入).
   _spawnCli(sdkArgs, options) {
     const [nodeExe, runtimeMjs] = this.cliPath.split('|');
-    return spawn(nodeExe, [runtimeMjs, ...sdkArgs], options);
+    const env = { ...options.env, ...APP_IDENTITY_ENV };
+    return spawn(nodeExe, [runtimeMjs, ...sdkArgs], { ...options, env });
   }
 }
