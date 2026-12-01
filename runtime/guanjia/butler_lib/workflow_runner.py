@@ -11,7 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
-import routes
+from . import execution
 
 from butler_lib.runtime_config import runs_root
 from butler_lib.storage import write_json
@@ -287,13 +287,13 @@ def _execute_task(task: dict, ctx: dict, plan: dict, default_cwd, ledger: dict, 
             chain = dispatch_queue.run_queued(
                 order,
                 run_dir,
-                routes.execute,
+                execution.execute,
                 cancel_requested=lambda: (run_dir / "cancel-request.json").is_file(),
                 on_launch=lambda: _mark(None),
                 on_wait=_mark,
             )
         else:
-            chain = routes.execute(order)
+            chain = execution.execute(order)
     except Exception as exc:
         chain = exception_chain(exc)
         result = {
@@ -368,7 +368,7 @@ def _summary_base(plan: dict, state_dir, mode: str = "run") -> dict:
         "stateDir": str(state_dir),
         "mode": mode,
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
-        "runner": "butler_lib.mcp_workflow_runner",
+        "runner": "butler_lib.workflow_runner",
     }
 
 
@@ -458,12 +458,12 @@ def run_resume(state_dir, summary_path=None) -> dict:
 def main(argv: list) -> int:
     if argv and argv[0] == "--resume":
         if len(argv) != 3:
-            sys.stderr.write("usage: python -m butler_lib.mcp_workflow_runner --resume <state_dir> <summary输出路径>\n")
+            sys.stderr.write("usage: python -m butler_lib.workflow_runner --resume <state_dir> <summary输出路径>\n")
             return 2
         summary = run_resume(Path(argv[1]), Path(argv[2]))
         return 0 if not summary.get("error") else 1
     if len(argv) != 3:
-        sys.stderr.write("usage: python -m butler_lib.mcp_workflow_runner <plan.json> <state_dir> <summary输出路径>\n")
+        sys.stderr.write("usage: python -m butler_lib.workflow_runner <plan.json> <state_dir> <summary输出路径>\n")
         return 2
     plan_path, state_dir, out_path = Path(argv[0]), Path(argv[1]), Path(argv[2])
     try:

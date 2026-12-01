@@ -76,7 +76,7 @@ try {
     $watchdogFired = $false
     $lastEventAt = Get-Date
     $receiptFile = Join-Path $directory 'receipt.json'
-    # receipt 是 routes.execute 在 chain 之前写的合法终态回执；正常 run 的
+    # receipt 是执行入口在 chain 之前写的合法终态回执；正常 run 的
     # chain 通常紧随其后。给它 5 秒稳定窗，避免在正常“回执已写、验收/chain
     # 尚未落盘”的间隙提前唤醒；超过稳定窗仍无 chain 才发 partial 完成事件。
     # completed 的 partial 只提醒、不退出（chain/验收可能仍在跑，watcher 必须

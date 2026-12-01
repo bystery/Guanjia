@@ -13,7 +13,6 @@ import hashlib
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from .account_login import report_failure
 from .backend_runtime import redact
@@ -53,9 +52,8 @@ def run(executable: str, home: str) -> None:
     session = None
     login_id = None
     completed: dict | None = None
-    exit_code = 1
     try:
-        session = server._Session(server.spawn(executable, account_home, account_home))
+        session = server.AppServerSession(server.spawn(executable, account_home, account_home))
         session.call("initialize", {"clientInfo": server.CLIENT_INFO,
                                     "capabilities": {"experimentalApi": True}},
                      deadline=time.monotonic() + PROBE_TIMEOUT_S)
@@ -101,7 +99,6 @@ def run(executable: str, home: str) -> None:
         probe = server.probe_static(executable, account_home)
         if probe.get("status") == "authenticated" and isinstance(probe.get("email"), str) \
                 and probe["email"].strip():
-            exit_code = 0
             sys.exit(0)
         report_failure("identity_unverified")
         sys.exit(1)

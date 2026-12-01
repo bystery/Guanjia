@@ -30,7 +30,7 @@ for _env_key in ("GUANJIA_RUNTIME_ROOT", "ZCODE_PLUGIN_ROOT"):
 from runtime.mcp import mcp_server  # noqa: E402
 from runtime.mcp import mcp_tools_dispatch  # noqa: E402
 from butler_lib import (browser_profile, dispatch_contract as contract,  # noqa: E402
-                        dispatch_queue, executor_contract, mcp_dispatch_runner,
+                        dispatch_queue, executor_contract, dispatch_runner,
                         recipes, runs_gc, session_gc)
 from butler_lib.backends import REGISTRY, get_backend  # noqa: E402
 
@@ -120,6 +120,65 @@ class _Harness(unittest.TestCase):
         return json.loads(path.read_text(encoding="utf-8"))
 
 
+class WebDispatchTests(_Harness):
+    def test_reply_only_backend_dispatches_through_worker(self):
+        from butler_lib.web_browser import transport
+
+        calls = []
+        goal = "Reply with smoke-ok."
+        owner = "web-test"
+        with (
+            mock.patch.object(mcp_server._context, "spawn_runner_detached", self._fake_spawn(calls)),
+            mock.patch.object(transport, "_http", return_value=b'{"Protocol-Version":"1.3"}'),
+            mock.patch.object(recipes, "dispatch", return_value={
+                "accepted": True, "dispatchState": contract.COMPLETED, "reply": "smoke-ok",
+            }) as send,
+        ):
+            self.addCleanup(transport.clear_ready_cache)
+            for backend in ("deepseek_web", "gemini_web"):
+                with self.subTest(backend=backend):
+                    transport.clear_ready_cache()
+                    result = mcp_server._TOOL_HANDLERS["guanjia_dispatch"]({
+                        "backend": backend, "cwd": str(self.project), "goal": goal,
+                        "ownerSessionId": owner, "acceptance": [{"type": "reply_non_empty"}],
+                    })
+                    self.assertEqual(result["status"], "submitted", result)
+                    chain = self._chain(result["runId"])
+                    self.assertTrue(chain["accepted"], chain)
+                    self.assertEqual(chain["receipt"]["backend"], backend)
+                    self.assertEqual(send.call_args.args[:2], (backend, goal))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(send.call_count, 2)
+
+    def test_result_reconciles_unknown_from_terminal_web_journal(self):
+        from butler_lib import orders
+        from butler_lib.storage import write_json
+        from butler_lib.web_browser.identity import sha256_text
+        from butler_lib.web_browser.journal import SendJournal
+
+        backend = "deepseek_web"
+        goal = "Reply with smoke-ok."
+        order = orders.build_order(backend, goal, self.project)
+        run_dir = Path(os.environ["GUANJIA_RUNS_ROOT"]) / order["runId"]
+        write_json(run_dir / "order.json", order)
+        write_json(run_dir / "receipt.json", {
+            "backend": backend, "accepted": False, "dispatchState": contract.UNKNOWN,
+        })
+        journal = SendJournal.create(
+            run_dir / "browser" / "journal.json", request_id=order["requestId"],
+            turn_id=order["turnId"], site="deepseek", prompt_sha256=sha256_text(goal),
+            prompt_length=len(goal),
+        )
+        journal.transition("submitting")
+        journal.transition("failed", lastError="E_SITE_FAILED")
+        result = mcp_server._TOOL_HANDLERS["guanjia_result"]({"runId": order["runId"]})
+        self.assertEqual(result["status"], "failed", result)
+        chain = self._chain(order["runId"])
+        self.assertTrue(chain["recovered"])
+        self.assertEqual(chain["receipt"]["error_code"], "E_SITE_FAILED")
+        self.assertEqual(SendJournal.load(journal.path).state, "failed")
+
+
 class FailoverChainTests(_Harness):
     def test_plain_queue_order_fails_over_across_scaffolds(self):
         """普通队列订单（managedSession=True）模型 1/2 全不可用后必须跨脚手架转派到 B。
@@ -143,7 +202,7 @@ class FailoverChainTests(_Harness):
                     "account": account, "projectPath": str(cwd),
                     "native_session_id": "native-" + account}
 
-        original_models = mcp_dispatch_runner._ordered_models
+        original_models = dispatch_runner._ordered_models
 
         def ordered_models(backend, adapter, policy_module):
             if backend == scaffold_a:
@@ -153,7 +212,7 @@ class FailoverChainTests(_Harness):
         calls = []
         with ExitStack() as stack:
             self._patch_external(stack, dispatch_impl)
-            stack.enter_context(mock.patch.object(mcp_dispatch_runner, "_ordered_models",
+            stack.enter_context(mock.patch.object(dispatch_runner, "_ordered_models",
                                                   side_effect=ordered_models))
             stack.enter_context(mock.patch.object(mcp_server._context, "spawn_runner_detached",
                                                   side_effect=self._fake_spawn(calls)))

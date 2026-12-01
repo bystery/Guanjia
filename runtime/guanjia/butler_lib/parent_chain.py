@@ -4,7 +4,7 @@
 外部执行者自己派原生子智能体时，管家以真实父子回执链验收，不能只在提示词里
 声称"派过"：
 - order.json 支持可选 parentRunId（本 run 归属的父 run）/ children（本 run 的
-  子 runId 清单）字段；chain-result.json 继承 parentRunId（routes.execute）。
+  子 runId 清单）字段；chain-result.json 继承 parentRunId（execution.execute）。
 - 子 run 派工时校验 parentRunId：父订单必须真实存在，cwd（resolved）与
   ownerSessionId 必须与子订单一致，防伪造归属。错误码：
   E_BAD_PARENT_RUN_ID / E_PARENT_RUN_NOT_FOUND / E_PARENT_CWD_MISMATCH /

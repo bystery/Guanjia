@@ -1,7 +1,6 @@
 """Serve the picker on loopback for hosts that only expose text tools."""
 from __future__ import annotations
 
-import dataclasses
 import json
 import secrets
 import traceback
@@ -11,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 
-from . import executor_contract, panel_assets
+from . import panel_assets
 from .runtime_config import panel_port, panel_url
 
 
@@ -26,102 +25,6 @@ def _panel_healthy(port: int) -> bool:
     except (OSError, http_client.HTTPException):
         return False
     return PANEL_MARKER in body
-
-
-def _quota_summary(quota: object) -> str:
-    """把只读查询到的余额台账压成一行摘要（ProbeOutcome.quota_summary）。"""
-    if not isinstance(quota, dict):
-        return "余额未查询"
-    status = quota.get("status")
-    if status == "authentication_required":
-        return "登录已失效"
-    if status != "observed":
-        return "余额未知"
-    for key in ("remainingCredits", "remainingQuota"):
-        if quota.get(key) is not None:
-            return f"{quota[key]} 剩余额度"
-    for bucket in quota.get("planBuckets") or []:
-        if isinstance(bucket, dict) and bucket.get("remaining") is not None:
-            return f"{bucket.get('label') or 'Coding Plan'} {bucket['remaining']} {bucket.get('unit') or ''}".strip()
-    for bucket in quota.get("creditBuckets") or []:
-        if isinstance(bucket, dict) and bucket.get("remainingCredits") is not None:
-            return f"{bucket.get('label') or '积分'} {bucket['remainingCredits']}"
-    for limit in quota.get("limits") or []:
-        if isinstance(limit, dict) and limit.get("remainingPercent") is not None:
-            return f"{limit.get('label') or '额度'} {limit['remainingPercent']}%"
-    return "余额未知"
-
-
-def queue_probe_payload(settings_action, values: dict) -> dict:
-    """只读探测：复用面板 settings 动作取登录态/余额快照，产出 ProbeOutcome 字典。
-
-    只读语义不触碰队列；settings_action 为 None 时如实报错（面板未提供只读链路）。
-    """
-    backend, account = values.get("backend"), values.get("account")
-    if not isinstance(backend, str) or not backend or not isinstance(account, str) or not account:
-        raise ValueError("请提供有效的执行者与账号")
-    if settings_action is None:
-        raise ValueError("当前面板不支持只读测试")
-    result = settings_action({"backend": backend, "quotaAccount": account})
-    if not isinstance(result, dict):
-        raise ValueError("只读测试未返回有效结果")
-    rows = result.get("accounts")
-    row = next((item for item in (rows or []) if isinstance(item, dict)
-                and item.get("account") == account), None)
-    login = str(row.get("loginStatus") or "") if row else ""
-    connected = login in ("observed", "previously_used", "browser_confirmed") or (
-        row is not None and row.get("authenticated") is True)
-    summary = _quota_summary(row.get("quota") if row else None)
-    preferences = result.get("settings")
-    allowed = preferences.get("allowedModels") if isinstance(preferences, dict) else None
-    models = tuple(allowed) if isinstance(allowed, list) else ()
-    info = ""
-    if row is not None:
-        # 一行字符串，且同时带上账号与登录态；压平空白避免换行破坏单行约束。
-        info = " ".join(" ".join(f"{key}={row.get(key)}".split())
-                        for key in ("account", "loginStatus"))
-    reason = None if connected else (summary if summary != "余额未查询" else "登录状态未核实")
-    outcome = executor_contract.ProbeOutcome(
-        connected=connected, account_info=info, quota_summary=summary,
-        models=models, reason=reason)
-    payload = dataclasses.asdict(outcome)
-    # asdict 保留 tuple 类型；对外契约（与旧实现一致）要求 models 为 list。
-    payload["models"] = list(payload["models"])
-    return payload
-
-
-def queue_actions(settings_action) -> dict:
-    """面板队列动作单一来源：snapshot/set_config/reset_account/probe_test。"""
-    from butler_lib import dispatch_queue as queue
-
-    def snapshot(_values: dict) -> dict:
-        return queue.snapshot()
-
-    def set_config(values: dict) -> dict:
-        patch = values.get("patch")
-        if not isinstance(patch, dict):
-            raise ValueError("patch 必须是 JSON object")
-        return queue.set_config(patch)
-
-    def reset_account(values: dict) -> dict:
-        backend, account = values.get("backend"), values.get("account")
-        if not isinstance(backend, str) or not backend or not isinstance(account, str) or not account:
-            raise ValueError("请提供有效的执行者与账号")
-        return queue.reset_account(backend, account)
-
-    def probe_test(values: dict) -> dict:
-        return queue_probe_payload(settings_action, values)
-
-    return {
-        "queue-snapshot": snapshot,
-        "queue-set-config": set_config,
-        "queue-reset-account": reset_account,
-        "queue-test": probe_test,
-    }
-
-
-def _queue_actions(base_actions: dict) -> dict:
-    return queue_actions(base_actions.get("settings") if isinstance(base_actions, dict) else None)
 
 
 class _PanelServer(ThreadingHTTPServer):
@@ -150,7 +53,7 @@ class LocalPicker:
     def __init__(self, page: Path | None, actions: dict, port: int | None = None):
         key = secrets.token_urlsafe(32)
         self.key = key
-        self.actions = {**actions, **_queue_actions(actions)}
+        self.actions = dict(actions)
         self_actions = self.actions  # 供嵌套 Handler 闭包读取合并后的动作表（含队列 API）
         key_bytes = key.encode("ascii")
         document = None

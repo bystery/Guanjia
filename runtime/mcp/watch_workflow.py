@@ -22,13 +22,8 @@ POLL_SECONDS = 2.0
 
 
 def _runner_alive(meta_path: Path):
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(meta, dict) or type(meta.get("pid")) is not int:
-        return None
-    return process_identity.is_alive(meta["pid"], meta.get("createTime"))
+    pid, created = process_identity.read_runner_identity(meta_path)
+    return process_identity.is_alive(pid, created) if pid is not None else None
 
 
 def main(state_dir: str) -> int:

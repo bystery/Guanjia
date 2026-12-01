@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import subprocess
 import time
@@ -11,11 +10,10 @@ from pathlib import Path
 from . import managed_cli
 from .backend_runtime import (DRIVERS_DIR, NODE, NO_WINDOW, driver_result_receipt,
                               parse_driver_output, redact, same_path, timeout_receipt)
-from .storage import write_json
-from .workbuddy_session import _end_process
+from .storage import read_native_reply, write_json
+from .process_identity import end_process
 
 _RUN_ID = re.compile(r"w-butler-[a-f0-9]{32}")
-NATIVE_REPLY_FILENAME = "native-reply.txt"
 
 _REFUSALS = {
     "E_MANAGED_RUN_NOT_FOUND": "续聊订单缺少可核验的上一轮 runId（managedPreviousRunId），拒绝续聊",
@@ -24,22 +22,10 @@ _REFUSALS = {
 }
 
 
-def _read_native_reply(run_dir: Path) -> str:
-    """累计流式文本（native-reply.txt）：缺失/不可读/非 UTF-8 按无文本处理，绝不抛错。"""
-    try:
-        raw = (Path(run_dir) / NATIVE_REPLY_FILENAME).read_bytes()
-    except OSError:
-        return ""
-    try:
-        return raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return ""
-
-
 def attach_partial_receipt(run_dir: Path, receipt: dict) -> dict:
     """取消/本地超时回执补流式文本：这两个分支会丢弃驱动产物，没有 stream
     兜底主控就会误判“外部没干活”。只改回复字段，accepted/dispatchState 原样。"""
-    text = _read_native_reply(run_dir)
+    text = read_native_reply(run_dir)
     if not text:
         return receipt
     existing = receipt.get("reply")
@@ -130,12 +116,12 @@ def _spawn_driver(driver: str, cfg_path: Path, cfg: dict, run_dir: Path, timeout
                 cancel_at = now
                 break
     if timed_out or cancel_at is not None:
-        local_stop = _end_process(proc)
+        local_stop = end_process(proc)
     if timed_out or cancel_at is not None:
         try:
             out, err = proc.communicate(timeout=10)
         except (OSError, subprocess.TimeoutExpired):
-            _end_process(proc)
+            end_process(proc)
     out_s = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out or "")
     err_s = err.decode("utf-8", "replace") if isinstance(err, bytes) else str(err or "")
     elapsed = int((time.monotonic() - started) * 1000)

@@ -3,7 +3,7 @@
 
 工具：guanjia_workflow / guanjia_workflow_resume。
 内聚职责：plan 校验与路径改写、workflow 定位索引（指针表，非账本）、
-分离启动 mcp_workflow_runner、续跑前的状态/路径再校验（信任边界）。
+分离启动 workflow_runner、续跑前的状态/路径再校验（信任边界）。
 编排状态源仍是各 stateDir 的 orchestrator-state.json（butler_lib.orchestrator）。
 
 """
@@ -15,48 +15,15 @@ import time
 import uuid
 from pathlib import Path
 
-from butler_lib import dag, orders, session_access
+from butler_lib import dag, orders, session_access, workflow_index
 from butler_lib.backends import backend_name, get_backend
 from butler_lib.dag import Dag, normalize_plan
 from butler_lib.dispatch_queue import DIRECT_WEB_BACKENDS as _WEB_DIRECT_BACKENDS
 from butler_lib.path_security import anchor_path, realpath as _realpath, within as _within
-from butler_lib.storage import STATE_FILENAME, file_lock, write_json
+from butler_lib.storage import STATE_FILENAME
 from butler_lib.tool_errors import ToolError as _ToolError
 
 from .mcp_context import McpContext, check_session_access, require
-
-WORKFLOW_INDEX_NAME = ".butler-workflow-index.json"
-WORKFLOW_INDEX_SCHEMA = "butler-workflow-index/1"
-WORKFLOW_INDEX_MAX = 20
-
-
-def _workflow_index_read(cwd) -> list | None:
-    """读 cwd 的 workflow 定位索引（最新在前）；不存在/损坏 → None（调用方如实
-    省略或拒绝，不推测）。"""
-    idx = Path(cwd) / WORKFLOW_INDEX_NAME
-    if not idx.is_file():
-        return None
-    try:
-        raw = json.loads(idx.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if isinstance(raw, dict) and isinstance(raw.get("workflows"), list):
-        return [e for e in raw["workflows"] if isinstance(e, dict)]
-    return None
-
-
-def _workflow_index_add(cwd, entry: dict) -> None:
-    """把 workflow 定位指针原子合并进 cwd 索引（.tmp + os.replace，
-    仿 runner 的 write_summary；最新在前，上限 WORKFLOW_INDEX_MAX 条；同
-    workflowId 去重）。不承载编排状态——只是状态目录查找表。"""
-    idx = Path(cwd) / WORKFLOW_INDEX_NAME
-    with file_lock(idx.with_suffix(".lock")):
-        items = _workflow_index_read(cwd) or []
-        items = [e for e in items if e.get("workflowId") != entry.get("workflowId")]
-        items.insert(0, entry)
-        write_json(idx, {"schema": WORKFLOW_INDEX_SCHEMA,
-                                "workflows": items[:WORKFLOW_INDEX_MAX]})
-
 
 def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
     """workflow plan 预处理（纯函数，可离线测试）：
@@ -107,7 +74,7 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
             return {"ok": False, "error": "E_BAD_MANAGED_MODE", "detail": t.get("id")}
         if backend is None:
           # 队列任务：执行者未定——validate_options/适配器能力校验移交 runner 出槽
-          # 后（routes.execute 复核全量契约）；backend 键从任务中移除，runner 以
+          # 后（execution.execute 复核全量契约）；backend 键从任务中移除，runner 以
           # "无 backend" 识别队列订单（交付闸照常适用，统一队列只调度 CLI）。
             t.pop("backend", None)
         else:
@@ -155,7 +122,7 @@ def _expected_deliverables_violations(plan: dict) -> list[str]:
     backend 键，按 CLI 执行者对待——统一队列只调度 CLI 脚手架，交付闸照常适用；
     显式 CLI 执行者已由 E_BACKEND_QUEUE_HINT 前置拒绝，此处不重复判定）。
     返回违规任务 id 列表（空 = 通过）。"""
-    from butler_lib.mcp_workflow_runner import task_missing_deliverable
+    from butler_lib.workflow_runner import task_missing_deliverable
     violations = []
     for t in plan["tasks"]:
         backend = t.get("backend")
@@ -220,8 +187,8 @@ def _workflow_cwd_guard(ctx: McpContext, cwd_raw: str) -> tuple[list, dict | Non
 def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     """多任务工作流（异步立即返回）：校验允许根（真实路径）→ plan 落盘
     cwd/.butler-workflow-<ts>-<uuid6>/plan.json → 分离启动
-    butler_lib.mcp_workflow_runner（runner 内构造 butler_lib.orchestrator.
-    Orchestrator 串行 run()；executor 每任务组订单调 routes.execute——权限门/
+    butler_lib.workflow_runner（runner 内构造 butler_lib.orchestrator.
+    Orchestrator 串行 run()；executor 每任务组订单调 execution.execute——权限门/
     费用门/契约闸/重复派工闸全部继承）→ 立即返回 workflowId，并把定位指针原子
     合并进 cwd 的 workflow 索引（新窗口续跑入口用）。编排状态 =
     <stateDir>/orchestrator-state.json（状态源唯一），用 guanjia_status(cwd=
@@ -260,7 +227,7 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     if dag_errors:
         return {"accepted": False, "error": "E_BAD_PLAN",
                 "detail": "任务依赖非法: " + "; ".join(dag_errors), "isError": True}
-    from butler_lib.mcp_workflow_runner import (workflow_dependency_warnings,
+    from butler_lib.workflow_runner import (workflow_dependency_warnings,
                                                 workflow_parallelism)
     try:
         workflow_parallelism(plan)
@@ -321,7 +288,7 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
          str(state_dir), str(summary_path)], log_path)
 
   # 提交成功后把定位指针原子合并进 cwd 索引（新窗口续跑入口的查找表）
-    _workflow_index_add(cwd, {
+    workflow_index.add(cwd, {
         "workflowId": state_dir.name,
         "stateDir": str(state_dir),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
@@ -347,7 +314,7 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
     """新窗口续跑最薄入口（复用现有编排器，不建第二套账本）：从 cwd 的
     workflow 定位索引定位 stateDir（workflowId 缺省取最新一条），校验
     <stateDir>/orchestrator-state.json 存在且含 plan 后，分离启动
-    butler_lib.mcp_workflow_runner --resume（同款 DETACHED+BREAKAWAY）。证据门控
+    butler_lib.workflow_runner --resume（同款 DETACHED+BREAKAWAY）。证据门控
     （receipt 补账/冻结判定/在途不重派）由 orchestrator.resume() 现有逻辑继承——
     本工具只做定位与校验，无索引/无状态文件一律如实拒绝，绝不伪造续跑成功。"""
     cwd_raw = str(require(args, "cwd"))
@@ -359,11 +326,10 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
         return {"accepted": False, "error": "E_CWD_MISSING",
                 "detail": "cwd 不是存在的目录（与派工口径同一错误码，见 SKILL 自检清单）",
                 "isError": True}
-    items = _workflow_index_read(cwd)
+    items = workflow_index.read(cwd)
     if items is None:
         return {"accepted": False, "error": "E_NO_WORKFLOW_INDEX",
-                "detail": "cwd 下无 workflow 定位索引（%s）：本工具只续跑由 "
-                          "guanjia_workflow 提交过的 workflow" % (cwd / WORKFLOW_INDEX_NAME),
+                "detail": f"SQLite 中没有项目 {cwd} 的工作流索引，请先用 guanjia_workflow 提交工作流。",
                 "isError": True}
     scope = ctx.session_scope(args)
     items = ctx.visible_workflows(cwd, items, scope)

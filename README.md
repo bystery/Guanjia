@@ -1,5 +1,7 @@
 # Guanjia（管家）v1.1 — 本地多执行者派工调度插件
 
+[English](README.en.md) · [安全说明](SECURITY.md)
+
 把编码、排查、调研类任务从主对话派发给本机已登录的官方 CLI 脚手架或网页 AI；
 主对话只见 `runId` 与最终结果，不背中间过程的上下文。
 
@@ -19,10 +21,9 @@
 
 - 派发的任务以你本机已登录账号身份，在项目目录里真实读写、跑命令；默认权限档
   full（等价 CLI 跳过确认模式），产物直接写进项目目录。
-- 多任务并发自动创建 `workcopies` 工作副本隔离写冲突——这是目录级复制，
-  **不是操作系统沙箱**，不限制执行者的进程、网络或文件系统访问。
-- 建议只对常规开发项目目录使用；含敏感凭据目录请自行评估（工作副本复制会跳过
-  `.env`、`*.pem`、`*.key` 等常见凭据文件，但这是减少暴露面，不是访问控制）。
+- 并发工作流需要隔离同一项目时，优先使用 Git worktree。非 Git 项目或无法创建
+  worktree 时使用过滤后的目录副本，跳过 `.env`、`*.pem`、`*.key` 等常见凭据。
+  执行者仍拥有当前用户权限，详情见 [安全说明](SECURITY.md)。
 
 ## 环境要求
 
@@ -40,23 +41,28 @@
 
 ### 其他标准 MCP 宿主
 
-将以下 stdio 配置加入宿主的 MCP 设置，并替换启动脚本为实际绝对路径。
+下载或克隆本仓库。运行 `python -X utf8 bin/launch_mcp.py --probe` 查看启动路径，
+再将以下 stdio 配置加入宿主的 MCP 设置，将 `C:/plugins/guanjia` 换成本机路径。
+该配置使用通用 MCP 启动命令，适用于支持 stdio 的客户端。
 
 ~~~json
 {
   "mcpServers": {
     "guanjia": {
       "command": "python",
-      "args": ["-X", "utf8", "C:/plugins/guanjia/bin/launch_mcp.py"],
-      "env": { "GUANJIA_HOST": "auto" }
+      "args": ["-X", "utf8", "C:/plugins/guanjia/bin/launch_mcp.py"]
     }
   }
 }
 ~~~
 
+也可以运行 `python -m pip install .` 后用 `guanjia-mcp` 作为 stdio 命令，
+用 `guanjia-panel` 单独启动面板。
+
 ## 面板与并发配置
 
-- 固定地址 `http://127.0.0.1:18765/`；账号、模型、并发上限都在这里配置。
+- 默认地址为 `http://127.0.0.1:18765/`。可通过 `GUANJIA_PICKER_PORT` 覆盖。
+- 端口被其他服务占用时，MCP 会输出提示并继续服务。加 `--no-panel` 可跳过启动时的面板监听。
 - 全局最大并发 MAX：**≥1 的整数、无上限**，默认 10；单账号并发 X 默认 2。
 - 新架构无防风控开关、无入队探针。
 
@@ -94,15 +100,19 @@
 bin/                    宿主钩子与 MCP 启动入口
 hooks/                  钩子声明
 skills/                 委托策略与工具使用说明
-runtime/guanjia/        routes.py 执行入口、butler_lib 调度与 SQLite 状态
+runtime/guanjia/        butler_lib 脚手架就绪态、派工与 SQLite 状态
   drivers/              调用本机执行者的 Node.js 入口
   bridges/              管家自维护的协议桥接脚本
 runtime/mcp/            MCP 工具实现与模块化工控面板（panel/）
 ```
 
-`runtime/node/` 与 `runtime/python/` 是发布包可选注入的随包运行时；直接从 Git 源码运行或开发时，`.mcp.json` 与 `hooks/hooks.json` 默认直接使用本机 `python`（Python 3.11+）与 `node`（Node.js 18+），无需手动修改配置文件。
+`runtime/node/` 与 `runtime/python/` 可由发布包注入。从源码运行需要本机
+Python 3.11+ 和 Node.js 18+。`.mcp.json` 与 `hooks/hooks.json` 供 Qoder 插件宿主读取。
 
-状态数据统一存放在 `~/.qoder-cn/guanjia/guanjia.db`（SQLite WAL 模式），首次运行会自动无损迁移旧版 `account-pools.json`、`queue-state.json`、`executor-policy.json` 等 JSON 配置。
+Qoder 插件和独立 MCP 默认使用 `~/.guanjia`。如果该目录不存在或为空，而
+`~/.qoder-cn/guanjia` 有数据，则继续读取旧目录。可用 `GUANJIA_DATA_DIR`
+显式选择数据目录。SQLite 会导入所选目录的旧版 JSON 配置。运行目录默认是
+数据目录下的 `runs`，可用 `GUANJIA_RUNS_ROOT` 单独指定。
 
 ## 从源码开发与运行测试
 

@@ -121,3 +121,17 @@ def read_journal(runs_root: Path) -> list:
         if isinstance(entry, dict):
             entries.append(entry)
     return entries
+
+
+NATIVE_REPLY_FILENAME = "native-reply.txt"
+
+
+def read_native_reply(run_dir: Path) -> str:
+    try:
+        raw = (Path(run_dir) / NATIVE_REPLY_FILENAME).read_bytes()
+    except OSError:
+        return ""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return ""

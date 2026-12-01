@@ -23,7 +23,7 @@ from butler_lib import (  # noqa: E402
     dispatch_contract as contract,
     dispatch_queue,
     executor_policy,
-    mcp_dispatch_runner,
+    dispatch_runner,
     session_access,
 )
 
@@ -238,11 +238,11 @@ class QueueAndRotationTests(unittest.TestCase):
         order = {"runId": "run-flow", "backend": backend, "account": account, "cwd": str(self.tmp)}
 
         with self._isolated_pool({backend: [{"account": account, "enabled": True}]}), \
-                mock.patch.object(mcp_dispatch_runner, "_pool_entry", return_value={"account": account, "enabled": True}), \
+                mock.patch.object(dispatch_runner, "_pool_entry", return_value={"account": account, "enabled": True}), \
                 mock.patch.object(dispatch_queue, "repick_slot") as repick, \
-                mock.patch.object(mcp_dispatch_runner, "_dispatch_once", side_effect=list(receipts)) as dispatch, \
+                mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=list(receipts)) as dispatch, \
                 mock.patch.object(executor_policy, "read", return_value=policy):
-            result = mcp_dispatch_runner.orchestrate_order(order, run_dir, "do task")
+            result = dispatch_runner.orchestrate_order(order, run_dir, "do task")
 
         self.assertTrue(result["accepted"])
         self.assertEqual(dispatch.call_count, 2)
@@ -264,10 +264,10 @@ class QueueAndRotationTests(unittest.TestCase):
         order = {"runId": "run-switch", "backend": backend, "cwd": str(self.tmp)}
 
         with self._isolated_pool(entries), \
-                mock.patch.object(mcp_dispatch_runner, "_pool_entry", side_effect=lambda _b, a: {"account": a, "enabled": True}), \
-                mock.patch.object(mcp_dispatch_runner, "_dispatch_once", side_effect=list(receipts)), \
+                mock.patch.object(dispatch_runner, "_pool_entry", side_effect=lambda _b, a: {"account": a, "enabled": True}), \
+                mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=list(receipts)), \
                 mock.patch.object(executor_policy, "read", return_value={}):
-            result = mcp_dispatch_runner.orchestrate_order(order, run_dir, "do task")
+            result = dispatch_runner.orchestrate_order(order, run_dir, "do task")
 
         self.assertTrue(result["accepted"])
         self.assertEqual(result["attempts"][0]["account"], account_a)
@@ -335,7 +335,7 @@ class QueueAndRotationTests(unittest.TestCase):
         import threading
         import uuid
 
-        import routes
+        from butler_lib import execution
         from butler_lib import accounts, backend_runtime, catalog, recipes
         from butler_lib.backends import REGISTRY, get_backend
 
@@ -376,7 +376,7 @@ class QueueAndRotationTests(unittest.TestCase):
             "cwd": str(project_dir),
             "promptFile": str(prompt_file),
             "goal": "证明 X=1 首轮不自锁",
-            # 刻意不带 backend：由队列出槽时补齐，再交给 routes.execute。
+            # 刻意不带 backend：由队列出槽时补齐，再交给 execution.execute。
         }
         run_dir = runs_root / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -389,7 +389,7 @@ class QueueAndRotationTests(unittest.TestCase):
         def _drive():
             try:
                 chain_box["chain"] = dispatch_queue.run_queued(
-                    order, run_dir, routes.execute)
+                    order, run_dir, execution.execute)
             except BaseException as exc:  # 子线程异常带回主线程 Fail-Fast
                 thread_errors.append(exc)
 

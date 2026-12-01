@@ -9,10 +9,14 @@ cancelled run as terminal.  Missing creation-time evidence stays fail-closed
 """
 from __future__ import annotations
 
+import csv
 import ctypes
 import os
+import signal
 import subprocess
 from ctypes import wintypes
+
+from .fs_safety import read_json_dict
 
 
 def _windows_create_time(pid: int) -> int | None:
@@ -63,6 +67,33 @@ def create_time(pid: int) -> int | None:
         return None
 
 
+def system_pids() -> set[int] | None:
+    """Return a live PID snapshot, or None when the platform cannot enumerate it."""
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            return set(psutil.pids()) or None
+        except (psutil.Error, OSError):
+            return None
+    if os.name != "nt":
+        return None
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return {int(row[1]) for row in csv.reader(result.stdout.splitlines())
+            if len(row) >= 2 and row[1].isdigit()} or None
+
+
 def _os_alive(pid: int) -> bool:
     try:
         import psutil  # noqa: WPS433
@@ -81,20 +112,8 @@ def _os_alive(pid: int) -> bool:
             return False
         except OSError:
             return True
-    try:
-        result = subprocess.run(
-            ["tasklist", "/FI", "PID eq %d" % int(pid), "/NH"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
-    except Exception:
-        return True  # fail-closed
-    if result.returncode != 0:
-        return True
-    for line in (result.stdout or "").splitlines():
-        tokens = line.split()
-        if len(tokens) >= 2 and tokens[1] == str(int(pid)):
-            return True
-    return False
+    pids = system_pids()
+    return pids is None or pid in pids
 
 
 def is_alive(pid: int, expected_create_time: int | None = None) -> bool:
@@ -112,3 +131,40 @@ def is_alive(pid: int, expected_create_time: int | None = None) -> bool:
     if actual is None:
         return True
     return actual == expected_create_time
+
+
+def read_runner_identity(path) -> tuple[int | None, int | None]:
+    meta = read_json_dict(path)
+
+    def number(key: str) -> int | None:
+        value = meta.get(key)
+        if type(value) is int or (isinstance(value, str) and value.isdecimal()):
+            parsed = int(value)
+            return parsed if parsed > 0 else None
+        return None
+
+    return number("pid"), number("createTime")
+
+
+def end_process(child) -> str:
+    if child.poll() is not None:
+        return "exited"
+    method = "process"
+    if os.name == "nt":
+        try:
+            outcome = subprocess.run(["taskkill.exe", "/PID", str(child.pid), "/T", "/F"],
+                                     capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+            if outcome.returncode == 0:
+                method = "process_tree"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+            method = "process_group"
+        except ProcessLookupError:
+            pass
+    if child.poll() is None:
+        child.kill()
+    child.wait(timeout=5)
+    return method

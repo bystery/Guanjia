@@ -33,7 +33,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 ROOT = Path(__file__).resolve().parent.parent
-DRIVERS_DIR = ROOT / "drivers"
+DRIVERS_DIR = ROOT / "drivers" if (ROOT / "drivers").is_dir() else ROOT / "runtime" / "guanjia" / "drivers"
 NODE = InstallPath("GUANJIA_NODE", os.environ.get("GUANJIA_BUNDLED_NODE")
                    or command_on_path("node") or "node",
                    windows_install_candidates("nodejs", "node.exe"), ("node",))

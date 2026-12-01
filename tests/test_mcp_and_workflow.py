@@ -58,11 +58,11 @@ class McpAndWorkflowTests(unittest.TestCase):
         (cls._base / "native-accounts" / "zcode" / "offline").mkdir(parents=True, exist_ok=True)
 
         global mcp_server, mcp_tools_dispatch, mcp_tools_query
-        global mcp_workflow_runner, dispatch_queue
+        global workflow_runner, dispatch_queue
         from runtime.mcp import mcp_server
         from runtime.mcp import mcp_tools_dispatch
         from runtime.mcp import mcp_tools_query
-        from butler_lib import dispatch_queue, mcp_workflow_runner
+        from butler_lib import dispatch_queue, workflow_runner
 
     @classmethod
     def tearDownClass(cls):
@@ -144,12 +144,12 @@ class McpAndWorkflowTests(unittest.TestCase):
             {"id": "t1", "backend": None, "goal": "g1"},
             {"id": "t2", "backend": None, "goal": "g2"},
         ]}
-        groups = mcp_workflow_runner._isolation_groups(plan)
+        groups = workflow_runner._isolation_groups(plan)
         self.assertIn(str(self._base.resolve()), groups)
         self.assertEqual({task["id"] for task in groups[str(self._base.resolve())]},
                          {"t1", "t2"})
 
-        ignored = mcp_workflow_runner._wc_ignore(str(self._base),
+        ignored = workflow_runner._wc_ignore(str(self._base),
                                                  ["runs", "workcopies", "a.py"])
         self.assertIn("runs", ignored)
         self.assertIn("workcopies", ignored)

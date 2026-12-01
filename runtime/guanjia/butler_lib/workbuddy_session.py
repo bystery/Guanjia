@@ -10,7 +10,6 @@ import json
 import os
 import queue
 import re
-import signal
 import subprocess
 import threading
 import time
@@ -18,6 +17,7 @@ from pathlib import Path
 
 from .backend_runtime import NO_WINDOW, redact, same_path
 from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED, model_config_fact
+from .process_identity import end_process
 from .storage import write_json
 from .workbuddy_account import identity, token_from_config
 from . import workbuddy_context
@@ -79,30 +79,6 @@ def record_steer_forwarded(run_dir: Path, seq: int, native: str | None) -> dict:
         "seq": seq, "steerId": f"steer-{seq}", "phase": "forwarded",
         "nativeSessionId": native, "injectedAs": "user_message"})
     return receipt
-
-
-def _end_process(child) -> str:
-    if child.poll() is not None:
-        return "exited"
-    method = "process"
-    if os.name == "nt":
-        try:
-            outcome = subprocess.run(["taskkill.exe", "/PID", str(child.pid), "/T", "/F"],
-                                     capture_output=True, creationflags=NO_WINDOW, timeout=4)
-            if outcome.returncode == 0:
-                method = "process_tree"
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    else:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-            method = "process_group"
-        except ProcessLookupError:
-            pass
-    if child.poll() is None:
-        child.kill()
-    child.wait(timeout=5)
-    return method
 
 
 def _read_frames(stream, frames) -> None:
@@ -272,24 +248,9 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         except OSError:
             pass
 
-    try:
-        config.write_bytes(raw)
-        if (run_dir / "cancel-request.json").is_file():
-            return {"accepted": False, "dispatchState": "cancelled",
-                    "error_code": "E_CANCELLED_BEFORE_SEND"}
-        # CLI 会话鉴权优先读 CODEBUDDY_AUTH_TOKEN；不注入会回退到全局登录态，
-        # 可能串成最近登录的别的账号（d51f 恢复 3159 旧会话即此因）。
-        child = subprocess.Popen(args, cwd=cwd, env={**env, "CODEBUDDY_CONFIG_DIR": str(home),
-                                                   "ACC_PRODUCT_CONFIG_PATH": str(config),
-                                                   "CODEBUDDY_AUTH_TOKEN": token},
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 text=True, encoding="utf-8", errors="replace",
-                                 creationflags=NO_WINDOW, start_new_session=os.name != "nt")
-        threading.Thread(target=_read_frames, args=(child.stdout, frames), daemon=True).start()
-        state = "unknown"
-        send({"type": "user", "message": {"role": "user", "content": prompt},
-              "parent_tool_use_id": None, "session_id": resume or ""})
-        state = "running"
+    def _drive_messages() -> None:
+        nonlocal init, result, native, active, seen_model, last_report, steer_seq, error
+        nonlocal cancel_at, cancel_ack, cancel_ack_subtype, cancel_result_subtype
   # None=完成驱动：只由 result 终态事件/进程退出/用户停止收尾，不设任务截止。
         while timeout_s is None or time.monotonic() - started < timeout_s:
             now = time.monotonic()
@@ -363,6 +324,147 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                 if cancel_at:
                     cancel_result_subtype = event.get("subtype")
                 break
+
+    def _archive_turn() -> dict:
+        nonlocal result, state, error
+        result = result or {}
+        project = init.get("cwd")
+        result_reply = result.get("result")
+        result_reply = result_reply if isinstance(result_reply, str) and result_reply.strip() else ""
+        stream_text = stream.text()
+        has_result = bool(result)
+        same_project = isinstance(project, str) and same_path(project, cwd)
+        verified = bool(native and (not resume or resume == native)
+                        and native == result.get("session_id") and same_project)
+      # 三事实分离：执行完成只认原生终态证据；模型/权限符合性单独报 config，
+      # 不用 seen_model == model 原始字符串相等否定已完成（hy4free≡hy4-free 归一比对）。
+      # success 终态自带空正文但过程有文本时仍算完成：回复由流式累计兜底。
+        accepted = bool(verified and result.get("subtype") == "success" and result.get("is_error") is not True
+                        and (result_reply or stream_text))
+        config_fact = model_config_fact(model, seen_model)
+        observed_mode = init.get("permissionMode")
+        if observed_mode is None:
+            perm_note, perm_status = "权限档未回读（init 缺失）", "unverified"
+        elif observed_mode != mode:
+            perm_note, perm_status = f"权限档不符合要求：请求 {mode}，回读 {observed_mode}", "mismatch"
+        else:
+            perm_note = None
+        if perm_note:
+            statuses = (config_fact["status"], perm_status)
+            merged = "mismatch" if "mismatch" in statuses else "unverified" if "unverified" in statuses else "match"
+            config_fact = {"status": merged, "detail": config_fact["detail"] + "；" + perm_note}
+      # 取消终态识别（原生停止回执）：
+      # - result subtype 明确表达取消（Cancelled/canceled/interrupted 等，大小写
+      #   不敏感），且 init 会话身份与项目一致；
+      # - 或 interrupt 被执行者受理（control_response success）后返回的非 success
+      #   终态 result——受理后的终态就是停止回执，不会是正常完成（success result
+      #   仍按 completed 处理，不猜成取消）。
+      # 拿不到上述证据（窗口内无 result / 无受理回执）→ 保持 unknown，不猜。
+        result_session = result.get("session_id")
+        session_ok = bool(native and same_project and result_session in (None, native))
+        stop_receipt = bool(cancel_at and cancel_ack and result.get("subtype")
+                            and result.get("subtype") != "success")
+        cancelled = bool(session_ok and (_cancel_terminal(result.get("subtype")) or stop_receipt))
+        state = "completed" if accepted else "cancelled" if cancelled else "unknown" if child else "not_sent"
+        if not accepted and not cancelled and error is None:
+            if not has_result and stream_text:
+      # 无原生终态但过程中已有产出：保留文本并明确"勿整单重派"，不许回执成空回复。
+                error = (f"原生终态未回执；已保留过程中文本 {len(stream_text)} 字"
+                         "（replySource=stream），可核对已有产物，勿整单重派")
+            else:
+                missing = []
+                if not verified:
+                    missing.append("原生会话身份或项目路径未核实")
+                if result.get("subtype") != "success" or result.get("is_error") is True:
+                    missing.append(f"原生终态非 success（subtype={result.get('subtype') or '缺失'}）")
+                elif not result_reply:
+                    missing.append("原生 success 终态但回复文本为空")
+                error = "；".join(missing) or None
+        if result_reply:
+            reply, reply_source, reply_complete, partial_reply = result_reply, "result", True, False
+        elif stream_text:
+            reply, reply_source, reply_complete, partial_reply = stream_text, "stream", False, True
+        else:
+            reply, reply_source, reply_complete, partial_reply = "", "none", False, False
+        receipt = {"accepted": accepted, "dispatchState": state, "native_session_id": native,
+                "projectPath": str(cwd.resolve()) if same_project else None,
+                "projectVerified": same_project,
+                "verification": {"project": "match" if same_project else
+                                 ("unverified" if not project else "mismatch")},
+                "reply": redact(reply),
+                "replySource": reply_source,
+                "replyComplete": reply_complete,
+                "partialReply": partial_reply,
+                "streamChars": len(stream_text),
+                "effectiveConfig": {"modelId": seen_model, "permissionMode": init.get("permissionMode")},
+                "usage": result.get("usage") or {}, "cancelForwarded": bool(cancel_at),
+                "cancelAcknowledged": bool(cancel_ack),
+                "cancelAckSubtype": cancel_ack_subtype,
+                "cancelResultSubtype": cancel_result_subtype,
+                "steerCount": steer_seq,
+                "localStopEvidence": local_stop if cancel_at else None,
+                "managedCredentialFingerprint": fingerprint,
+                "error_code": (None if accepted else "E_CANCELLED" if cancelled else
+                               "E_NATIVE_CANCEL_UNVERIFIED" if cancel_at else "E_NATIVE_RESULT_UNVERIFIED"),
+                "error": error}
+        if profile.get("contextWindow") is not None:
+            receipt["requestedContextWindow"] = profile["contextWindow"]
+        errors = result.get("errors_info")
+        errors = errors if isinstance(errors, list) else [errors] if isinstance(errors, dict) else []
+        structured = next((item for item in errors if isinstance(item, dict)
+                           and item.get("category") == "quota"), None)
+        if not accepted and not cancelled and structured:
+            rate_limited = structured.get("code") in (14003, "14003")
+            receipt.update(error_code=RATE_LIMITED if rate_limited else QUOTA_EXHAUSTED,
+                           quotaObserved=True,
+                           quotaKind="rate_limit" if rate_limited else "exhausted",
+                           providerErrorCode=structured.get("code"),
+                           error=redact(structured.get("message") or "执行者返回结构化额度拒绝"))
+            for key in ("retryAt", "retryAfterSeconds"):
+                if key in structured:
+                    receipt[key] = structured[key]
+      # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable），
+      # 不再用全局正则文本层改写自由文本；上游给出的 retryAt 已在上方原样透传。
+            if _model_scoped_only(structured):
+                receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
+                               modelScopedLimit=True)
+      # Only the provider's explicit refusal can establish that no work was accepted.
+            if result.get("requestAccepted") is False:
+                receipt["dispatchState"] = "not_sent"
+        state = receipt["dispatchState"]
+      # 非 success 且非取消的 result subtype 是已确认的原生失败终态，不是 unknown。
+        native_failed = bool(result.get("subtype") and result.get("subtype") != "success"
+                             and not _cancel_terminal(result.get("subtype")))
+        execution_status = ("completed" if accepted else "failed" if (cancelled or native_failed)
+                            else "not_sent" if state == "not_sent" else "unknown")
+        execution_detail = ("原生 result.subtype=success，完整回复已接收" if accepted and reply_complete
+                            else "原生 result.subtype=success，回复以流式累计文本兜底" if accepted
+                            else "原生取消终态已确认（用户停止），任务未完成" if cancelled
+                            else str(receipt.get("error") or receipt.get("error_code") or "执行终态未确认"))
+        receipt["facts"] = {"execution": {"status": execution_status, "detail": execution_detail},
+                            "config": config_fact}
+        report()
+        return receipt
+
+    try:
+        config.write_bytes(raw)
+        if (run_dir / "cancel-request.json").is_file():
+            return {"accepted": False, "dispatchState": "cancelled",
+                    "error_code": "E_CANCELLED_BEFORE_SEND"}
+        # CLI 会话鉴权优先读 CODEBUDDY_AUTH_TOKEN；不注入会回退到全局登录态，
+        # 可能串成最近登录的别的账号（d51f 恢复 3159 旧会话即此因）。
+        child = subprocess.Popen(args, cwd=cwd, env={**env, "CODEBUDDY_CONFIG_DIR": str(home),
+                                                   "ACC_PRODUCT_CONFIG_PATH": str(config),
+                                                   "CODEBUDDY_AUTH_TOKEN": token},
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 text=True, encoding="utf-8", errors="replace",
+                                 creationflags=NO_WINDOW, start_new_session=os.name != "nt")
+        threading.Thread(target=_read_frames, args=(child.stdout, frames), daemon=True).start()
+        state = "unknown"
+        send({"type": "user", "message": {"role": "user", "content": prompt},
+              "parent_tool_use_id": None, "session_id": resume or ""})
+        state = "running"
+        _drive_messages()
     except (OSError, ValueError) as exc:
         error = redact(str(exc))
     finally:
@@ -373,124 +475,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                     child.wait(timeout=4)
                 except subprocess.TimeoutExpired:
                     pass
-            local_stop = _end_process(child)
+            local_stop = end_process(child)
         config.unlink(missing_ok=True)
 
-    result = result or {}
-    project = init.get("cwd")
-    result_reply = result.get("result")
-    result_reply = result_reply if isinstance(result_reply, str) and result_reply.strip() else ""
-    stream_text = stream.text()
-    has_result = bool(result)
-    same_project = isinstance(project, str) and same_path(project, cwd)
-    verified = bool(native and (not resume or resume == native)
-                    and native == result.get("session_id") and same_project)
-  # 三事实分离：执行完成只认原生终态证据；模型/权限符合性单独报 config，
-  # 不用 seen_model == model 原始字符串相等否定已完成（hy4free≡hy4-free 归一比对）。
-  # success 终态自带空正文但过程有文本时仍算完成：回复由流式累计兜底。
-    accepted = bool(verified and result.get("subtype") == "success" and result.get("is_error") is not True
-                    and (result_reply or stream_text))
-    config_fact = model_config_fact(model, seen_model)
-    observed_mode = init.get("permissionMode")
-    if observed_mode is None:
-        perm_note, perm_status = "权限档未回读（init 缺失）", "unverified"
-    elif observed_mode != mode:
-        perm_note, perm_status = f"权限档不符合要求：请求 {mode}，回读 {observed_mode}", "mismatch"
-    else:
-        perm_note = None
-    if perm_note:
-        statuses = (config_fact["status"], perm_status)
-        merged = "mismatch" if "mismatch" in statuses else "unverified" if "unverified" in statuses else "match"
-        config_fact = {"status": merged, "detail": config_fact["detail"] + "；" + perm_note}
-  # 取消终态识别（原生停止回执）：
-  # - result subtype 明确表达取消（Cancelled/canceled/interrupted 等，大小写
-  #   不敏感），且 init 会话身份与项目一致；
-  # - 或 interrupt 被执行者受理（control_response success）后返回的非 success
-  #   终态 result——受理后的终态就是停止回执，不会是正常完成（success result
-  #   仍按 completed 处理，不猜成取消）。
-  # 拿不到上述证据（窗口内无 result / 无受理回执）→ 保持 unknown，不猜。
-    result_session = result.get("session_id")
-    session_ok = bool(native and same_project and result_session in (None, native))
-    stop_receipt = bool(cancel_at and cancel_ack and result.get("subtype")
-                        and result.get("subtype") != "success")
-    cancelled = bool(session_ok and (_cancel_terminal(result.get("subtype")) or stop_receipt))
-    state = "completed" if accepted else "cancelled" if cancelled else "unknown" if child else "not_sent"
-    if not accepted and not cancelled and error is None:
-        if not has_result and stream_text:
-  # 无原生终态但过程中已有产出：保留文本并明确"勿整单重派"，不许回执成空回复。
-            error = (f"原生终态未回执；已保留过程中文本 {len(stream_text)} 字"
-                     "（replySource=stream），可核对已有产物，勿整单重派")
-        else:
-            missing = []
-            if not verified:
-                missing.append("原生会话身份或项目路径未核实")
-            if result.get("subtype") != "success" or result.get("is_error") is True:
-                missing.append(f"原生终态非 success（subtype={result.get('subtype') or '缺失'}）")
-            elif not result_reply:
-                missing.append("原生 success 终态但回复文本为空")
-            error = "；".join(missing) or None
-    if result_reply:
-        reply, reply_source, reply_complete, partial_reply = result_reply, "result", True, False
-    elif stream_text:
-        reply, reply_source, reply_complete, partial_reply = stream_text, "stream", False, True
-    else:
-        reply, reply_source, reply_complete, partial_reply = "", "none", False, False
-    receipt = {"accepted": accepted, "dispatchState": state, "native_session_id": native,
-            "projectPath": str(cwd.resolve()) if same_project else None,
-            "projectVerified": same_project,
-            "verification": {"project": "match" if same_project else
-                             ("unverified" if not project else "mismatch")},
-            "reply": redact(reply),
-            "replySource": reply_source,
-            "replyComplete": reply_complete,
-            "partialReply": partial_reply,
-            "streamChars": len(stream_text),
-            "effectiveConfig": {"modelId": seen_model, "permissionMode": init.get("permissionMode")},
-            "usage": result.get("usage") or {}, "cancelForwarded": bool(cancel_at),
-            "cancelAcknowledged": bool(cancel_ack),
-            "cancelAckSubtype": cancel_ack_subtype,
-            "cancelResultSubtype": cancel_result_subtype,
-            "steerCount": steer_seq,
-            "localStopEvidence": local_stop if cancel_at else None,
-            "managedCredentialFingerprint": fingerprint,
-            "error_code": (None if accepted else "E_CANCELLED" if cancelled else
-                           "E_NATIVE_CANCEL_UNVERIFIED" if cancel_at else "E_NATIVE_RESULT_UNVERIFIED"),
-            "error": error}
-    if profile.get("contextWindow") is not None:
-        receipt["requestedContextWindow"] = profile["contextWindow"]
-    errors = result.get("errors_info")
-    errors = errors if isinstance(errors, list) else [errors] if isinstance(errors, dict) else []
-    structured = next((item for item in errors if isinstance(item, dict)
-                       and item.get("category") == "quota"), None)
-    if not accepted and not cancelled and structured:
-        rate_limited = structured.get("code") in (14003, "14003")
-        receipt.update(error_code=RATE_LIMITED if rate_limited else QUOTA_EXHAUSTED,
-                       quotaObserved=True,
-                       quotaKind="rate_limit" if rate_limited else "exhausted",
-                       providerErrorCode=structured.get("code"),
-                       error=redact(structured.get("message") or "执行者返回结构化额度拒绝"))
-        for key in ("retryAt", "retryAfterSeconds"):
-            if key in structured:
-                receipt[key] = structured[key]
-  # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable），
-  # 不再用全局正则文本层改写自由文本；上游给出的 retryAt 已在上方原样透传。
-        if _model_scoped_only(structured):
-            receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
-                           modelScopedLimit=True)
-  # Only the provider's explicit refusal can establish that no work was accepted.
-        if result.get("requestAccepted") is False:
-            receipt["dispatchState"] = "not_sent"
-    state = receipt["dispatchState"]
-  # 非 success 且非取消的 result subtype 是已确认的原生失败终态，不是 unknown。
-    native_failed = bool(result.get("subtype") and result.get("subtype") != "success"
-                         and not _cancel_terminal(result.get("subtype")))
-    execution_status = ("completed" if accepted else "failed" if (cancelled or native_failed)
-                        else "not_sent" if state == "not_sent" else "unknown")
-    execution_detail = ("原生 result.subtype=success，完整回复已接收" if accepted and reply_complete
-                        else "原生 result.subtype=success，回复以流式累计文本兜底" if accepted
-                        else "原生取消终态已确认（用户停止），任务未完成" if cancelled
-                        else str(receipt.get("error") or receipt.get("error_code") or "执行终态未确认"))
-    receipt["facts"] = {"execution": {"status": execution_status, "detail": execution_detail},
-                        "config": config_fact}
-    report()
-    return receipt
+    return _archive_turn()

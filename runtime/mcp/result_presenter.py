@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-import routes
+from butler_lib import readiness as executor_readiness
 
 from butler_lib import (
     dispatch_contract,
@@ -16,6 +16,7 @@ from butler_lib import (
     observation,
     orchestrator,
     parent_chain,
+    process_identity,
     recovery,
 )
 from butler_lib.backends import REGISTRY, backend_name
@@ -23,7 +24,8 @@ from butler_lib.dispatch_contract import (
     NATIVE_UNVERIFIED_CODES as _NATIVE_UNVERIFIED_CODES,
 )
 
-PARTIAL_REPLY_FILENAME = "native-reply.txt"
+from butler_lib.storage import NATIVE_REPLY_FILENAME, read_native_reply
+
 PARTIAL_PREVIEW_CHARS = 2000
 PARTIAL_REPLY_ACTION = "已有过程文本，核对已有产物，勿整单重派。"
 _PENDING_ACTION = (
@@ -77,12 +79,8 @@ def read_result_record(path: Path, kind: str) -> dict | None:
 
 
 def _partial_reply_fields(run_dir: Path) -> dict:
-    path = Path(run_dir) / PARTIAL_REPLY_FILENAME
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return {}
-    stripped = text.strip()
+    path = Path(run_dir) / NATIVE_REPLY_FILENAME
+    stripped = read_native_reply(run_dir).strip()
     chars = len(stripped)
     if chars <= 0:
         return {}
@@ -265,7 +263,7 @@ def _pending_status(run_dir: Path, runner_state: str | None, cancel_info: dict |
         return "observation_unknown"
     if runner_state in (None, "not_started", "queued"):
         return "queued"
-    pid, create_time = recovery._run_pid_identity(run_dir)
+    pid, create_time = process_identity.read_runner_identity(run_dir / recovery.RUNNER_PID_FILENAME)
     if pid is None:
         return "observation_unknown"
     if recovery.guard_frozen(run_dir, quiet_minutes=0, pid=pid, pid_create_time=create_time).get("pid_alive") is False:
@@ -320,11 +318,9 @@ def _auto_ack_receipt(root: Path, run_id: str) -> None:
             pass
 
 
-def _recover_web_unknown(run_dir: Path, args: dict, current: dict | None = None) -> dict | None:
+def _recover_web_unknown(run_dir: Path, args: dict, current: dict) -> dict | None:
     if not (run_dir / "browser" / "journal.json").is_file():
         return None
-    if current is None:
-        current = result_payload(args, _web_reconcile=False)
     status = current.get("status")
     unknown = status == "observation_unknown"
     no_record = (
@@ -372,13 +368,19 @@ def _recover_web_unknown(run_dir: Path, args: dict, current: dict | None = None)
 
 
 def result_payload(ctx: McpContext, args: dict, *, _web_reconcile: bool = True) -> dict:
-    from butler_lib.tool_errors import ToolError as _ToolError
-
     raw = str(require(args, "runId"))
     root = ctx.runs_root()
     run_id, order, bad = resolve_run_id(root, raw)
     if bad is not None:
         return bad
+    return result_for_run(ctx, args, root, run_id, order, _web_reconcile=_web_reconcile)
+
+
+def result_for_run(
+    ctx: McpContext, args: dict, root: Path, run_id: str, order: dict | None, *, _web_reconcile: bool = True,
+) -> dict:
+    from butler_lib.tool_errors import ToolError as _ToolError
+
     order = order or {}
     run_dir = root / run_id
     try:
@@ -507,14 +509,14 @@ def result_payload(ctx: McpContext, args: dict, *, _web_reconcile: bool = True) 
             out["userAction"] = PARTIAL_REPLY_ACTION + (f" {out['userAction']}" if out.get("userAction") else "")
         bname = backend_name(out["summary"].get("backend"))
         if bname and REGISTRY[bname].reply_only:
-            tier = routes.web_dispatch_tier(native)
+            tier = executor_readiness.web_dispatch_tier(native)
             if tier:
                 out["cdpTier"] = tier
 
     _auto_ack_receipt(root, run_id)
     web = _recover_web_unknown(run_dir, args, current=out) if _web_reconcile else None
     if web is not None and web.get("dispatchState") and web.get("persisted"):
-        return result_payload(args, _web_reconcile=False)
+        return result_for_run(ctx, args, root, run_id, order, _web_reconcile=False)
     if ctx.run_visible(root, order.get("parentRunId"), scope):
         out["parentRunId"] = order["parentRunId"]
     if order.get("children") and out["found"]:

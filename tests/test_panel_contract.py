@@ -23,21 +23,6 @@ from butler_lib.picker_http import LocalPicker  # noqa: E402
 BACKEND = "workbuddy"
 ACCOUNTS = ("a1", "a2", "a3", "a4")
 STATUSES = {"ACTIVE", "BUSY_PAUSE", "SKIPPED_12H", "DISABLED"}
-PROBE_KEYS = {"connected", "account_info", "quota_summary", "models", "reason"}
-
-
-def _settings_stub(_values: dict) -> dict:
-    return {
-        "accounts": [
-            {
-                "account": "a1",
-                "nickname": "n1",
-                "loginStatus": "observed",
-                "quota": {"status": "observed", "remainingCredits": 1},
-            }
-        ],
-        "settings": {"allowedModels": ["m1"]},
-    }
 
 
 class PanelContractTests(unittest.TestCase):
@@ -79,7 +64,11 @@ class PanelContractTests(unittest.TestCase):
                 os.environ[key] = value
 
     def _start_picker(self) -> LocalPicker:
-        picker = LocalPicker(None, {"settings": _settings_stub}, port=0)
+        from runtime.mcp import mcp_server
+        from runtime.mcp.mcp_tools_account import picker_actions
+
+        ctx = mcp_server._context
+        picker = LocalPicker(None, picker_actions(ctx, ctx.connection_scope), port=0)
         self.addCleanup(picker.close)
         return picker
 
@@ -126,11 +115,6 @@ class PanelContractTests(unittest.TestCase):
         rows = {row["account"]: row for row in snap["rows"]}
         self.assertEqual(rows["a3"]["status"], "ACTIVE")
 
-        probe = self._post(picker, "queue-test", {"backend": BACKEND, "account": "a1"})
-        self.assertEqual(set(probe), PROBE_KEYS)
-        self.assertIs(probe["connected"], True)
-        self.assertEqual(probe["models"], ["m1"])
-
     def test_mcp_picker_action_contract(self) -> None:
         from runtime.mcp import mcp_server
         from runtime.mcp import mcp_tools_account
@@ -140,23 +124,28 @@ class PanelContractTests(unittest.TestCase):
         self.addCleanup(lambda: (mcp_server._context.local_pickers.clear(), mcp_server._context.local_pickers.update(saved)))
         mcp_server._context.local_pickers["panel-contract"] = picker
 
-        def action(name: str) -> dict:
+        def action(name: str, values: dict) -> dict:
             return mcp_tools_account._tool_picker_action(mcp_server._context,
-                {"key": picker.key, "action": name, "args": {}}
-                if name == "queue-snapshot"
-                else {"key": picker.key, "action": name, "args": {"backend": BACKEND, "account": "a1"}}
+                {"key": picker.key, "action": name, "args": values},
             )
 
-        snap = self._post(picker, "queue-snapshot", {})
-        via_mcp = action("queue-snapshot")
-        self.assertEqual(set(via_mcp), set(snap))
-        self.assertEqual({row["status"] for row in via_mcp["rows"]}, {row["status"] for row in snap["rows"]})
+        backend = {"backend": BACKEND}
+        init = self._post(picker, "init", backend)
+        self.assertEqual([row["id"] for row in init["executors"]], [BACKEND])
+        self.assertEqual(action("init", backend)["sessionScope"], init["sessionScope"])
 
-        probe = self._post(picker, "queue-test", {"backend": BACKEND, "account": "a1"})
-        probe_mcp = action("queue-test")
-        self.assertEqual(set(probe_mcp), PROBE_KEYS)
-        self.assertEqual(probe_mcp["connected"], probe["connected"])
-        self.assertEqual(probe_mcp["models"], probe["models"])
+        saved = self._post(picker, "account", {**backend, "account": "a1", "nickname": "changed"})
+        self.assertIs(saved["saved"], True)
+        settings = action("settings", {**backend, "access": "accept-edits"})
+        rows = {row["account"]: row for row in settings["accounts"]}
+        self.assertEqual(rows["a1"]["nickname"], "changed")
+        self.assertEqual(self._post(picker, "settings", backend)["globalSettings"]["access"], "accept-edits")
+
+        scope = action("session-access", {"allowed": [BACKEND]})
+        self.assertEqual(scope["sessionAllowed"], [BACKEND])
+        self.assertEqual(self._post(picker, "init", backend)["sessionAllowed"], [BACKEND])
+        self.assertEqual(self._post(picker, "login", {"operation": "active"}), {"job": None})
+        self.assertEqual(action("login", {"operation": "active"}), {"job": None})
 
     def test_modular_panel_assets_and_js_syntax(self) -> None:
         rendered = panel_assets.render_panel_html(version="1.1.0-test", key="test-key")

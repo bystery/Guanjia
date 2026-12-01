@@ -17,6 +17,7 @@ from butler_lib.executor_contract import (
     CATEGORY_RATE_LIMITED,
     CATEGORY_TASK_FAILED,
 )
+from .storage import read_native_reply
 from butler_lib.runner_common import claim_terminal
 
 WATCH_INTERVAL_S = 30
@@ -27,7 +28,6 @@ IDLE_TIMEOUT_ENV = "GUANJIA_RUN_IDLE_TIMEOUT_S"
 IDLE_ERROR_CODE = "E_RUNNER_IDLE_TIMEOUT"
 MAX_ERROR_CODE = "E_RUNNER_TIMEOUT"
 ACTIVITY_FILES = ("native-frame.json", "native-io.log")
-NATIVE_REPLY_FILENAME = "native-reply.txt"
 
 _TIMEOUT_ERRORS = {
     "idle": (
@@ -76,17 +76,6 @@ def activity_epoch(run_dir: Path) -> float | None:
         except OSError:
             continue
     return None
-
-
-def read_native_reply(run_dir: Path) -> str:
-    try:
-        raw = (Path(run_dir) / NATIVE_REPLY_FILENAME).read_bytes()
-    except OSError:
-        return ""
-    try:
-        return raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return ""
 
 
 def build_timeout_chain(order: dict, run_dir: Path, kind: str, elapsed_s: float) -> dict:
@@ -445,113 +434,113 @@ def orchestrate_order(
             return ("done", result)
         return ("transfer", result[1])
 
-    try:
-        if adapter.reply_only:
-            web_prompt = order.get("goal") if isinstance(order.get("goal"), str) else prompt
-            receipt = _dispatch_once(
-                backend,
-                route,
-                web_prompt,
-                cwd,
-                run_dir,
-                order,
-                {"account": adapter.default_account},
-                None,
-                timeout_s,
-            )
-            attempts.append(dict(receipt))
-            return _final(receipt, accepted=receipt.get("accepted") is True)
-
-        continued = bool(order.get("pinnedAccount") or order.get("pinnedBackend") or order.get("continueFrom"))
-        bound = (
-            str(order.get("pinnedAccount") or order.get("managedAccount") or order.get("account") or "")
-            if continued
-            else ""
+    def _run_web() -> dict:
+        web_prompt = order.get("goal") if isinstance(order.get("goal"), str) else prompt
+        receipt = _dispatch_once(
+            backend,
+            web_prompt,
+            cwd,
+            run_dir,
+            order,
+            {"account": adapter.default_account},
+            None,
+            timeout_s,
         )
-        reuse = str(order.get("account") or "") if not continued else ""
-        excluded: set = set()
+        attempts.append(dict(receipt))
+        return _final(receipt, accepted=receipt.get("accepted") is True)
 
-        if continued:
-            if not bound:
-                return _terminal("E_MANAGED_IDENTITY_UNVERIFIED", "续聊订单缺少可绑定的原账号，无法继续会话")
-            while True:
-                if (run_dir / "cancel-request.json").is_file():
-                    return _cancel_terminal()
-                kind, payload = _await_account_and_run(
-                    backend, bound, _pool_entry(backend, bound), wait_on_busy=True
-                )
-                if kind == "done":
-                    return payload
-                if kind == "cancelled":
-                    return _cancel_terminal()
-                if kind == "retry":
-                    continue
-                return _terminal(_CONTINUE_ERROR_CODE, _CONTINUE_ERROR, account=bound)
-
+    def _run_continuation(bound: str) -> dict:
+        if not bound:
+            return _terminal("E_MANAGED_IDENTITY_UNVERIFIED", "续聊订单缺少可绑定的原账号，无法继续会话")
         while True:
             if (run_dir / "cancel-request.json").is_file():
                 return _cancel_terminal()
-
-            if reuse:
-                account = reuse
-                kind, payload = _await_account_and_run(
-                    backend, account, _pool_entry(backend, account), wait_on_busy=True
-                )
-                if kind == "done":
-                    return payload
-                if kind == "cancelled":
-                    return _cancel_terminal()
-                if kind == "retry":
-                    continue
-                reuse = ""
-                if payload == CATEGORY_ACCOUNT_UNAVAILABLE:
-                    excluded.add((backend, account))
-                continue
-
-            decision = dispatch_queue.repick_slot(
-                order["runId"], excluded_accounts=excluded, acquire_if_absent=True
+            kind, payload = _await_account_and_run(
+                backend, bound, _pool_entry(backend, bound), wait_on_busy=True
             )
-            decision_state = decision.get("state")
-            if decision_state == "wait":
-                if not decision.get("retryable"):
-                    return _terminal(
-                        decision.get("error_code") or "E_NO_AVAILABLE_ACCOUNT",
-                        decision.get("error") or "无可用账号（候选均被排除或不可用）",
-                    )
-                wait_until = float(decision.get("waitUntil") or 0) or 0.0
-                delay = min(max(0.0, wait_until - time.time()), 60.0) if wait_until else _POLL_INTERVAL_S
-                if not _poll_wait(run_dir, delay):
-                    return _cancel_terminal()
-                continue
-            if decision_state != "launch":
-                raise ValueError(f"E_BAD_REPICK_STATE: repick_slot 返回非法 state: {decision_state!r}")
-
-            acquired_direct_slot = True
-            new_backend = str(decision["backend"])
-            account = str(decision["account"])
-            entry = _pool_entry(new_backend, account)
-            if entry is None:
-                excluded.add((new_backend, account))
-                continue
-            order["backend"] = backend = new_backend
-            order["account"] = account
-            adapter = REGISTRY[backend]
-            write_json(run_dir / "order.json", order)
-            write_json(
-                run_dir / "selected-account.json",
-                {"backend": backend, "account": account, "selectedAt": now_iso()},
-            )
-            planned = float(decision.get("plannedLaunchAt") or 0) or 0.0
-            if planned > time.time() and not _poll_wait(run_dir, planned - time.time()):
-                return _cancel_terminal()
-
-            kind, payload = _await_account_and_run(backend, account, entry, wait_on_busy=False)
             if kind == "done":
                 return payload
             if kind == "cancelled":
                 return _cancel_terminal()
-            if payload == CATEGORY_ACCOUNT_UNAVAILABLE:
-                excluded.add((backend, account))
-    finally:
-        if acquired_direct_slot:
-            dispatch_queue.release_slot(order["runId"])
+            if kind == "retry":
+                continue
+            return _terminal(_CONTINUE_ERROR_CODE, _CONTINUE_ERROR, account=bound)
+
+    def _run_queue(reuse: str) -> dict:
+        nonlocal adapter, backend, acquired_direct_slot
+        excluded: set = set()
+        try:
+            while True:
+                if (run_dir / "cancel-request.json").is_file():
+                    return _cancel_terminal()
+
+                if reuse:
+                    account = reuse
+                    kind, payload = _await_account_and_run(
+                        backend, account, _pool_entry(backend, account), wait_on_busy=True
+                    )
+                    if kind == "done":
+                        return payload
+                    if kind == "cancelled":
+                        return _cancel_terminal()
+                    if kind == "retry":
+                        continue
+                    reuse = ""
+                    if payload == CATEGORY_ACCOUNT_UNAVAILABLE:
+                        excluded.add((backend, account))
+                    continue
+
+                decision = dispatch_queue.repick_slot(
+                    order["runId"], excluded_accounts=excluded, acquire_if_absent=True
+                )
+                decision_state = decision.get("state")
+                if decision_state == "wait":
+                    if not decision.get("retryable"):
+                        return _terminal(
+                            decision.get("error_code") or "E_NO_AVAILABLE_ACCOUNT",
+                            decision.get("error") or "无可用账号（候选均被排除或不可用）",
+                        )
+                    wait_until = float(decision.get("waitUntil") or 0) or 0.0
+                    delay = min(max(0.0, wait_until - time.time()), 60.0) if wait_until else _POLL_INTERVAL_S
+                    if not _poll_wait(run_dir, delay):
+                        return _cancel_terminal()
+                    continue
+                if decision_state != "launch":
+                    raise ValueError(f"E_BAD_REPICK_STATE: repick_slot 返回非法 state: {decision_state!r}")
+
+                acquired_direct_slot = True
+                new_backend = str(decision["backend"])
+                account = str(decision["account"])
+                entry = _pool_entry(new_backend, account)
+                if entry is None:
+                    excluded.add((new_backend, account))
+                    continue
+                order["backend"] = backend = new_backend
+                order["account"] = account
+                adapter = REGISTRY[backend]
+                write_json(run_dir / "order.json", order)
+                write_json(
+                    run_dir / "selected-account.json",
+                    {"backend": backend, "account": account, "selectedAt": now_iso()},
+                )
+                planned = float(decision.get("plannedLaunchAt") or 0) or 0.0
+                if planned > time.time() and not _poll_wait(run_dir, planned - time.time()):
+                    return _cancel_terminal()
+
+                kind, payload = _await_account_and_run(backend, account, entry, wait_on_busy=False)
+                if kind == "done":
+                    return payload
+                if kind == "cancelled":
+                    return _cancel_terminal()
+                if payload == CATEGORY_ACCOUNT_UNAVAILABLE:
+                    excluded.add((backend, account))
+        finally:
+            if acquired_direct_slot:
+                dispatch_queue.release_slot(order["runId"])
+
+    if adapter.reply_only:
+        return _run_web()
+    if order.get("pinnedAccount") or order.get("pinnedBackend") or order.get("continueFrom"):
+        return _run_continuation(str(order.get("pinnedAccount") or order.get("managedAccount")
+                                     or order.get("account") or ""))
+    return _run_queue(str(order.get("account") or ""))

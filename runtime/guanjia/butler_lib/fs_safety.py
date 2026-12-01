@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import stat
 from pathlib import Path
 
@@ -69,31 +68,28 @@ def rmtree_force(path: Path) -> None:
     os.rmdir(target)
 
 
+def tree_entries(root: Path):
+    """Yield paths and metadata without traversing symlinks or junctions."""
+    pending = [Path(root)]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if is_link_or_junction(path):
+                    continue
+                metadata = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(metadata.st_mode):
+                    pending.append(path)
+                yield path, metadata
+
+
 def newest_mtime(path: Path) -> float | None:
-    """Return newest mtime inside ``path`` without following links; None on error."""
-    newest = None
-
-    def take(candidate: Path) -> None:
-        nonlocal newest
-        try:
-            stamp = candidate.lstat().st_mtime
-        except OSError:
-            return
-        newest = stamp if newest is None else max(newest, stamp)
-
-    if is_link_or_junction(path):
-        take(path)
-        return newest
-    if path.is_dir():
-        try:
-            for dirpath, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
-                current = Path(dirpath)
-                dirnames[:] = [name for name in dirnames if not is_link_or_junction(current / name)]
-                for name in dirnames:
-                    take(current / name)
-                for name in filenames:
-                    take(current / name)
-        except OSError:
-            return None
-    take(path)
-    return newest
+    """Return the newest mtime from a complete scan, or None on error."""
+    try:
+        root = path.lstat()
+        if not stat.S_ISDIR(root.st_mode) or is_link_or_junction(path):
+            return root.st_mtime
+        newest = max((item.st_mtime for _, item in tree_entries(path)), default=root.st_mtime)
+        return max(root.st_mtime, newest)
+    except OSError:
+        return None

@@ -5,22 +5,19 @@ from .tool_errors import ToolError
 
 
 def configure(backend: str, args: dict, *, session_scope: str | None = None) -> dict:
+    if "maxAccountInFlight" in args:
+        raise ToolError("E_BAD_EXECUTOR_SETTINGS", "请通过队列设置修改单账号并发上限")
     adapter = get_backend(backend)
     if adapter.reply_only and any(key in args for key in
                                   ("allowedModels", "rankedModels", "defaultModel", "modelOptions", "model")):
         raise ToolError("E_WEB_DEFAULT_ONLY", "网页版使用网页当前设置，不提供模型或思考档配置")
     pool = recipes.account_pool(backend, include_disabled=True)
     changes = {key: args[key] for key in ("enabled", "allowedModels", "defaultModel", "access",
-                                          "preferredAccount", "autoRotate", "maxAccountInFlight")
+                                          "preferredAccount", "autoRotate")
                if key in args}
     for flag in ("enabled", "autoRotate"):
         if flag in changes and type(changes[flag]) is not bool:
             raise ToolError("E_BAD_EXECUTOR_SETTINGS", f"{flag} 必须是布尔值")
-    if "maxAccountInFlight" in changes:
-        cap = changes["maxAccountInFlight"]
-        if cap is not None and (type(cap) is not int or cap < 0):
-            raise ToolError("E_BAD_EXECUTOR_SETTINGS",
-                            "maxAccountInFlight 必须为 0（不限）、正整数或 null（恢复默认）")
     if "access" in changes and changes["access"] not in executor_policy.ACCESS_MODES:
         raise ToolError("E_BAD_EXECUTOR_SETTINGS", "请选择完全访问或允许编辑")
     allowed = changes.get("allowedModels")

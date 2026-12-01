@@ -2,7 +2,7 @@
 """butler_lib.recovery — 故障恢复纯函数（对账 / 判停 / 失联观察 / 终态补账）。
 
 核心纪律：
-- 回执不明：journal 有账（routes.py check_duplicate_request 语义）而
+- 回执不明：journal 有账（orders.check_duplicate_request 语义）而
   runs/<runId>/receipt.json 缺 → 回执不明；receipt 在案且带 accepted 字段 → 定态。
 - 停止未确认：判停 = runner.pid 记录的 pid 已死 **且** 产物目录 mtime 冻结
   （≥N 分钟无新产物）双证据；两证据不齐 → 停止未确认，禁止重派任何修改同目录的
@@ -23,7 +23,7 @@ import os
 import time
 from pathlib import Path
 
-from . import dispatch_contract, process_identity, runtime_config
+from . import process_identity, runtime_config
 from .dispatch_contract import settlement_state as _settlement_state
 from .path_security import scoped_file
 from .storage import (STATE_FILENAME, file_lock, iso_epoch,
@@ -394,23 +394,6 @@ def _freeze_target_dir(order: dict, run_dir: Path) -> Path:
     return cwd
 
 
-def _run_pid_identity(run_dir: Path) -> tuple[int | None, int | None]:
-    """本轮执行进程 (pid, createTime)：唯一证据源 runner.pid（由 runner 启动时
-    原子写入）。两者都没有时返回 (None, None)——调用方必须 fail-closed。"""
-    meta = _managed_read(Path(run_dir) / RUNNER_PID_FILENAME)
-    pid = meta.get("pid")
-    create = meta.get("createTime")
-    try:
-        pid = int(pid) if pid is not None else None
-    except (TypeError, ValueError):
-        pid = None
-    try:
-        create = int(create) if create is not None else None
-    except (TypeError, ValueError):
-        create = None
-    return pid, create
-
-
 def runner_death_verdict(run_dir: Path) -> dict:
     """进程死亡裁决的单一证据门（只读探活，绝不杀进程）：
 
@@ -424,7 +407,7 @@ def runner_death_verdict(run_dir: Path) -> dict:
     本函数只回答"原执行进程是否确已消失"，不判断目录静默、不写任何文件。
     """
     run_dir = Path(run_dir)
-    pid, create_time = _run_pid_identity(run_dir)
+    pid, create_time = process_identity.read_runner_identity(run_dir / RUNNER_PID_FILENAME)
     if pid is None or create_time is None:
         return {
             "verdict": "unknown", "pid": pid, "createTime": create_time,
@@ -474,7 +457,7 @@ def observe_lost(runs_root: Path, run_id: str, *,
                 "detail": ("回执在案（accepted=%s），定态已闭环，不做失联观察/接管"
                            % receipt.get("accepted")),
                 "never_failed": True}
-    pid, pid_create_time = _run_pid_identity(run_dir)
+    pid, pid_create_time = process_identity.read_runner_identity(run_dir / RUNNER_PID_FILENAME)
     if executor_pid is not None:
       # 调用方显式给 pid（无创建时间）：只信 pid 本身，createTime 不配对——
       # 显式 pid 与 runner 创建时间的组合没有共同来源，配了就是假身份。
@@ -538,7 +521,7 @@ def cancel_request_info(run_dir: Path, *,
             requested = None
     current = time.time() if now is None else now
     age = max(0.0, current - requested) if requested is not None else None
-    pid, create_time = _run_pid_identity(Path(run_dir))
+    pid, create_time = process_identity.read_runner_identity(Path(run_dir) / RUNNER_PID_FILENAME)
     alive = _pid_alive(pid, create_time) if pid is not None else None
     return {
         "requestedAt": request.get("requestedAt"),
@@ -588,7 +571,7 @@ def repair_cancelled_terminal(run_dir: Path, run_id: str, *,
                 "ageSeconds": round(age, 1), "graceSeconds": grace_seconds,
                 "detail": "取消请求未过宽限，先等原生停止写回执"}
     order = _managed_read(run_dir / "order.json")
-    pid, create_time = _run_pid_identity(run_dir)
+    pid, create_time = process_identity.read_runner_identity(run_dir / RUNNER_PID_FILENAME)
     if pid is None:
         return {"runId": run_id, "state": "cancel_unknown_pid",
                 "detail": "runner.pid 无 pid：无法证明进程已退出，不补写终态"}
@@ -711,7 +694,7 @@ def reap_stale_run(run_dir: Path, run_id: str, *,
     order = _managed_read(run_dir / "order.json")
     if not order or order.get("runId") != run_id:
         return {"runId": run_id, "state": "kept_no_order"}
-    pid, _create_time = _run_pid_identity(run_dir)
+    pid, _create_time = process_identity.read_runner_identity(run_dir / RUNNER_PID_FILENAME)
     if pid is not None:
         return {"runId": run_id, "state": "kept_pid_evidence",
                 "detail": "存在 pid 证据：本通道只收无 pid 的 run；"
@@ -953,7 +936,7 @@ def terminal_verdict(run_dir: Path, *, run_id: str | None = None,
     if not order or str(order.get("runId") or "") != run_id:
         return {"terminal": False, "state": None, "action": "none",
                 "reason": "no_order"}
-    pid, _create = _run_pid_identity(run_dir)
+    pid, _create = process_identity.read_runner_identity(run_dir / RUNNER_PID_FILENAME)
     if pid is not None:
       # 取消证据门已在上面优先处理；这里只分级 pid 身份，绝不据此杀进程。
         death = runner_death_verdict(run_dir)

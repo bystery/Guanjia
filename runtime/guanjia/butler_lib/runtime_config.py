@@ -30,7 +30,7 @@ def observe_client(info) -> None:
 
 def host_identity() -> dict:
     configured = os.environ.get("GUANJIA_HOST", "").strip()
-    if configured:
+    if configured and configured != "auto":
         return {"host": configured, "hostSource": "launcher"}
     if os.environ.get("ZCODE_PLUGIN_ROOT", "").strip():
         return {"host": "zcode", "hostSource": "legacy_launcher"}
@@ -44,16 +44,21 @@ def host_id() -> str:
 
 
 def data_dir() -> Path:
-    for key in ("GUANJIA_DATA_DIR", "GUANJIA_QODER_DATA_DIR"):
-        configured = os.environ.get(key, "").strip()
-        if configured:
-            return Path(configured).expanduser().resolve()
-    return Path.home() / ".qoder-cn" / "guanjia"
+    configured = os.environ.get("GUANJIA_DATA_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    legacy = Path.home() / ".qoder-cn" / "guanjia"
+    neutral = Path.home() / ".guanjia"
+    if neutral.is_dir() and any(neutral.iterdir()):
+        return neutral
+    if legacy.is_dir() and any(legacy.iterdir()):
+        return legacy
+    return neutral
 
 
 def runs_root() -> Path:
     configured = os.environ.get("GUANJIA_RUNS_ROOT", "").strip()
-    return Path(configured or Path(__file__).resolve().parents[1] / "runs").resolve()
+    return Path(configured).expanduser().resolve() if configured else data_dir() / "runs"
 
 
 def panel_port(override: int | None = None) -> int:

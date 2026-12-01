@@ -7,9 +7,9 @@ import threading
 import time
 from pathlib import Path
 
-import routes
+from . import execution
 from . import dispatch_queue
-from .mcp_dispatch_runner import watchdog
+from .dispatch_runner import watchdog
 from .runner_common import cancelled_chain, commit_normal_result, exception_chain, refused_chain, write_runner_pid
 
 
@@ -43,7 +43,7 @@ def main(argv: list) -> int:
                 chain = dispatch_queue.run_queued(
                     order,
                     order_path.parent,
-                    routes.execute,
+                    execution.execute,
                     cancel_requested=lambda: (order_path.parent / "cancel-request.json").is_file(),
                     on_launch=_start_watchdog,
                 )
@@ -53,7 +53,7 @@ def main(argv: list) -> int:
                     chain = refused_chain(order, chain.get("error_code"), chain.get("error"))
             else:
                 _start_watchdog()
-                chain = routes.execute(order)
+                chain = execution.execute(order)
         except Exception as exc:
             if order.get("backend") in (None, ""):
                 try:

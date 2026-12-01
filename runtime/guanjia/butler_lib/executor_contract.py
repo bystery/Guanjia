@@ -1,7 +1,7 @@
 """统一执行结局数据契约：后端回执归一为五类 TurnOutcome（只分类，不改写回执）。
 ok=执行成功完成；model_unavailable=模型额度耗尽/不可用（硬失败）。
 rate_limited=429 限流，可带 retry_after_s 短喘息；account_unavailable=账号鉴权失效或不可用。
-task_failed=其余普通失败/取消/超时/路径错误；探测回报走只读 ProbeOutcome（无 fail-closed 门）。
+task_failed=其余普通失败/取消/超时/路径错误。
 """
 from __future__ import annotations
 
@@ -81,17 +81,6 @@ class TurnOutcome:
         if value is not None and (isinstance(value, bool)
                                   or not isinstance(value, (int, float)) or value <= 0):
             raise ValueError(f"retry_after_s must be None or a positive number, got {value!r}")
-
-
-@dataclass(frozen=True)
-class ProbeOutcome:
-    """只读探测回报：连通性与账号/额度/模型快照；不设任何 fail-closed 门。"""
-
-    connected: bool
-    account_info: str = ""
-    quota_summary: str = ""
-    models: tuple = ()
-    reason: str | None = None
 
 
 def _has_429_marker(receipt: dict) -> bool:

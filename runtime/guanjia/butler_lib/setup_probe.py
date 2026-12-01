@@ -10,7 +10,6 @@ from .backends import REGISTRY
 from .install_paths import (
     InstallPath,
     _existing,
-    _saved,
     probe,
     save_detected_paths,
     windows_install_candidates,

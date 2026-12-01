@@ -13,14 +13,12 @@
 - 在途（未定态/无回执）与仍可续聊（managed-sessions 指针链头）的 run
   所引用的 native 会话、账号档案受保护；进程仍持有档案（HOME/
   USERPROFILE/open_files 指向档案）时整档保留，无法判定按保留处理。
-- 删除失败（占用/权限）不计成功，原子写入 data_dir/session-gc-retry.json
+- 删除失败（占用/权限）不计成功，写入 SQLite 重试台账
   供下轮重试；dry_run 只统计、不改盘。
 """
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import stat
 import time
 from dataclasses import dataclass
@@ -28,14 +26,14 @@ from pathlib import Path
 
 from . import db, fs_safety
 from .dispatch_contract import settlement_state
-from .storage import RESERVED_RUNS_NAMES, file_lock, now_iso, write_json
+from .storage import RESERVED_RUNS_NAMES, now_iso
 
 try:  # 本机常态可用；缺失时进程占用判定按"无法判定 → 保留"处理
     import psutil
 except ImportError:  # pragma: no cover - 环境能力探测，不构成业务分支
     psutil = None
 
-RETRY_FILENAME = "session-gc-retry.json"
+RETRY_KEY = "gc.session_retry"
 RETRY_SCHEMA = "butler-session-gc-retry/1"
 EXAMPLES_LIMIT = 10
 
@@ -85,15 +83,12 @@ _rmtree_force = fs_safety.rmtree_force
 def _iter_files(directory: Path) -> list:
     if not directory.is_dir() or _is_link(directory):
         return []
-    found = []
     try:
-        for dirpath, dirnames, filenames in os.walk(directory, topdown=True, followlinks=False):
-            current = Path(dirpath)
-            dirnames[:] = [name for name in dirnames if not _is_link(current / name)]
-            found.extend(current / name for name in filenames)
+        return sorted(
+            path for path, meta in fs_safety.tree_entries(directory) if stat.S_ISREG(meta.st_mode)
+        )
     except OSError:
         return []
-    return sorted(found)
 
 
 def _same_dir(value, profile: Path) -> bool:
@@ -339,29 +334,13 @@ class _Context:
 
     # -- 重试台账 -----------------------------------------------------------
     def load_ledger(self) -> None:
-        path = self.data_dir / RETRY_FILENAME
-        if not path.is_file():
-            return
-        raw = _read_json(path)
-        entries = raw.get("entries")
-        if not isinstance(entries, list):
-            self.note("session-gc retry ledger malformed; ignored")
-            self.report["errors"] += 1
-            return
-        self.ledger = [entry for entry in entries
+        raw = db.get_kv(RETRY_KEY, {"entries": []}, base_dir=self.data_dir)
+        self.ledger = [entry for entry in raw["entries"]
                        if isinstance(entry, dict) and isinstance(entry.get("path"), str)]
 
     def save_ledger(self) -> None:
-        path = self.data_dir / RETRY_FILENAME
-        if not self.ledger:
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-            return
         payload = {"schema": RETRY_SCHEMA, "updatedAt": now_iso(), "entries": self.ledger}
-        with file_lock(path.with_suffix(".lock")):
-            write_json(path, payload)
+        db.set_kv(RETRY_KEY, payload, base_dir=self.data_dir)
 
     def queue(self, candidate: _Candidate, reason: str) -> None:
         for entry in self.ledger:

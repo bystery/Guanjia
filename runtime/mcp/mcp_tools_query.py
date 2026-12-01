@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from datetime import datetime
@@ -11,7 +10,7 @@ from pathlib import Path
 
 from butler_lib.backends import REGISTRY
 from butler_lib.path_security import normalized_path
-import routes
+from butler_lib import readiness as executor_readiness
 from butler_lib import (
     catalog,
     dispatch_queue,
@@ -22,20 +21,17 @@ from butler_lib import (
     runs_gc,
     runtime_config,
     session_access,
+    workflow_index,
 )
 from butler_lib.dispatch_contract import TERMINAL_DISPATCH_STATES as _TERMINAL_DISPATCH_STATES
 from butler_lib.storage import RESERVED_RUNS_NAMES as _INFLIGHT_RESERVED_DIRS
 from butler_lib.storage import STATE_FILENAME, read_journal as _read_journal
 from butler_lib.tool_errors import ToolError as _ToolError
 from .mcp_context import McpContext, RUN_ID_RE, require, resolve_run_id
-from .mcp_tools_workflow import WORKFLOW_INDEX_MAX, _workflow_index_read
-from .result_presenter import result_payload as _result_payload
+from .result_presenter import result_for_run, result_payload as _result_payload
 from .result_presenter import slim_result as _slim_result
 
 _MODULE_STARTED_AT = time.time()
-_CODE_ROOT = Path(__file__).resolve().parents[1]
-_CODE_SCAN_DIRS = ("mcp", "guanjia")
-_CODE_SCAN_SUFFIXES = (".py", ".ps1")
 _INFLIGHT_ITEM_LIMIT = 50
 JOURNAL_RECENT = 10
 
@@ -47,32 +43,6 @@ STATUS_MINIMAL_FIELDS = (
     "directWebBackends",
     "reason",
 )
-
-
-def _snapshot_code_mtimes() -> dict[str, float]:
-    snapshot: dict[str, float] = {}
-    for name in _CODE_SCAN_DIRS:
-        for dirpath, dirnames, filenames in os.walk(_CODE_ROOT / name):
-            dirnames[:] = [d for d in dirnames if d != "__pycache__" and d != "runs"]
-            for filename in filenames:
-                if not filename.endswith(_CODE_SCAN_SUFFIXES):
-                    continue
-                try:
-                    mtime = (Path(dirpath) / filename).stat().st_mtime
-                except OSError:
-                    continue
-                snapshot[str(Path(dirpath, filename).relative_to(_CODE_ROOT)).replace("\\", "/")] = mtime
-    return snapshot
-
-
-_CODE_MTIME_BASELINE = _snapshot_code_mtimes()
-
-
-def _code_staleness() -> tuple[bool, int]:
-    current = _snapshot_code_mtimes()
-    changed = sum(1 for rel, mtime in current.items() if _CODE_MTIME_BASELINE.get(rel) != mtime)
-    changed += sum(1 for rel in _CODE_MTIME_BASELINE if rel not in current)
-    return bool(changed), changed
 
 
 def _process_started_at() -> str | None:
@@ -238,17 +208,17 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, settle_re
     backends = []
     for name in sorted(REGISTRY):
         denial = session_access.denial(name)
-        row = {"name": name, **routes.backend_status(name), "sessionPermitted": denial is None}
-        row["readiness"] = routes.backend_readiness(name, row, session_denial=denial)
+        row = {"name": name, **executor_readiness.backend_status(name), "sessionPermitted": denial is None}
+        row["readiness"] = executor_readiness.backend_readiness(name, row, session_denial=denial)
         if row.get("replyOnlyExecutor"):
             rd = row["readiness"]
             if rd.get("tier"):
                 cdp = {"tier": rd["tier"], "reason": rd["reason"], "userAction": rd["userAction"]}
-                if rd["tier"] in (routes.CDP_READY, routes.CDP_BLOCKED):
+                if rd["tier"] in (executor_readiness.CDP_READY, executor_readiness.CDP_BLOCKED):
                     cdp["evidence"] = "latest_dispatch_receipt"
                 row["cdp"] = cdp
             else:
-                row["cdp"] = routes.cdp_readiness(bool(row.get("installed")), row.get("accounts") or [])
+                row["cdp"] = executor_readiness.cdp_readiness(bool(row.get("installed")), row.get("accounts") or [])
         backends.append(row)
     ready_rows = [r for r in backends if r["readiness"]["state"] == "ready"]
     pending_rows = [r for r in backends if r["readiness"]["state"] in ("blocked", "unverified")]
@@ -282,7 +252,6 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, settle_re
         else {"present": False, "state": "not_configured"}
     )
     inflight_view = _inflight_view(runs_root)
-    code_stale, code_changed = _code_staleness()
     out = {
         "summary": summary,
         "cwd": cwd_raw or None,
@@ -294,8 +263,6 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, settle_re
         "runtime_source": ctx.runtime_source,
         "runtimeVersion": ctx.version,
         "processStartedAt": _process_started_at(),
-        "codeStale": code_stale,
-        "codeFilesChanged": code_changed,
         "orchestrator": orchestrator_view,
         "recent_dispatch_journal": list(reversed(journal)),
         "reconcile": reconcile_view,
@@ -316,7 +283,7 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, settle_re
             ],
         },
     }
-    wf_items = _workflow_index_read(cwd) if cwd is not None else None
+    wf_items = workflow_index.read(cwd) if cwd is not None else None
     if wf_items is not None:
         out["workflows"] = [
             {
@@ -325,7 +292,7 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, settle_re
                 "exists": bool(str(e.get("stateDir") or "").strip())
                 and (Path(str(e.get("stateDir"))) / STATE_FILENAME).is_file(),
             }
-            for e in ctx.visible_workflows(cwd, wf_items, scope)[: WORKFLOW_INDEX_MAX]
+            for e in ctx.visible_workflows(cwd, wf_items, scope)[: workflow_index.MAX_ENTRIES]
         ]
     gc_report = _auto_gc_report(runs_root)
     if gc_report is not None:
@@ -345,7 +312,7 @@ def _tool_wait(ctx: McpContext, args: dict) -> dict:
     if type(wait_seconds) is not int or not 0 <= wait_seconds <= 25:
         raise _ToolError("E_BAD_WAIT_SECONDS", "waitSeconds 必须为 0 到 25 的整数（查询等待，不是任务执行期限）")
     root = ctx.runs_root()
-    run_id, _order, bad = resolve_run_id(root, raw)
+    run_id, order, bad = resolve_run_id(root, raw)
     if bad is not None:
         return bad
     result_file = root / run_id / "chain-result.json"
@@ -355,7 +322,7 @@ def _tool_wait(ctx: McpContext, args: dict) -> dict:
         if remaining <= 0:
             break
         time.sleep(min(0.25, remaining))
-    payload = _result_payload(ctx, {**args, "runId": run_id})
+    payload = result_for_run(ctx, args, root, run_id, order)
     slim = _slim_result(payload)
     if payload.get("status") in ("ok", "failed", "cancelled") or "error" in slim:
         return {**slim, "terminal": True}

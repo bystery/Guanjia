@@ -1,0 +1,25 @@
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "18"
+      - run: python -X utf8 -m unittest discover -s tests -v
+      - name: Check JavaScript syntax
+        shell: pwsh
+        run: |
+          $scripts = Get-ChildItem runtime/guanjia/bridges/*.mjs,runtime/guanjia/drivers/*.mjs
+          foreach ($script in $scripts) {
+            node --check $script.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          node --check runtime/mcp/panel/panel.js

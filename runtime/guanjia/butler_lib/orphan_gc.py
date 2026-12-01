@@ -11,7 +11,7 @@
   后仍严格位于该 backend 目录、非符号链接/junction。
 - 链接不跟随也不穿透；判定失败、权限不足、无法证实空闲一律保留并如实记账，
   绝不把失败计成 removed。
-- 删除失败写入 <data_dir>/orphan-gc-retry.json，下一轮先重试；dry_run 只统计，
+- 删除失败写入 SQLite 重试台账，下一轮先重试；dry_run 只统计，
   不删除也不改台账。
 """
 from __future__ import annotations
@@ -26,12 +26,12 @@ from pathlib import Path
 
 from . import db, fs_safety
 from .path_security import normalized_path, within
-from .storage import RESERVED_RUNS_NAMES, file_lock, now_iso, write_json
+from .storage import RESERVED_RUNS_NAMES, now_iso
 
 _is_link = fs_safety.is_link_or_junction
 _remove_tree = fs_safety.rmtree_force
 
-RETRY_FILENAME = "orphan-gc-retry.json"
+RETRY_KEY = "gc.orphan_retry"
 RETRY_SCHEMA = "butler-orphan-gc-retry/1"
 NATIVE_ROOT = "native-accounts"
 
@@ -67,49 +67,21 @@ _SECRET_NAMES = frozenset({
 # 基础判定
 # ---------------------------------------------------------------------------
 
-def _tree_stats(path: Path) -> tuple[int, float]:
-    """(子树文件字节数, 子树最新 mtime)。不跟随链接/junction，不穿透删除面；
-    子项不可读直接抛出——调用方按"判定失败"保留，绝不在读不全时删除。"""
+def _tree_stats(path: Path, latest: float) -> tuple[int, float, str]:
     total = 0
-    latest = path.lstat().st_mtime
-    stack = [path]
-    while stack:
-        current = stack.pop()
-        for entry in os.scandir(current):
-            if _is_link(entry.path):
-                continue
-            meta = entry.stat(follow_symlinks=False)
-            if stat.S_ISDIR(meta.st_mode):
-                stack.append(entry.path)
-            elif stat.S_ISREG(meta.st_mode):
-                total += meta.st_size
-            latest = max(latest, meta.st_mtime)
-    return total, latest
-
-
-def _kind(path: Path) -> str:
-    """档案形状：empty / secret / bin / profile，仅供报告定位，不参与删除判定。"""
-    files = []
-    stack = [path]
-    try:
-        while stack:
-            current = stack.pop()
-            for entry in os.scandir(current):
-                if _is_link(entry.path):
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    stack.append(entry.path)
-                elif entry.is_file(follow_symlinks=False):
-                    files.append(Path(entry.path).relative_to(path))
-    except OSError:
-        return "unknown"
-    if not files:
-        return "empty"
-    if all(part.name.casefold() in _SECRET_NAMES for part in files):
-        return "secret"
-    if all(part.parts[0] in (".bin", ".qoder-cn") for part in files):
-        return "bin"
-    return "profile"
+    file_count = 0
+    only_secrets = True
+    only_bin = True
+    for child, metadata in fs_safety.tree_entries(path):
+        latest = max(latest, metadata.st_mtime)
+        if not stat.S_ISREG(metadata.st_mode):
+            continue
+        file_count += 1
+        total += metadata.st_size
+        only_secrets &= child.name.casefold() in _SECRET_NAMES
+        only_bin &= child.relative_to(path).parts[0] in (".bin", ".qoder-cn")
+    kind = "empty" if not file_count else "secret" if only_secrets else "bin" if only_bin else "profile"
+    return total, latest, kind
 
 
 # ---------------------------------------------------------------------------
@@ -426,8 +398,7 @@ def _evaluate(backend: str, ref: str, path: Path, backend_root: Path,
         if normalized_path(resolved) != normalized_path(path) or not within(resolved, [backend_root]):
             verdict["reason"] = "解析后不在 native-accounts 归档目录内"
             return verdict
-        verdict["kind"] = _kind(path)
-        size, latest = _tree_stats(path)
+        size, latest, verdict["kind"] = _tree_stats(path, meta.st_mtime)
         verdict["sizeBytes"] = size
         verdict["ageDays"] = round(max(0.0, (now - latest) / 86400), 2)
     except OSError as exc:
@@ -455,20 +426,8 @@ def _evaluate(backend: str, ref: str, path: Path, backend_root: Path,
 # 重试台账
 # ---------------------------------------------------------------------------
 
-def _retry_path(data_dir: Path) -> Path:
-    return data_dir / RETRY_FILENAME
-
-
 def _read_retry(data_dir: Path) -> list[dict]:
-    path = _retry_path(data_dir)
-    try:
-        document = _load(path)
-    except (OSError, ValueError) as exc:
-        raise ValueError("orphan-gc-retry.json 损坏或不可读：%s" % exc) from exc
-    if document is None:
-        return []
-    if not isinstance(document, dict) or not isinstance(document.get("entries"), list):
-        raise ValueError("orphan-gc-retry.json 结构无效")
+    document = db.get_kv(RETRY_KEY, {"entries": []}, base_dir=data_dir)
     return [entry for entry in document["entries"] if isinstance(entry, dict)]
 
 
@@ -491,12 +450,7 @@ def _retry_target(entry: dict, root: Path) -> tuple[str, str, Path] | None:
 
 
 def _write_retry(data_dir: Path, entries: list[dict]) -> None:
-    path = _retry_path(data_dir)
-    with file_lock(path.with_suffix(".lock")):
-        if entries:
-            write_json(path, {"schema": RETRY_SCHEMA, "entries": entries})
-        else:
-            path.unlink(missing_ok=True)
+    db.set_kv(RETRY_KEY, {"schema": RETRY_SCHEMA, "entries": entries}, base_dir=data_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -513,8 +467,7 @@ def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = Fal
     {examined, removed, kept, errors, retryQueued, removedBytes, examples, dryRun}；
     examples 每项含 backend/ref/kind/sizeBytes/ageDays/reason/action。
 
-    dry_run 只统计不删除、不写台账。删除失败写 data_dir/orphan-gc-retry.json
-    （file_lock + write_json），下一轮先重试；失败绝不计入 removed。
+    dry_run 只统计不删除、不写台账。删除失败写入 SQLite，下一轮先重试。
     """
     data = Path(data_dir)
     root = data / NATIVE_ROOT
@@ -524,7 +477,7 @@ def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = Fal
     cutoff = current - float(older_than_days) * 86400
     records = _LazyRecords(pid_source if pid_source is not None else _psutil_records)
     if not root.is_dir() or _is_link(root):
-        if not dry_run and _retry_path(data).exists():
+        if not dry_run and _read_retry(data):
             _write_retry(data, [])  # 归档根已不存在：台账项全部失效
         return out
 

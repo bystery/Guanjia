@@ -190,6 +190,7 @@ class _TurnState:
         self.model_readback: str | None = None
         self.effort_readback: str | None = None
         self.cwd_readback: str | None = None
+        self.sandbox_readback: str | None = None
         self._run_dir = Path(run_dir)
         self._reply_final = False
 
@@ -221,7 +222,7 @@ def _belongs(state: _TurnState, method: str, params: dict) -> bool:
     return True
 
 
-class _Session:
+class AppServerSession:
     """一个 app-server 子进程：帧队列读线程、stderr 尾部缓冲、请求 id 分配与写锁。"""
 
     def __init__(self, proc: subprocess.Popen, io_log: Path | None = None):
@@ -444,7 +445,7 @@ def _reply_contract(state: _TurnState, complete: bool) -> dict:
             "partialReply": bool(text) and not full, "streamChars": len(text)}
 
 
-def _sandbox_for(access: str) -> str:
+def sandbox_for(access: str) -> str:
     return _SANDBOX.get(str(access or "").strip().casefold(), "workspace-write")
 
 
@@ -491,7 +492,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
     cancel_file = Path(cancel_file) if cancel_file else None
     started = time.monotonic()
     state = _TurnState(run_dir)
-    session: _Session | None = None
+    session: AppServerSession | None = None
     receipt: dict = {}
     sent = False
     sent_cancel = False
@@ -504,6 +505,8 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
             effective["modelId"] = state.model_readback
         if state.effort_readback:
             effective["thoughtLevelReadBack"] = state.effort_readback
+        if state.sandbox_readback:
+            effective["permissionMode"] = state.sandbox_readback
         out = {**fields, "native_session_id": state.thread_id, "usage": state.usage or {},
                "elapsed_ms": int((time.monotonic() - started) * 1000),
                "steerCount": state.steer_count, "cancelForwarded": sent_cancel}
@@ -564,9 +567,10 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                                      or f"turn ended with status {state.turn_status}"),
                         **quota_fields, **_reply_contract(state, False))
 
-    try:
+    def _start_native_turn() -> None:
+        nonlocal session, sent
         try:
-            session = _Session(spawn(exe, home, Path(cwd)), io_log=run_dir / NATIVE_IO_NAME)
+            session = AppServerSession(spawn(exe, home, Path(cwd)), io_log=run_dir / NATIVE_IO_NAME)
         except OSError as exc:
             raise _Abort(_receipt(accepted=False, dispatchState=NOT_SENT,
                                   error_code="E_BACKEND_UNAVAILABLE",
@@ -578,13 +582,22 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         _write_state(run_dir, state="running", nativeSessionId=None, cancelForwarded=False,
                      projectPath=project)
         thread_params: dict = {"cwd": str(cwd), "approvalPolicy": "never",
-                               "sandbox": _sandbox_for(access)}
+                               "sandbox": sandbox_for(access)}
         if model:
             thread_params["model"] = model
         if thread_id:
             thread_params["threadId"] = str(thread_id)
         thread = session.call("thread/resume" if thread_id else "thread/start",
                               thread_params, state, setup_deadline())
+        sandbox = thread.get("sandbox")
+        if isinstance(sandbox, dict):
+            mode = sandbox.get("type")
+            state.sandbox_readback = {
+                "readOnly": "read-only",
+                "workspaceWrite": "workspace-write",
+                "dangerFullAccess": "danger-full-access",
+                "externalSandbox": "external-sandbox",
+            }.get(mode)
         native_thread = thread.get("thread") if isinstance(thread.get("thread"), dict) else {}
         # 事件按 threadId 过滤必须以服务端回执为准；拿请求值过滤会误杀真实事件。
         state.thread_id = (str(native_thread.get("id") or "") or
@@ -611,6 +624,8 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         _write_state(run_dir, state="running", nativeSessionId=state.thread_id,
                      cancelForwarded=False, projectPath=project)
 
+    def _drive_native_turn() -> dict:
+        nonlocal sent_cancel
         steer_seq = 0
         while not state.done:
             if deadline is not None and time.monotonic() > deadline:
@@ -659,7 +674,11 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                     _steer_receipt(run_dir, steer_seq, False, state.thread_id)
                 continue
             session.handle(session.poll(deadline), state)
-        receipt = _terminal_receipt()
+        return _terminal_receipt()
+
+    try:
+        _start_native_turn()
+        receipt = _drive_native_turn()
     except _Abort as exc:
         receipt = exc.receipt
     except WaitTimeout as exc:
@@ -730,10 +749,10 @@ def probe_static(exe, home) -> dict:
                 "ordinaryUsageAllowed": None, **fields,
                 "elapsed_ms": int((time.monotonic() - started) * 1000)}
 
-    session: _Session | None = None
+    session: AppServerSession | None = None
     try:
         try:
-            session = _Session(spawn(exe, home, Path(home)))
+            session = AppServerSession(spawn(exe, home, Path(home)))
         except OSError as exc:
             return done(ok=False, status="install_missing", email=None, planType=None,
                         rateLimits={}, reason=redact(str(exc)))
@@ -796,10 +815,10 @@ def probe_static(exe, home) -> dict:
 def list_models(exe, home) -> tuple:
     """model/list 目录（含分页）：rows = [{id, name, efforts, defaultEffort, isDefault, enabled}]。
     未登录也可能返回公共目录（协议行为，如实保留）。返回 (rows, diagnostics)。"""
-    session: _Session | None = None
+    session: AppServerSession | None = None
     try:
         try:
-            session = _Session(spawn(exe, home, Path(home)))
+            session = AppServerSession(spawn(exe, home, Path(home)))
         except OSError as exc:
             return [], {"reason": "install", "error": redact(str(exc))}
         session.call("initialize", {"clientInfo": CLIENT_INFO,

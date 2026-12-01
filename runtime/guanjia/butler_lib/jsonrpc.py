@@ -18,11 +18,6 @@ def _emit(obj: dict) -> None:
 
 
 def serve(handle, log) -> int:
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-        sys.stderr.reconfigure(encoding="utf-8", newline="\n")
-    except Exception:
-        pass
     for raw in sys.stdin:
         line = raw.strip()
         if not line:

@@ -14,16 +14,13 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Lock
 from typing import Iterator
 
 from .runtime_config import data_dir
 
 DB_FILENAME = "guanjia.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _BUSY_TIMEOUT_MS = 10_000
-_initialized_paths: set[Path] = set()
-_initialize_lock = Lock()
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -114,6 +111,15 @@ CREATE TABLE IF NOT EXISTS detected_paths (
     key        TEXT PRIMARY KEY,
     path       TEXT NOT NULL,
     updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    runs_root    TEXT NOT NULL,
+    seq          INTEGER NOT NULL,
+    run_id       TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   REAL NOT NULL,
+    PRIMARY KEY (runs_root, seq)
 );
 """
 
@@ -428,6 +434,8 @@ def _initialize(conn: sqlite3.Connection, path: Path) -> None:
     try:
         conn.executescript("BEGIN IMMEDIATE;\n" + _DDL)
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
         if version < SCHEMA_VERSION:
             migrated = conn.execute(
                 "SELECT 1 FROM schema_meta WHERE key = 'migrated_legacy'"
@@ -438,7 +446,27 @@ def _initialize(conn: sqlite3.Connection, path: Path) -> None:
                 _migrate_queue_state(conn, path.parent, now)
                 _migrate_misc_json(conn, path.parent, now)
                 conn.execute("INSERT INTO schema_meta (key, value) VALUES ('migrated_legacy', '1')")
-            _normalize_cached_backends(conn)
+            if version < 2:
+                _normalize_cached_backends(conn)
+            conn.execute(
+                """UPDATE executor_policies
+                   SET policy_json = json_remove(policy_json, '$.maxAccountInFlight')
+                   WHERE json_type(policy_json, '$.maxAccountInFlight') IS NOT NULL"""
+            )
+            for filename, key in (
+                ("last-gc.json", "gc.runs"),
+                ("session-gc-retry.json", "gc.session_retry"),
+                ("orphan-gc-retry.json", "gc.orphan_retry"),
+            ):
+                try:
+                    value = json.loads((path.parent / filename).read_text(encoding="utf-8-sig"))
+                except FileNotFoundError:
+                    continue
+                if not isinstance(value, dict):
+                    raise ValueError(f"{filename} 必须为 JSON 对象")
+                if key != "gc.runs" and not isinstance(value.get("entries"), list):
+                    raise ValueError(f"{filename} 的 entries 必须为数组")
+                write_kv(conn, key, value)
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -454,18 +482,13 @@ def _initialize(conn: sqlite3.Connection, path: Path) -> None:
 def connect(base_dir: Path | None = None, *, write: bool = False) -> Iterator[sqlite3.Connection]:
     """Open a short-lived WAL SQLite connection; optionally wrap in BEGIN IMMEDIATE."""
     path = db_path(base_dir).resolve()
-    if path not in _initialized_paths:
-        path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        if path not in _initialized_paths:
-            with _initialize_lock:
-                if path not in _initialized_paths:
-                    _initialize(conn, path)
-                    _initialized_paths.add(path)
+        _initialize(conn, path)
         if write:
             conn.execute("BEGIN IMMEDIATE")
             try:

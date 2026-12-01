@@ -18,16 +18,23 @@ process-inspection = ["psutil>=5.9"]
 Repository = "https://github.com/bystery/guanjia"
 Issues = "https://github.com/bystery/guanjia/issues"
 
+[project.scripts]
+guanjia-mcp = "runtime.mcp.mcp_server:cli_main"
+guanjia-panel = "runtime.mcp.mcp_server:panel_main"
+
 [tool.setuptools]
-packages = ["runtime.mcp", "butler_lib", "butler_lib.web_browser"]
-py-modules = ["routes"]
+packages = ["runtime.mcp", "runtime.guanjia.drivers", "runtime.guanjia.bridges", "butler_lib", "butler_lib.web_browser"]
 
 [tool.setuptools.package-dir]
 "" = "runtime/guanjia"
 "runtime.mcp" = "runtime/mcp"
+"runtime.guanjia.drivers" = "runtime/guanjia/drivers"
+"runtime.guanjia.bridges" = "runtime/guanjia/bridges"
 
 [tool.setuptools.package-data]
 "runtime.mcp" = ["panel/*.html", "panel/*.css", "panel/*.js", "*.ps1"]
+"runtime.guanjia.drivers" = ["*.mjs"]
+"runtime.guanjia.bridges" = ["*.mjs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

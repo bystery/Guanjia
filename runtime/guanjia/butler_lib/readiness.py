@@ -1,70 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Thin execution facade: readiness, execution entry, notifications, and public helpers."""
+"""Executor configuration, account and browser readiness."""
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
 
-from butler_lib import accounts, acceptance, executor_policy, orders, parent_chain, recipes
-from butler_lib import dispatch_contract as contract
-from butler_lib.backends import REGISTRY
-from butler_lib.mcp_dispatch_runner import orchestrate_order
-from butler_lib.runtime_config import runs_root
-from butler_lib.storage import file_lock, now_iso, read_journal, write_json
-
-def _notify(chain: dict, task_dir: Path, accepted: bool) -> dict:
-    ndir = runs_root() / "notifications"
-    ndir.mkdir(parents=True, exist_ok=True)
-    j = ndir / "journal.jsonl"
-    with file_lock(j.with_suffix(".lock")):
-        seq = 0
-        if j.exists():
-            for line in j.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(entry, dict) and isinstance(entry.get("seq"), int):
-                    seq = max(seq, entry["seq"])
-        seq += 1
-        nid = f"notif-{seq}-{chain['order']['runId']}"
-        state = contract.dispatch_state(chain.get("receipt") or {})
-        site_failed = contract.site_terminal_failure(chain.get("receipt") or {})
-        notif = {
-            "notificationId": nid,
-            "eventId": chain["order"]["turnId"],
-            "type": (
-                "turn_completed"
-                if accepted
-                else "turn_cancelled"
-                if state == contract.CANCELLED
-                else "turn_failed"
-                if site_failed
-                else "turn_unknown"
-                if state == contract.UNKNOWN
-                else "turn_failed"
-            ),
-            "seq": seq,
-            "createdAt": now_iso(),
-            "consumed": False,
-            "source": "butler-entry",
-            "cwd": str(task_dir),
-            "payload": {
-                "backend": (chain.get("receipt") or {}).get(
-                    "backend", (chain.get("order") or {}).get("backend")
-                ),
-                "model": (chain.get("receipt") or {}).get(
-                    "requestedModel", (chain.get("order") or {}).get("butler", {}).get("model")
-                ),
-            },
-        }
-        write_json(ndir / f"{nid}.json", notif)
-        with j.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(notif, ensure_ascii=False) + "\n")
-    return notif
+from . import accounts, executor_policy, recipes
+from . import dispatch_contract as contract
+from .backends import REGISTRY
+from .runtime_config import runs_root
+from .storage import read_journal
 
 
 def _queue_serviceable(backend: str, pool: list, adapter) -> bool:
@@ -134,10 +79,10 @@ CDP_READY = "send_receive_ready"
 
 def browser_setup_command() -> str | None:
     from butler_lib import browser_profile
-    from butler_lib.install_paths import _saved
+    from butler_lib.install_paths import saved_paths
     from butler_lib.setup_probe import BROWSER_EXE
 
-    info = BROWSER_EXE.inspect(_saved())
+    info = BROWSER_EXE.inspect(saved_paths())
     if not info.get("verified"):
         return None
     value = Path(info["value"])
@@ -158,10 +103,10 @@ def cdp_readiness(installed: bool, account_rows: list) -> dict:
     from butler_lib import browser_profile
 
     if not installed:
-        from butler_lib.install_paths import _saved
+        from butler_lib.install_paths import saved_paths
         from butler_lib.setup_probe import BROWSER_EXE
 
-        info = BROWSER_EXE.inspect(_saved())
+        info = BROWSER_EXE.inspect(saved_paths())
         mismatch = browser_profile.conflict(Path(info["value"])) if info.get("verified") else None
         if mismatch:
             return {
@@ -263,108 +208,3 @@ def backend_readiness(name: str, status: dict, *, session_denial: str | None = N
     if rows and all(isinstance(a, dict) and a.get("enabled") is False for a in rows):
         return {"state": "blocked", "reason": "账号已全部停用", "userAction": "在管家设置启用或添加账号"}
     return {"state": "blocked", "reason": "暂无可用账号或默认模型被停用", "userAction": "在管家设置登录/启用账号，或调整默认模型"}
-
-
-def _reject(code: str, errors: list | None = None) -> dict:
-    return {"accepted": False, "error": code, "errors": errors or [], "one_line_report": f"派工未执行（{code}）。"}
-
-
-def execute(order: dict, timeout_s: int | None = None) -> dict:
-    ok, errors = orders.validate_order(order)
-    if not ok:
-        return _reject("order_invalid", errors)
-    backend = order["backend"]
-    if error := orders.validate_options(order, backend):
-        return _reject(error)
-    ok, errors = orders.validate_order_contract(order)
-    if not ok:
-        return _reject(errors[0]["code"], errors)
-    if order.get("parentRunId"):
-        try:
-            parent_chain.validate_parent(runs_root(), order["parentRunId"], order)
-        except ValueError as exc:
-            return _reject("E_PARENT_RUN_INVALID", [{"code": str(exc)}])
-    if not Path(order["cwd"]).is_dir():
-        return _reject("E_CWD_MISSING", [{"code": "E_CWD_MISSING", "detail": f"工作目录不存在（execute 不自动创建目录）: {order['cwd']}"}])
-
-    run_dir = runs_root() / order["runId"]
-    if (run_dir / ".dispatch-started").exists():
-        return {**_reject("E_DUPLICATE_REQUEST"), "same_run": True}
-    unique, prior = orders.check_duplicate_request(order, runs_root())
-    if not unique:
-        return _reject("E_DUPLICATE_REQUEST", [{"prior": prior}])
-    run_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        (run_dir / ".dispatch-started").touch(exist_ok=False)
-    except FileExistsError:
-        return {**_reject("E_DUPLICATE_REQUEST"), "same_run": True}
-
-    prompt = Path(order["promptFile"]).read_text(encoding="utf-8")
-    before = acceptance.snapshot_expected(order)
-    started = time.time()
-    if order.get("parentRunId"):
-        parent_chain.register_child(runs_root(), order["parentRunId"], order["runId"])
-    orders.record_dispatch(order, runs_root())
-
-    receipt = orchestrate_order(order, run_dir, prompt, timeout_s=timeout_s)
-    write_json(run_dir / "receipt.json", receipt)
-    state = contract.dispatch_state(receipt)
-    declared = acceptance.has_declared_acceptance(order)
-    if declared:
-        acc = acceptance.accept_order(order, run_dir, before, receipt=receipt)
-    elif receipt["accepted"] and order.get("goal"):
-        acc = acceptance.accept_order(order, run_dir, before, receipt=receipt)
-    elif receipt["accepted"]:
-        acc = acceptance.scan_workspace_artifacts(Path(order["cwd"]), order["butler"], started)
-        acc["submitted"] = True
-    else:
-        acc = {"pass": False, "submitted": False, "artifacts": [], "pass_basis": "not_accepted"}
-
-    accepted = bool(acc["pass"]) and state in (contract.COMPLETED, contract.UNKNOWN)
-    uncertain = contract.delivery_uncertain(receipt)
-    error = None
-    if not accepted:
-        if state == contract.UNKNOWN and uncertain:
-            error = contract.DELIVERY_UNCERTAIN
-        elif state == contract.UNKNOWN:
-            error = "E_EXECUTION_UNKNOWN"
-        else:
-            error = receipt.get("error_code") or "E_ACCEPTANCE_FAILED"
-    usage = {"cost_usd": "unknown", "credits": "unknown", **(receipt.get("usage") or {})}
-    if accepted and uncertain:
-        report = f"{receipt['backend']}：产物已验证，但原生回复未被本地证实（可继续查询同一 runId 只读补证，不要重新派工）。"
-    elif accepted and state == contract.UNKNOWN:
-        report = f"{receipt['backend']}：产物已验证，执行终态未确认（可继续查询同一 runId）。"
-    elif accepted and acc.get("verified", True) is None:
-        report = f"{receipt['backend']}：原生回复已收到。"
-    elif accepted:
-        report = f"{receipt['backend']}：验收通过。"
-    elif uncertain:
-        report = f"{receipt['backend']}：已确认发送，结果未被本地证实（{error}）；继续查询同一 runId 只读补证，不要重新派工。"
-    else:
-        human = str(receipt.get("error") or "").strip()
-        report = f"{receipt['backend']}：未验收通过（{error}{'：' + human if human else ''}）。"
-
-    integrity = acceptance.reply_integrity(receipt)
-    if accepted and integrity == "partial":
-        report += "；原生回复为流式累计残缺文本（replyComplete=false），回复须人工核对"
-    elif accepted and integrity == "empty":
-        report += "；原生无文本回复，回复完整性未证实"
-    report += f" 费用 cost_usd={usage['cost_usd']}，credits={usage['credits']}。"
-    chain = {
-        "schema": "butler-entry-execution/1",
-        "order": order,
-        "receipt": receipt,
-        "reply": receipt.get("reply"),
-        "usage": usage,
-        "native_session_id": receipt.get("nativeSessionId") or receipt.get("native_session_id"),
-        "accepted": accepted,
-        "acceptance": acc,
-        "error": error,
-        "deliveryUncertain": uncertain,
-        "one_line_report": report,
-        "finished_at": now_iso(),
-        **({"parentRunId": order["parentRunId"]} if order.get("parentRunId") else {}),
-    }
-    chain["notification"] = _notify(chain, Path(order["cwd"]), accepted)
-    return chain

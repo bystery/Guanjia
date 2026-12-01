@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-import routes
+from butler_lib import readiness as executor_readiness
 from butler_lib import (
     dispatch_contract,
     dispatch_queue,
@@ -168,9 +168,9 @@ def _reply_only_arguments(goal: str, args: dict) -> tuple[str, dict]:
 
 
 def _availability_precheck(backend: str) -> dict | None:
-    status = routes.backend_status(backend)
-    readiness = routes.backend_readiness(backend, status)
-    if readiness.get("state") != "blocked" or readiness.get("tier") == routes.CDP_BLOCKED:
+    status = executor_readiness.backend_status(backend)
+    readiness = executor_readiness.backend_readiness(backend, status)
+    if readiness.get("state") != "blocked" or readiness.get("tier") == executor_readiness.CDP_BLOCKED:
         return None
     reason = readiness.get("reason") or "该执行者当前不可用"
     action = readiness.get("userAction") or "在管家设置检查该执行者后重试"
@@ -240,8 +240,6 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             raise _ToolError("E_MANAGED_OPTIONS", "管理型会话必须保留执行者，并使用支持的权限档")
         if args.get("effort") not in (None, "product_default", *adapter.managed_efforts):
             raise _ToolError("E_MANAGED_EFFORT", "请使用该思考档对应的原生模型 ID")
-    if web_direct and (error := orders.validate_options(args, backend)):
-        return {"accepted": False, "error": error, "isError": True}
     if roots and not _within(cwd_raw, roots):
         return {
             "accepted": False,
@@ -307,10 +305,19 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             "cwd": str(cwd),
             "isError": True,
         }
+    if web_direct and (error := orders.validate_options(args, backend)):
+        return {"accepted": False, "error": error, "isError": True}
     valid, errors = orders.validate_order_contract(order)
     if not valid:
         raise _ToolError(errors[0]["code"], errors[0]["detail"])
 
+    return _submit_dispatch(ctx, order, previous, managed=managed, web_direct=web_direct)
+
+
+def _submit_dispatch(ctx: McpContext, order: dict, previous: dict | None, *,
+                     managed: bool, web_direct: bool) -> dict:
+    backend = order.get("backend")
+    pinned_backend = None
     queue_verdict = None
     admitted = False
     if not web_direct:
@@ -351,49 +358,8 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             return unavailable
 
     try:
-        if managed:
-            reserve_order = order if (web_direct or previous is None) else {**order, "backend": pinned_backend}
-            try:
-                managed_cli.reserve(ctx.runs_root(), reserve_order, previous)
-            except ValueError as exc:
-                raise _continue_error(str(exc)) from exc
-            if reserve_order is not order:
-                reserve_order.pop("backend", None)
-                order.update(reserve_order)
-        run_dir = ctx.runs_root() / order["runId"]
-        run_dir.mkdir(parents=True, exist_ok=False)
-        order_path = run_dir / "order.json"
-        write_json(order_path, order)
-        if order.get("parentRunId"):
-            parent_chain.register_child(ctx.runs_root(), order["parentRunId"], order["runId"])
-        Path(order["promptFile"]).write_text(dispatch_template.render_dispatch_prompt(order), encoding="utf-8")
-        monitor.write_expected(run_dir, order["runId"], order["requestId"])
-        log_path = run_dir / "dispatch-runner.log"
-        chain_path = run_dir / "chain-result.json"
-        identity = {"runId": order["runId"], "requestId": order["requestId"], "backend": order.get("backend")}
-        try:
-            ctx.spawn_runner_detached(
-                [*ctx.runner_command, str(order_path), str(chain_path)],
-                log_path,
-            )
-        except OSError as exc:
-            ctx.log(f"runner failed to start for {order['runId']}: {exc}")
-            error = "E_RUNNER_START"
-            try:
-                dispatch_queue.cancel(order["runId"])
-            except Exception as cleanup_exc:
-                ctx.log(f"queue cancel after runner-start failure: {cleanup_exc!r}")
-            write_json(
-                chain_path,
-                {**identity, "order": order, "accepted": False, "error": error, "receipt": {"accepted": False, "dispatchState": "not_sent", "error_code": error}},
-            )
-            return {
-                "runId": order["runId"],
-                "accepted": False,
-                "error": error,
-                "detail": "派工进程未启动，请重试一次；仍失败请查看该 run 目录下的 dispatch-runner.log",
-                "isError": True,
-            }
+        return _launch_dispatch(ctx, order, previous, managed=managed, pinned_backend=pinned_backend,
+                                queue_verdict=queue_verdict)
     except Exception:
         if admitted:
             try:
@@ -402,6 +368,53 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
                 ctx.log(f"queue cancel after pre-launch failure for {order['runId']}: {cleanup_exc!r}")
         raise
 
+
+def _launch_dispatch(ctx: McpContext, order: dict, previous: dict | None, *, managed: bool,
+                     pinned_backend: str | None, queue_verdict: dict | None) -> dict:
+    root = ctx.runs_root()
+    if managed:
+        reserve_order = order if (pinned_backend is None) else {**order, "backend": pinned_backend}
+        try:
+            managed_cli.reserve(root, reserve_order, previous)
+        except ValueError as exc:
+            raise _continue_error(str(exc)) from exc
+        if reserve_order is not order:
+            reserve_order.pop("backend", None)
+            order.update(reserve_order)
+    run_dir = root / order["runId"]
+    run_dir.mkdir(parents=True, exist_ok=False)
+    order_path = run_dir / "order.json"
+    write_json(order_path, order)
+    if order.get("parentRunId"):
+        parent_chain.register_child(root, order["parentRunId"], order["runId"])
+    Path(order["promptFile"]).write_text(dispatch_template.render_dispatch_prompt(order), encoding="utf-8")
+    monitor.write_expected(run_dir, order["runId"], order["requestId"])
+    log_path = run_dir / "dispatch-runner.log"
+    chain_path = run_dir / "chain-result.json"
+    identity = {"runId": order["runId"], "requestId": order["requestId"], "backend": order.get("backend")}
+    try:
+        ctx.spawn_runner_detached(
+            [*ctx.runner_command, str(order_path), str(chain_path)],
+            log_path,
+        )
+    except OSError as exc:
+        ctx.log(f"runner failed to start for {order['runId']}: {exc}")
+        error = "E_RUNNER_START"
+        try:
+            dispatch_queue.cancel(order["runId"])
+        except Exception as cleanup_exc:
+            ctx.log(f"queue cancel after runner-start failure: {cleanup_exc!r}")
+        write_json(
+            chain_path,
+            {**identity, "order": order, "accepted": False, "error": error, "receipt": {"accepted": False, "dispatchState": "not_sent", "error_code": error}},
+        )
+        return {
+            "runId": order["runId"],
+            "accepted": False,
+            "error": error,
+            "detail": "派工进程未启动，请重试一次；仍失败请查看该 run 目录下的 dispatch-runner.log",
+            "isError": True,
+        }
     return _dispatch_response(order, run_dir, queue_verdict=queue_verdict)
 
 

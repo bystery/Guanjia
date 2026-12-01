@@ -338,25 +338,8 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             last_heartbeat = now
 
     gate = None
-    try:
-      # 会话建立并发闸：多路并发派工同时进入 spawn→initialize→session/new 握手
-      # 会集体撞 E_SESSION_SETUP_TIMEOUT；跨进程 2 槽位把
-      # 同时建会话的进程数压到上限、其余排队递补。只包建立阶段（秒级），绝不包
-      # prompt 执行。闸等待超时转 AcpWaitTimeout(method="session-gate")——裸
-      # TimeoutError 是 OSError 子类，不转会被下方 except 误标成本地等待类错误，
-      # 且 dispatchState 仍是 not_sent，正好落入 E_SESSION_SETUP_TIMEOUT 语义。
-        try:
-          # 闸目录放 data_dir()/locks（不放 runs_root——inflight 扫描与 GC
-          # 的保留名单只认 runs 根下的已知非 run 目录，锁文件混进去是跨模块污染）。
-          # GUANJIA_DATA_DIR 由 launch_mcp/_runner_extra_env 统一注入，跨进程同根。
-            gate = _acquire_setup_slot(
-                Path(_data_dir()) / "locks",
-                timeout_s=DEFAULT_GATE_TIMEOUT_S)
-        except TimeoutError as exc:
-            raise AcpWaitTimeout("会话建立并发闸等待超时（槽位全忙）：%s" % exc,
-                                 method="session-gate") from exc
-        client = Acp(command, cwd, env)
-        client.permission_access = profile.get("access")
+    def _prepare_native_session():
+        nonlocal native
         initialized = client.call("initialize", {"protocolVersion": 1, "clientCapabilities": {},
                                                   "clientInfo": {"name": "guanjia", "version": "1"}})
         if initialized.get("protocolVersion") != 1:
@@ -406,15 +389,9 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             effective["thoughtLevelReadBack"] = verified_effort
         if effective:
             receipt["effectiveConfig"] = effective
-        if (run_dir / "cancel-request.json").is_file():
-            receipt.update(dispatchState="cancelled", error_code="E_CANCELLED_BEFORE_SEND")
-            state("cancelled")
-            return _reply_contract(receipt)
-        gate.release()
-        gate = None
-        receipt["dispatchState"] = "unknown"
-        result = client.call("session/prompt", {"sessionId": native, "prompt": [{"type": "text", "text": prompt}]},
-                             timeout=timeout_s, observe=observe, request_cancel=request_cancel)
+        return args, model, mode, verified_effort, effective
+
+    def _archive_native_turn(result, args, model, mode, verified_effort, effective):
         reason = result.get("stopReason")
         usage = result.get("usage")
         token_fields = ("inputTokens", "outputTokens", "cachedReadTokens",
@@ -472,6 +449,37 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                 warnings.append("模型回读未确认或与请求不一致；配置符合性单独标注")
             receipt["warnings"] = warnings
         state(receipt["dispatchState"])
+
+    try:
+      # 会话建立并发闸：多路并发派工同时进入 spawn→initialize→session/new 握手
+      # 会集体撞 E_SESSION_SETUP_TIMEOUT；跨进程 2 槽位把
+      # 同时建会话的进程数压到上限、其余排队递补。只包建立阶段（秒级），绝不包
+      # prompt 执行。闸等待超时转 AcpWaitTimeout(method="session-gate")——裸
+      # TimeoutError 是 OSError 子类，不转会被下方 except 误标成本地等待类错误，
+      # 且 dispatchState 仍是 not_sent，正好落入 E_SESSION_SETUP_TIMEOUT 语义。
+        try:
+          # 闸目录放 data_dir()/locks（不放 runs_root——inflight 扫描与 GC
+          # 的保留名单只认 runs 根下的已知非 run 目录，锁文件混进去是跨模块污染）。
+          # GUANJIA_DATA_DIR 由 launch_mcp/_runner_extra_env 统一注入，跨进程同根。
+            gate = _acquire_setup_slot(
+                Path(_data_dir()) / "locks",
+                timeout_s=DEFAULT_GATE_TIMEOUT_S)
+        except TimeoutError as exc:
+            raise AcpWaitTimeout("会话建立并发闸等待超时（槽位全忙）：%s" % exc,
+                                 method="session-gate") from exc
+        client = Acp(command, cwd, env)
+        client.permission_access = profile.get("access")
+        args, model, mode, verified_effort, effective = _prepare_native_session()
+        if (run_dir / "cancel-request.json").is_file():
+            receipt.update(dispatchState="cancelled", error_code="E_CANCELLED_BEFORE_SEND")
+            state("cancelled")
+            return _reply_contract(receipt)
+        gate.release()
+        gate = None
+        receipt["dispatchState"] = "unknown"
+        result = client.call("session/prompt", {"sessionId": native, "prompt": [{"type": "text", "text": prompt}]},
+                             timeout=timeout_s, observe=observe, request_cancel=request_cancel)
+        _archive_native_turn(result, args, model, mode, verified_effort, effective)
     except (AcpError, OSError, ValueError) as exc:
         receipt.update(error=redact(str(exc)), reply=redact("".join(chunks)))
         if isinstance(exc, AcpWaitTimeout):

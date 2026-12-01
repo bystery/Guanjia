@@ -2,6 +2,7 @@
 """MCP stdio server: exposes the 7 host tools plus panel UI resources."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -11,7 +12,6 @@ import traceback
 from functools import partial
 from pathlib import Path
 
-import routes
 from butler_lib import runtime_config, setup_probe
 from butler_lib.backends import REGISTRY
 from butler_lib.jsonrpc import response as _resp, serve
@@ -40,7 +40,7 @@ SERVER_INFO = {"name": "guanjia", "version": app_version()}
 PICKER_URI = "ui://guanjia/model-picker.html"
 PICKER_MIME = "text/html;profile=mcp-app"
 PICKER_PAGE = Path(__file__).with_name("panel") / "index.html"
-BASE_DIR = Path(routes.__file__).resolve().parent
+BASE_DIR = Path(runtime_config.__file__).resolve().parents[1]
 
 
 def _log(*args) -> None:
@@ -350,7 +350,7 @@ def _start_fixed_panel():
     try:
         picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context, None))
     except (OSError, RuntimeError) as exc:
-        _log("panel startup failed:", type(exc).__name__, exc)
+        _log("配置面板未启动，MCP 工具仍可使用。可用 GUANJIA_PICKER_PORT 指定其他端口。", exc)
         return None
     _context.local_pickers[_context.connection_scope] = picker
     _log(f"panel at {picker.url}{'（复用既有实例）' if reused else ''}")
@@ -358,8 +358,10 @@ def _start_fixed_panel():
 
 
 def panel_main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8")
+    runtime_config.data_dir()
     picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context, None))
-    print(f"管家面板已启动：{picker.url}" if not reused else f"复用管家面板：{picker.url}")
+    print(f"管家面板已启动：{picker.url}" if not reused else f"复用管家面板：{picker.url}", flush=True)
     if not reused:
         try:
             picker.wait()
@@ -370,7 +372,10 @@ def panel_main() -> int:
     return 0
 
 
-def main(*, launcher: Path | None = None) -> int:
+def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    sys.stderr.reconfigure(encoding="utf-8", newline="\n")
     if launcher is not None:
         command = (sys.executable, "-X", "utf8", str(launcher))
         _context.runner_command = (*command, "--dispatch-worker")
@@ -381,7 +386,8 @@ def main(*, launcher: Path | None = None) -> int:
             setup_probe.run(apply=True)
         except OSError as exc:
             _log("installation probe:", type(exc).__name__)
-        _start_fixed_panel()
+        if start_panel:
+            _start_fixed_panel()
         return serve(_handle, _log)
     finally:
         for picker in _context.local_pickers.values():
@@ -389,5 +395,12 @@ def main(*, launcher: Path | None = None) -> int:
         _context.local_pickers.clear()
 
 
+def cli_main() -> int:
+    parser = argparse.ArgumentParser(description="Start the Guanjia MCP server over stdio.")
+    parser.add_argument("--no-panel", action="store_true", help="skip starting the loopback panel")
+    args = parser.parse_args()
+    return main(start_panel=not args.no_panel)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli_main())

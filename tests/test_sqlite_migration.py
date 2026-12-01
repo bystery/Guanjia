@@ -82,7 +82,8 @@ class SqliteMigrationTests(unittest.TestCase):
             encoding="utf-8",
         )
         (self.base / "executor-policy.json").write_text(
-            json.dumps({"codex_cli": {"enabled": True, "access": "accept-edits", "defaultModel": "gpt-5"}}),
+            json.dumps({"codex_cli": {"enabled": True, "access": "accept-edits",
+                                      "defaultModel": "gpt-5", "maxAccountInFlight": 0}}),
             encoding="utf-8",
         )
         sa = self.base / "session-access"
@@ -125,6 +126,7 @@ class SqliteMigrationTests(unittest.TestCase):
         self.assertTrue(dispatch_queue.release_slot("active"))
 
         self.assertEqual(executor_policy.read("codex")["access"], "accept-edits")
+        self.assertNotIn("maxAccountInFlight", executor_policy.read("codex"))
         self.assertEqual(session_access.read_allowed(), ["codex", "zcode"])
         self.assertEqual(
             session_access.account_policy("owner:s1", "codex"),
@@ -132,8 +134,15 @@ class SqliteMigrationTests(unittest.TestCase):
         )
         self.assertEqual(catalog.read_selection(), {"backend": "codex", "model": "gpt-5"})
         self.assertEqual(runtime_config.host_context("sess-1")["cwd"], str(self.base))
-        self.assertEqual(install_paths._saved(), {"GUANJIA_NODE": "C:/node.exe"})
+        self.assertEqual(install_paths.saved_paths(), {"GUANJIA_NODE": "C:/node.exe"})
         self.assertTrue((self.base / db.DB_FILENAME).is_file())
+
+    def test_deleted_database_reinitializes_in_same_process(self) -> None:
+        db.set_kv("before_reset", True)
+        db.db_path().unlink()
+        db.set_kv("after_reset", True)
+        self.assertTrue(db.get_kv("after_reset"))
+        self.assertIsNone(db.get_kv("before_reset"))
 
 
 if __name__ == "__main__":

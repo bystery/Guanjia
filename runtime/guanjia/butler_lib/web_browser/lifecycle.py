@@ -66,7 +66,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -137,9 +136,10 @@ class ChatLifecycle:
         self.probe_timeout_s = probe_timeout_s
   # Local safety cap for attachments; a site adapter may declare a smaller
   # known limit via upload_capability["max_file_size"].
-        self.attachment_max_bytes = attachment_max_bytes
-        self.upload_timeout_s = upload_timeout_s
-        self.upload_interval_s = upload_interval_s
+        self._attachments = _att.AttachmentContext(
+            adapter, self._result, self._log, clock, sleeper,
+            attachment_max_bytes, upload_timeout_s, upload_interval_s,
+        )
 
   # -- public entry points ----------------------------------------------
 
@@ -195,12 +195,12 @@ class ChatLifecycle:
         """Pre-check capability and inline attachments before or after wait_ready."""
         if not attachments:
             return prompt, None, False, None
-        cap_err = self._attachment_capability_error(request_id)
+        cap_err = _att.attachment_capability_error(self._attachments, request_id)
         raw_cap = getattr(self.adapter, "upload_capability", None)
         cap = raw_cap if isinstance(raw_cap, dict) else {}
         native_first = bool(cap.get("native_upload")) and _has(self.adapter, "upload_attachments")
         if not native_first:
-            inline, inline_err = self._inline_attachments(attachments, request_id=request_id)
+            inline, inline_err = _att.inline_attachments(self._attachments, attachments, request_id=request_id)
             if inline is None:
                 return prompt, None, False, (
                     inline_err or cap_err or self._result(
@@ -228,7 +228,7 @@ class ChatLifecycle:
                 except Exception:
                     mounted = False
             if not mounted:
-                inline, inline_err = self._inline_attachments(attachments or [], request_id=request_id)
+                inline, inline_err = _att.inline_attachments(self._attachments, attachments or [], request_id=request_id)
                 if inline is None:
                     return inline_err or self._result(
                         STATUS_BLOCKED, "E_ATTACHMENT_UNSUPPORTED",
@@ -250,7 +250,7 @@ class ChatLifecycle:
                                 site_terminal={"stopVisible": disc.get("stopVisible")})
         files: Optional[List[Dict[str, Any]]] = None
         if attachments and inline is None:
-            files, att_err = self._validate_attachments(attachments, request_id=request_id, identity=identity)
+            files, att_err = _att.validate_attachments(self._attachments, attachments, request_id=request_id, identity=identity)
             if att_err is not None:
                 return att_err
         baseline = await adapter.pre_send_baseline()
@@ -275,10 +275,11 @@ class ChatLifecycle:
             journal.update(attachments={"state": "validated", "files": files})
             self._log(journal, "attachment manifest persisted (%d files, size+mtime before upload)" % len(files))
             try:
-                up_err = await self._upload_attachments(journal, files, request_id, raise_on_recoverable=True)
+                up_err = await _att.upload_attachments(self._attachments, journal, files, request_id, raise_on_recoverable=True)
             except AttachmentUploadError as exc:
-                appendix, fallback_err = await self._inline_after_upload_failure(
-                    journal, list(attachments or []), exc, request_id)
+                appendix, fallback_err = await _att.inline_after_upload_failure(
+                    self._attachments, journal, list(attachments or []), exc, request_id,
+                )
                 if fallback_err is not None:
                     return fallback_err
                 prompt = prompt + appendix
@@ -296,7 +297,7 @@ class ChatLifecycle:
         if err is not None:
             return err
         if files:
-            self._bind_attachments(journal, user_ref or {}, binding)
+            _att.bind_attachments(self._attachments, journal, user_ref or {}, binding)
         self._refresh_chat_identity(journal, binding.conversation_id)
         return await self._observe(journal, binding, prompt, request_id)
 
@@ -409,46 +410,6 @@ class ChatLifecycle:
     STATUS_BLOCKED = STATUS_BLOCKED
     INLINE_TEXT_MAX_TOTAL_BYTES = _att.INLINE_TEXT_MAX_TOTAL_BYTES
     INLINE_TEXT_MAX_FILES = _att.INLINE_TEXT_MAX_FILES
-    _INLINE_TEXT_SUFFIXES = _att.INLINE_TEXT_SUFFIXES
-
-    def _inline_attachments(self, attachments: List[str],
-                            *, request_id: str) -> Tuple[Optional[Tuple[str, Dict[str, Any]]],
-                                                         Optional[LifecycleResult]]:
-        return _att.inline_attachments(self, attachments, request_id=request_id)
-
-    def _attachment_capability_error(self, request_id: str,
-                                     identity: Optional[Dict[str, Any]] = None) -> Optional[LifecycleResult]:
-        return _att.attachment_capability_error(self, request_id, identity)
-
-    def _validate_attachments(self, attachments: List[str], *, request_id: str,
-                              identity: Dict[str, Any]) -> Tuple[Optional[List[Dict[str, Any]]],
-                                                                 Optional[LifecycleResult]]:
-        return _att.validate_attachments(self, attachments, request_id=request_id, identity=identity)
-
-    async def _upload_attachments(self, journal: SendJournal, files: List[Dict[str, Any]],
-                                  request_id: str, *,
-                                  raise_on_recoverable: bool = False) -> Optional[LifecycleResult]:
-        return await _att.upload_attachments(
-            self, journal, files, request_id, raise_on_recoverable=raise_on_recoverable)
-
-    async def _inline_after_upload_failure(
-            self, journal: SendJournal, attachments: List[str], exc: AttachmentUploadError,
-            request_id: str) -> Tuple[Optional[str], Optional[LifecycleResult]]:
-        return await _att.inline_after_upload_failure(self, journal, attachments, exc, request_id)
-
-    def _bind_attachments(self, journal: SendJournal, user_ref: Dict[str, Any],
-                          binding: Binding) -> None:
-        _att.bind_attachments(self, journal, user_ref, binding)
-
-    def _record_attachments(self, journal: SendJournal, evidence: Dict[str, Any]) -> None:
-  # SendJournal.record_attachments is the authority; the update() fallback
-  # keeps the same atomic persistence for journals without the method (no
-  # second state store).
-        fn = getattr(journal, "record_attachments", None)
-        if callable(fn):
-            fn(evidence)
-        else:
-            journal.update(attachments=evidence)
 
     def _record_identity(self, journal: SendJournal, **fields: Any) -> None:
   # SendJournal.record_identity is the authority; the fallback keeps

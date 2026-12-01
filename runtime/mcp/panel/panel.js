@@ -862,7 +862,6 @@
     cancelLogin.addEventListener("click", () => checkLoginProgress("cancel"));
 
     // 只读测试：settings 单次即时探测（quotaAccount 触发 adapter.quota）；
-    // 不再叠加 queue-test，避免同一外部探针每次点测试跑两遍。
     async function testAccount(account) {
       if (accountBusy || backend.disabled) return;
       const product = backend.value;

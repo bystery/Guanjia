@@ -38,26 +38,25 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from . import dispatch_contract, fs_safety, housekeeping, managed_cli, process_identity, runtime_config
+from . import (db, dispatch_contract, fs_safety, housekeeping, managed_cli,
+               notifications, process_identity, runtime_config, workflow_index)
 from .dispatch_contract import TERMINAL_DISPATCH_STATES as _TERMINAL_DISPATCH_STATES
 from .dispatch_contract import dispatch_state as _derive_dispatch_state
 from .recovery import (CANCEL_GRACE_SECONDS, CANCEL_REQUEST_FILENAME,
                        RUNNER_PID_FILENAME)
-from .storage import file_lock, iso_epoch, now_iso, write_json
+from .storage import file_lock, iso_epoch, now_iso
 
-GC_STATE_FILENAME = "last-gc.json"
+GC_STATE_KEY = "gc.runs"
 GC_STATE_SCHEMA = "butler-runs-gc/1"
-# 删除范围版本：last-gc.json 跨升级持久，范围变化时 dryRunCount 归零重新
+# 删除范围版本：GC 状态跨升级持久，范围变化时 dryRunCount 归零重新
 # 灰度——否则旧版本攒下的 dry-run 计数会让升级后首次触发直接真删，"首次
 # 触发只统计"的承诺对升级用户落空。范围变更必须重新起算灰度。
-GC_SCOPE_VERSION = 5
+GC_SCOPE_VERSION = 6
 GC_MIN_INTERVAL_SECONDS = 3600  # 自动触发节流：每小时最多一次
 # 第一层临时产物（wb-attempt-*/CLI 原始日志/浏览器中间产物）独立保留窗：run
 # 结束后 2 小时即清，续聊/审计骨架仍按 24 小时保留（避免与跨轮 continueFrom 冲突）。
@@ -88,11 +87,6 @@ _RUN_EVIDENCE_PREFIXES = ("steer-",)
 # browser/ 内只清中间产物：journal.json 是发送状态机账本、evidence.json 是
 # 外部证据、reply.md 是网页 run 的回复正文，三者同样不可再生。
 _BROWSER_KEEP_NAMES = frozenset({"evidence.json", "journal.json", "reply.md"})
-# workflow 定位索引（cwd 下指针表，mcp_server 维护最新在前/上限 20）：文件名与
-# schema 是跨进程文件约定；GC 属 butler_lib 层，不能反向依赖 runtime/mcp，故在
-# 这里按同一纪律（file_lock + storage.write_json 原子写）只删过期条目。
-_WORKFLOW_INDEX_NAME = ".butler-workflow-index.json"
-_WORKFLOW_INDEX_SCHEMA = "butler-workflow-index/1"
 _WORKFLOW_DIR_PREFIX = ".butler-workflow-"
 # 磁盘维护按天节流：单轮可能遍历数百 MB 缓存，比 GC 本身贵一个量级，
 # 挂在每小时触发的 GC 尾部但每天最多跑一次。
@@ -151,7 +145,7 @@ def _failure_evidence(run_dir: Path, receipt, chain, pid_source) -> str | None:
         return "facts.execution.status=" + status
     if not (run_dir / RUNNER_PID_FILENAME).is_file():
         return None
-    pids = pid_source() if pid_source is not None else _system_pid_set()
+    pids = pid_source() if pid_source is not None else process_identity.system_pids()
     try:
         return "runner-pid-dead" if runner_pid_dead(run_dir, pids) else None
     except Exception:
@@ -248,7 +242,7 @@ def _gc_candidate(run_dir: Path, cutoff: float, pid_source=None,
             return None  # 僵尸兜底未到窗
         if (run_dir / RUNNER_PID_FILENAME).is_file():
             try:
-                pids = pid_source() if pid_source is not None else _system_pid_set()
+                pids = pid_source() if pid_source is not None else process_identity.system_pids()
                 if not runner_pid_dead(run_dir, pids):
                     return None  # 进程仍活/无法证死：绝不按僵尸删
             except Exception:
@@ -265,41 +259,13 @@ def _gc_candidate(run_dir: Path, cutoff: float, pid_source=None,
             "backend": backend, "evidence": evidence}
 
 
-def _system_pid_set() -> set | None:
-    """全量系统 PID 表（tasklist 一次 ≈0.5s）：批量预筛替代逐 run 探活——
-    逐个 process_identity.is_alive 每次要起一个 tasklist 子进程，几百个
-    候选会拖到分钟级。与 process_identity._os_alive 同源同判（同一种
-    输出解析），表内缺失即确死；表内命中仍要 is_alive 按 createTime 核
-    身份（防 PID 复用）。tasklist 不可用 → None（回退逐个探活，正确性优先）。"""
-    try:
-        result = subprocess.run(["tasklist", "/NH"], capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=30,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except Exception:
-        return None
-    if result.returncode != 0:
-        return None
-    pids = set()
-    for line in (result.stdout or "").splitlines():
-        tokens = line.split()
-        if len(tokens) >= 2 and tokens[1].isdigit():
-            pids.add(int(tokens[1]))
-    return pids or None
-
-
 def runner_pid_dead(run_dir: Path, pid_set: set | None) -> bool:
     """runner.pid 在案时进程是否确死。pid 无法解析/探活失败/无法证实死亡
     → False（保留，fail-closed）；pid 文件缺失由调用方视为满足，不进这里。
-    createTime 只与 runner.pid 里的 pid 配对（语义同 recovery._run_pid_identity）。"""
-    meta = managed_cli.read(run_dir / RUNNER_PID_FILENAME)
-    try:
-        pid = int(meta.get("pid"))
-    except (TypeError, ValueError):
+    createTime 只与 runner.pid 里的 pid 配对（语义同 process_identity.read_runner_identity）。"""
+    pid, create = process_identity.read_runner_identity(run_dir / RUNNER_PID_FILENAME)
+    if pid is None:
         return False
-    try:
-        create = int(meta.get("createTime")) if meta.get("createTime") is not None else None
-    except (TypeError, ValueError):
-        create = None
     if pid_set is not None and pid not in pid_set:
         return True  # 全量进程表无此 pid：确死，无需再逐个探活
     return process_identity.is_alive(pid, create) is False
@@ -316,7 +282,7 @@ class _PidBatch:
 
     def __call__(self):
         if not self._loaded:
-            self._pids = _system_pid_set()
+            self._pids = process_identity.system_pids()
             self._loaded = True
         return self._pids
 
@@ -371,6 +337,7 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
             out["kept"] += 1
         else:
             candidates.append((child, verdict))
+    _gc_notifications(runs_root, cutoff, out, dry_run)
     candidates.sort(key=lambda pair: pair[1]["ageEpoch"])  # 最老优先：分批排空先清最陈旧
     for child, verdict in candidates:
         if (child / RUNNER_PID_FILENAME).is_file():
@@ -405,7 +372,6 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
         if len(out["examples"]) < _EXAMPLES_LIMIT:
             out["examples"].append(example)
     _gc_orphan_sessions(runs_root, out, dry_run)
-    _gc_notifications(runs_root, cutoff, out, dry_run)
     _sweep_run_workdirs(children, temp_cutoff, out, dry_run and not force_temp)
     _sweep_workflow_indexes(cwds, cutoff, out, dry_run)
     _sweep_workflow_copies(cwds, cutoff, out, dry_run)
@@ -706,55 +672,27 @@ def _filter_index_items(items: list, cutoff: float):
 
 
 def _sweep_workflow_indexes(cwds, cutoff: float, out: dict, dry_run: bool) -> None:
-    """清理 cwd 下 .butler-workflow-index.json 的过期定位指针。
-
-    写回沿用同一纪律：file_lock(<index>.lock) 内重读再写（并发 _workflow_index_add
-    刚插入的条目不会被旧快照覆盖），storage.write_json 原子替换。索引损坏时保留
-    原样并计 errors——绝不按猜测重建。"""
     report = {"examined": 0, "removed": 0, "kept": 0, "errors": 0, "examples": []}
     out["workflowIndexes"] = report
-    for cwd in cwds:
-        idx = Path(cwd) / _WORKFLOW_INDEX_NAME
-        if not idx.is_file():
-            continue
-        report["examined"] += 1
-        if dry_run:
-            try:
-                raw = json.loads(idx.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                report["errors"] += 1
-                _example_bucket(report, {"index": str(idx), "reason": "unreadable",
-                                         "detail": str(exc)})
-                continue
-            if not isinstance(raw, dict) or not isinstance(raw.get("workflows"), list):
-                report["errors"] += 1
-                _example_bucket(report, {"index": str(idx), "reason": "malformed"})
-                continue
-            keep, dropped = _filter_index_items(raw["workflows"], cutoff)
-            report["removed"] += len(dropped)
-            report["kept"] += len(keep)
-            for entry, reason in dropped[:_EXAMPLES_LIMIT]:
-                _example_bucket(report, {"index": str(idx), "reason": reason,
-                                         "workflowId": entry.get("workflowId")})
-            continue
+    projects = {os.path.normcase(str(Path(cwd).resolve())): Path(cwd)
+                for cwd in [*cwds, *workflow_index.projects()]}
+    for cwd in projects.values():
         try:
-            with file_lock(idx.with_suffix(".lock")):
-                raw = json.loads(idx.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict) or not isinstance(raw.get("workflows"), list):
-                    raise ValueError("索引结构不可信（workflows 非数组）")
-                keep, dropped = _filter_index_items(raw["workflows"], cutoff)
-                if dropped:
-                    write_json(idx, {"schema": raw.get("schema") or _WORKFLOW_INDEX_SCHEMA,
-                                     "workflows": keep})
-                    report["removed"] += len(dropped)  # 写回成功后才计数
-                    for entry, reason in dropped[:_EXAMPLES_LIMIT]:
-                        _example_bucket(report, {"index": str(idx), "reason": reason,
-                                                 "workflowId": entry.get("workflowId")})
-                report["kept"] += len(keep)
+            result = workflow_index.prune(
+                cwd, lambda items: _filter_index_items(items, cutoff), dry_run=dry_run,
+            )
         except (OSError, ValueError) as exc:
-            report["errors"] += 1  # 损坏/不可写：保留原样，如实计数
-            _example_bucket(report, {"index": str(idx), "reason": "unreadable",
-                                     "detail": str(exc)})
+            report["errors"] += 1
+            _example_bucket(report, {"cwd": str(cwd), "reason": "unreadable", "detail": str(exc)})
+            continue
+        if result is None:
+            continue
+        keep, dropped = result
+        report["examined"] += 1
+        report["kept"] += len(keep)
+        report["removed"] += len(dropped)
+        for entry, reason in dropped[:_EXAMPLES_LIMIT]:
+            _example_bucket(report, {"cwd": str(cwd), "reason": reason, "workflowId": entry.get("workflowId")})
 
 
 def _git_worktree_remove(path: Path) -> bool:
@@ -907,110 +845,57 @@ def _sweep_workflow_copies(cwds, cutoff: float, out: dict, dry_run: bool) -> Non
 
 # 通知不是账本（回执/chain-result 才是），且"已消费"必须由 ack 证明：只有 run
 # 目录在案且有 notification-ack.json、且通知文件与 ack 都超保留窗才删；未 ack /
-# run 已不存在的不按已消费删（主会话可能还没读到）。journal.jsonl 仍按保尾截断。
+# run 已不存在的不按已消费删（主会话可能还没读到）。
 # RESERVED_NAMES 继续挡住主扫描循环（非 run 目录不进 run 判定）。
-_NOTIFICATIONS_JOURNAL_KEEP = 300
-
-
-def _notification_run_id(path: Path) -> str | None:
-    """notif-<seq>-<runId>.json（routes._notify 命名约定）→ runId。
-
-    runId 必须是单个目录名（拒绝分隔符/点目录）：文件名驱动路径拼接，绝不允许
-    用文件名把 ack 探测带出 runs 根。"""
-    stem = path.name[:-len(".json")] if path.name.endswith(".json") else ""
-    parts = stem.split("-", 2)
-    if len(parts) != 3 or parts[0] != "notif" or not parts[2]:
-        return None
-    run_id = parts[2]
-    if Path(run_id).name != run_id or run_id in (".", ".."):
-        return None
-    return run_id
-
-
 def _gc_notifications(runs_root: Path, cutoff: float, out: dict, dry_run: bool) -> None:
-    ndir = Path(runs_root) / "notifications"
     report = {"examined": 0, "removed": 0, "kept": 0, "errors": 0, "examples": []}
     out["consumedNotifications"] = report
-    try:
-        for f in sorted(ndir.glob("notif-*.json")):
-            report["examined"] += 1
-            run_id = _notification_run_id(f)
-            run_dir = (Path(runs_root) / run_id) if run_id else None
-            ack = (run_dir / "notification-ack.json") if run_dir is not None else None
-            if run_dir is None or not run_dir.is_dir() or not ack.is_file():
-                report["kept"] += 1  # 未 ack / run 不在案：不按已消费删
+    consumed = []
+    for seq, run_id, notif, created in notifications.records(runs_root, dry_run=dry_run):
+        report["examined"] += 1
+        run_dir = runs_root / run_id
+        ack = run_dir / "notification-ack.json"
+        if fs_safety.is_link_or_junction(run_dir) or fs_safety.is_link_or_junction(ack):
+            report["kept"] += 1
+            continue
+        if created > cutoff or not ack.is_file():
+            report["kept"] += 1
+            continue
+        try:
+            if ack.stat().st_mtime > cutoff:
+                report["kept"] += 1
                 continue
-            try:
-                if f.stat().st_mtime > cutoff or ack.stat().st_mtime > cutoff:
-                    report["kept"] += 1  # 未到保留窗截止
-                    continue
-            except OSError as exc:
-                report["errors"] += 1
-                _example_bucket(report, {"notification": f.name, "reason": "stat-failed",
-                                         "detail": str(exc)})
-                continue
-            notif = managed_cli.read(f)
-            ack_data = managed_cli.read(ack)
-            event = notif.get("eventId")
-            if event and ack_data.get("eventId") and ack_data["eventId"] != event:
-                report["kept"] += 1  # 同一 run 的后续轮已重新 ack：旧通知消费证据不成立
-                continue
-            if not dry_run:
-                try:
-                    f.unlink()
-                except OSError as exc:
-                    report["errors"] += 1
-                    report["kept"] += 1
-                    _example_bucket(report, {"notification": f.name,
-                                             "reason": "remove-failed", "detail": str(exc)})
-                    print("guanjia: runs gc notification remove failed %s: %s"
-                          % (f, exc), file=sys.stderr)
-                    continue
-            report["removed"] += 1
-            _example_bucket(report, {"notification": f.name, "reason": "consumed"})
-        nj = ndir / "journal.jsonl"
-        if nj.is_file():
-          # 与 routes._trim_journal 同款：锁内读改写 + .tmp + os.replace。
-          # 裸 open("w") 截断会吞掉并发 _notify 追加的行，进程被杀还可能留
-          # 下半截 journal；routes._notify 持同一把 .lock 追加，锁口径一致。
-            with file_lock(nj.with_suffix(".lock")):
-                with nj.open("r", encoding="utf-8") as fh:
-                    lines = fh.readlines()
-                if len(lines) > _NOTIFICATIONS_JOURNAL_KEEP:
-                    if not dry_run:
-                        tmp = nj.with_suffix(".jsonl.tmp")
-                        tmp.write_text("".join(lines[-_NOTIFICATIONS_JOURNAL_KEEP:]),
-                                       encoding="utf-8")
-                        os.replace(tmp, nj)
-                    report["removed"] += 1
-    except OSError as exc:
-        print("guanjia: runs gc notifications failed: %s" % exc, file=sys.stderr)
-        report["errors"] += 1
-        out["errors"] += 1
-        return
-    if report["removed"]:
-        out["removedNotifications"] = report["removed"]
+        except FileNotFoundError:
+            report["kept"] += 1
+            continue
+        ack_data = managed_cli.read(ack)
+        if ack_data.get("acknowledged") is not True or ack_data.get("eventId") != notif["eventId"]:
+            report["kept"] += 1
+            continue
+        consumed.append(seq)
+        _example_bucket(report, {"notification": notif["notificationId"], "reason": "consumed"})
+    if not dry_run:
+        notifications.remove(runs_root, consumed)
+    report["removed"] = len(consumed)
+    if consumed:
+        out["removedNotifications"] = len(consumed)
 
-
-# ---------------------------------------------------------------------------
-# 自动触发（每小时最多一次，灰度先 dry_run）
-# ---------------------------------------------------------------------------
 
 def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
     """status 尾部挂的自动 GC 入口（调用方负责兜异常）：每小时最多一次；
     首次触发只 dry_run 统计、连续第二次触发才真删（灰度：先看统计再动手）。
     磁盘维护（housekeeping）同点挂载但按天节流，报告并入返回值的
-    housekeeping 键。触发时间/计数/维护时间落 data_dir()/last-gc.json。不加锁：
-    双 MCP 并发同时触发时 rmtree 失败会被按目录计数跳过、状态文件后写覆盖先写，
-    代价可忽略；为 GC 加长持锁反而会阻塞并发 status。"""
+    housekeeping 键。通过短 SQLite 事务认领这一轮，扫描期间不持数据库写锁。"""
     runs_root = Path(runs_root)
     if not runs_root.is_dir():
         return None
     now = time.time() if now is None else now
-    state = managed_cli.read(runtime_config.data_dir() / GC_STATE_FILENAME)
-    last = state.get("lastTriggerAt")
-    if isinstance(last, (int, float)) and now - last < GC_MIN_INTERVAL_SECONDS:
-        return None
+    with db.transaction() as conn:
+        state = db.read_kv(conn, GC_STATE_KEY, {})
+        last = state.get("lastTriggerAt")
+        if isinstance(last, (int, float)) and now - last < GC_MIN_INTERVAL_SECONDS:
+            return None
+        db.write_kv(conn, GC_STATE_KEY, {**state, "lastTriggerAt": now})
     dry_runs = state.get("dryRunCount")
     dry_runs = dry_runs if isinstance(dry_runs, int) and dry_runs >= 0 else 0
     if state.get("scopeVersion") != GC_SCOPE_VERSION:
@@ -1029,7 +914,7 @@ def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
         result["housekeeping"] = housekeeping_report
     summary = {key: result.get(key) for key in
                ("examined", "removed", "removedSessions", "kept", "errors", "deferred")}
-    write_json(runtime_config.data_dir() / GC_STATE_FILENAME, {
+    finished = {
         "schema": GC_STATE_SCHEMA,
         "scopeVersion": GC_SCOPE_VERSION,
         "lastTriggerAt": now,
@@ -1038,7 +923,10 @@ def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
         "lastMode": "dry-run" if dry_run else "delete",
         "lastHousekeepingAt": last_housekeeping,
         "lastResult": summary,
-    })
+    }
+    with db.transaction() as conn:
+        if db.read_kv(conn, GC_STATE_KEY, {}).get("lastTriggerAt") == now:
+            db.write_kv(conn, GC_STATE_KEY, finished)
     print("guanjia: runs gc (%s): %s" % ("dry-run" if dry_run else "delete",
                                          json.dumps(summary, ensure_ascii=False)),
           file=sys.stderr)

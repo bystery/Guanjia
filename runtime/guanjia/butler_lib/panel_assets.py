@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+from importlib.metadata import PackageNotFoundError, version
+from importlib.resources import files
 from pathlib import Path
 
 
@@ -14,12 +16,15 @@ def app_version() -> str:
     manifest = Path(__file__).resolve().parents[3] / ".qoder-plugin" / "plugin.json"
     try:
         return json.loads(manifest.read_text(encoding="utf-8"))["version"]
-    except (OSError, ValueError, KeyError):
-        return "dev"
+    except FileNotFoundError:
+        try:
+            return version("guanjia")
+        except PackageNotFoundError:
+            return "dev"
 
 
 def default_panel_entry() -> Path:
-    return Path(__file__).resolve().parents[2] / "mcp" / "panel" / "index.html"
+    return Path(files("runtime.mcp").joinpath("panel").joinpath("index.html"))
 
 
 def render_panel_html(

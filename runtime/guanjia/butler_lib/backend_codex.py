@@ -18,8 +18,7 @@ from pathlib import Path
 from . import codex_app_server, codex_login
 from .account_login import BrowserLogin, profile_directory, reported_failure
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, derive_facts, not_sent_refusal
-from .backend_runtime import (Backend, CatalogPolicy, ModelDiscovery,
-                              merge_attachments, same_path)
+from .backend_runtime import Backend, CatalogPolicy, ModelDiscovery, merge_attachments
 from .install_paths import InstallPath
 
 _DEFAULT = Path.home() / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe"
@@ -108,12 +107,17 @@ def _finalize(result: dict, profile: ExecutionProfile, *, fingerprint: str | Non
     identity_digest），邮箱不可得时放 auth.json 兜底指纹。"""
     if fingerprint is not None:
         result["managedCredentialFingerprint"] = fingerprint
-    sandbox = codex_app_server._sandbox_for(profile.get("access", "accept-edits"))
+    sandbox = codex_app_server.sandbox_for(profile.get("access", "accept-edits"))
     result["argv_flags"] = {"approvalPolicy": "never", "sandbox": sandbox,
                             "model": profile["model"],
                             "effort": profile.get("effort", "product_default"),
                             "reusedConversation": resume, "adapter": "codex"}
     result["facts"] = derive_facts({**result, "requestedModel": profile["model"]})
+    actual = (result.get("effectiveConfig") or {}).get("permissionMode")
+    if actual and actual != sandbox:
+        config = result["facts"]["config"]
+        config["status"] = "mismatch"
+        config["detail"] += f"；权限档请求 {sandbox}，客户端回读 {actual}"
     return result
 
 

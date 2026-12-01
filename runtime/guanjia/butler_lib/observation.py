@@ -248,7 +248,7 @@ def heartbeat(run_dir: Path, order: dict, *, now: float | None = None) -> dict:
 
 def artifact_evidence(run_dir: Path, order: dict) -> list:
     """预期产物落盘证据。路径解析委托 path_security.scoped_file（与
-    routes.accept_order 同一规则）——观测与验收必须看同一批文件，
+    acceptance.accept_order 同一规则）——观测与验收必须看同一批文件，
     否则"已落盘"引导会指向验收不认的路径。单项 OSError 降级不炸整体。"""
     expected = order.get("expectedArtifacts") or []
     if not expected:

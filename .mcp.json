@@ -3,7 +3,8 @@
     "guanjia": {
       "type": "stdio",
       "command": "python",
-      "args": ["-X", "utf8", "${QODER_PLUGIN_ROOT}/bin/launch_mcp.py"]
+      "args": ["-X", "utf8", "${QODER_PLUGIN_ROOT}/bin/launch_mcp.py"],
+      "env": { "GUANJIA_HOST": "qoder_cn" }
     }
   }
 }

@@ -31,7 +31,7 @@ class McpContext:
     version: str
     runtime_source: str
     runner_command: tuple[str, ...] = (sys.executable, "-m", "butler_lib.dispatch_worker")
-    workflow_runner_command: tuple[str, ...] = (sys.executable, "-m", "butler_lib.mcp_workflow_runner")
+    workflow_runner_command: tuple[str, ...] = (sys.executable, "-m", "butler_lib.workflow_runner")
     connection_scope: str = field(default_factory=lambda: "connection:" + uuid.uuid4().hex)
     local_pickers: dict = field(default_factory=dict)
     login_jobs: LoginBroker = field(init=False)

@@ -9,13 +9,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import routes
+from butler_lib import readiness as executor_readiness
 from butler_lib import (
     accounts,
     browser_profile,
     catalog,
     dispatch_queue,
-    mcp_executor_settings,
+    executor_settings,
     native_clipboard,
     runtime_config,
     session_access,
@@ -23,7 +23,7 @@ from butler_lib import (
 )
 from butler_lib.backend_browser import SITE_ADAPTERS
 from butler_lib.backends import REGISTRY, backend_name, backend_scope, display_name, get_backend
-from butler_lib.picker_http import LocalPicker, queue_actions
+from butler_lib.picker_http import LocalPicker
 from butler_lib.tool_errors import ToolError as _ToolError
 
 from .mcp_context import McpContext, require
@@ -42,7 +42,6 @@ PICKER_ACTION_NAMES = (
     "queue-snapshot",
     "queue-set-config",
     "queue-reset-account",
-    "queue-test",
 )
 
 
@@ -100,7 +99,7 @@ def _capability_block(backend: str) -> dict:
 
 def _readiness_entry(key: str) -> dict:
     denial = session_access.denial(key)
-    return {"id": key, **routes.backend_readiness(key, routes.backend_status(key), session_denial=denial)}
+    return {"id": key, **executor_readiness.backend_readiness(key, executor_readiness.backend_status(key), session_denial=denial)}
 
 
 def _readiness_entries() -> list:
@@ -247,7 +246,7 @@ def _picker_settings(scope: str | None, args: dict) -> dict:
 
 
 def _tool_executor_settings(args: dict, *, session_scope=None) -> dict:
-    return mcp_executor_settings.configure(_catalog_backend(args), args, session_scope=session_scope)
+    return executor_settings.configure(_catalog_backend(args), args, session_scope=session_scope)
 
 
 def _picker_start_browser(args: dict) -> dict:
@@ -256,10 +255,10 @@ def _picker_start_browser(args: dict) -> dict:
         raise ValueError("仅网页执行者可以打开浏览器")
     if os.name != "nt":
         raise ValueError("外部浏览器启动目前仅支持 Windows")
-    from butler_lib.install_paths import _saved
+    from butler_lib.install_paths import saved_paths
     from butler_lib.web_browser import transport
 
-    info = setup_probe.BROWSER_EXE.inspect(_saved())
+    info = setup_probe.BROWSER_EXE.inspect(saved_paths())
     exe = Path(info.get("value") or "")
     if not info.get("verified") or not exe.is_file() or exe.name.lower() not in ("chrome.exe", "msedge.exe"):
         raise ValueError("尚未找到 Chrome 或 Edge，请点击左侧文件夹指定浏览器安装目录")
@@ -304,6 +303,20 @@ def _picker_start_browser(args: dict) -> dict:
     }
 
 
+def _set_queue_config(values: dict) -> dict:
+    patch = values.get("patch")
+    if not isinstance(patch, dict):
+        raise ValueError("patch 必须是 JSON object")
+    return dispatch_queue.set_config(patch)
+
+
+def _reset_queue_account(values: dict) -> dict:
+    backend, account = values.get("backend"), values.get("account")
+    if not isinstance(backend, str) or not backend or not isinstance(account, str) or not account:
+        raise ValueError("请提供有效的执行者与账号")
+    return dispatch_queue.reset_account(backend, account)
+
+
 def picker_actions(ctx: McpContext, scope: str | None) -> dict:
     return {
         "init": lambda values: _picker_state(scope, values.get("backend")),
@@ -316,7 +329,9 @@ def picker_actions(ctx: McpContext, scope: str | None) -> dict:
         "session-access": _save_session_access,
         "account": _edit_account,
         "login": lambda values: _account_login(ctx, scope, values),
-        **queue_actions(lambda v: _picker_settings(scope, v)),
+        "queue-snapshot": lambda _values: dispatch_queue.snapshot(),
+        "queue-set-config": _set_queue_config,
+        "queue-reset-account": _reset_queue_account,
     }
 
 

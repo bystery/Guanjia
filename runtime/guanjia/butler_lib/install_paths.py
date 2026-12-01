@@ -45,7 +45,7 @@ def _file_version(path: str, _modified: int, _size: int) -> str | None:
     return ".".join(map(str, (high >> 16, high & 0xFFFF, low >> 16)))
 
 
-def _saved() -> dict[str, str]:
+def saved_paths() -> dict[str, str]:
     with db.connect() as conn:
         rows = conn.execute("SELECT key, path FROM detected_paths").fetchall()
     return {row["key"]: row["path"] for row in rows}
@@ -110,10 +110,10 @@ class InstallPath:
         return None
 
     def value(self) -> str:
-        return self.inspect(_saved())["value"]
+        return self.inspect(saved_paths())["value"]
 
     def require(self) -> str:
-        row = self.inspect(_saved())
+        row = self.inspect(saved_paths())
         if not row["verified"]:
             raise FileNotFoundError(f"{self.key}: {row['value']}")
         return row["value"]
@@ -149,7 +149,7 @@ class InstallPath:
 
 def probe(settings: tuple[InstallPath, ...], *, apply: bool = False) -> dict:
     _registered_install_roots.cache_clear()
-    saved = _saved()
+    saved = saved_paths()
     rows = [setting.inspect(saved) for setting in settings]
     updates = {row["key"]: row["value"] for row in rows if row["source"] == "detected"}
     if not apply or not updates:

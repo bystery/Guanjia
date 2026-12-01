@@ -107,6 +107,7 @@ def _recovery() -> str:
 def main() -> None:
     if os.environ.get("GUANJIA_HOOK_ROLE") == "worker":
         return
+    os.environ.setdefault("GUANJIA_HOST", "qoder_cn")
     context = " ".join(filter(None, (_onboarding(), _recovery())))
     if not context or sys.stdout is None:
         return
