@@ -132,6 +132,8 @@ def insert_session(conn, order: dict, *, at: float, status="active") -> None:
 
 def insert_run(conn, root: Path, order: dict, *, at=None, record_created=True) -> None:
     at = time.time() if at is None else at
+    cwd = order.get("cwd")
+    resolved_cwd = str(Path(cwd).resolve()) if isinstance(cwd, str) and cwd.strip() else cwd
     conn.execute(
         """INSERT INTO runs (run_id, request_id, run_root, task_id, parent_run_id, session_key,
                  managed_previous_run_id, round, owner_session_id, session_scope, cwd, backend,
@@ -140,7 +142,7 @@ def insert_run(conn, root: Path, order: dict, *, at=None, record_created=True) -
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
         (order["runId"], order["requestId"], str(Path(root).resolve()), order.get("taskId"),
          order.get("parentRunId"), order.get("managedSessionId"), order.get("managedPreviousRunId"),
-         order.get("round"), order.get("ownerSessionId"), order.get("sessionScope"), order.get("cwd"),
+         order.get("round"), order.get("ownerSessionId"), order.get("sessionScope"), resolved_cwd,
          order.get("backend"), order.get("pinnedBackend"), order.get("pinnedAccount"), order.get("account"),
          order.get("model"), order.get("effort"), order.get("access"), order.get("goal"), encode(order), at, at),
     )

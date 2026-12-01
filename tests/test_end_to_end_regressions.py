@@ -41,7 +41,7 @@ class _Harness(unittest.TestCase):
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="guanjia-e2e-")
-        self.tmp = Path(self._tmp.name)
+        self.tmp = Path(self._tmp.name).resolve()
         self.addCleanup(self._tmp.cleanup)
         self._saved_env = {key: os.environ.get(key) for key in _ENV_KEYS}
         os.environ.pop("GUANJIA_RUNTIME_ROOT", None)

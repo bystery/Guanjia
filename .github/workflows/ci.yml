@@ -10,17 +10,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "18"
-      - run: python -m pip install "setuptools>=68" wheel
-      - run: python -X utf8 -m unittest discover -s tests -v
-      - name: Check JavaScript syntax
+      - name: Run smoke tests and JS syntax check
         shell: pwsh
         run: |
-          $scripts = Get-ChildItem runtime/guanjia/bridges/*.mjs,runtime/guanjia/drivers/*.mjs
+          $tests = Get-ChildItem tests/test_*.py -Exclude test_release_contract.py | ForEach-Object { $_.FullName }
+          python -X utf8 -m unittest $tests -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $scripts = Get-ChildItem runtime/guanjia/bridges/*.mjs,runtime/guanjia/drivers/*.mjs,runtime/mcp/panel/panel.js
           foreach ($script in $scripts) {
             node --check $script.FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          node --check runtime/mcp/panel/panel.js

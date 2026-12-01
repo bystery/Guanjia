@@ -89,7 +89,7 @@ class McpAndWorkflowTests(unittest.TestCase):
         self.assertNotIn("runId", bad)
 
         from butler_lib import backend_runtime
-        with patch.object(backend_runtime.Backend, "installed", return_value=True), \
+        with patch.object(backend_runtime.Backend, "availability", return_value={"available": True, "reason": "test"}), \
                 patch.object(mcp_server._context, "spawn_runner_detached", return_value=(None, True)):
             good = mcp_tools_dispatch._tool_dispatch(
                 mcp_server._context,
@@ -149,7 +149,7 @@ class McpAndWorkflowTests(unittest.TestCase):
 
     def test_dispatch_receipt_shape(self):
         from butler_lib import backend_runtime
-        with patch.object(backend_runtime.Backend, "installed", return_value=True), \
+        with patch.object(backend_runtime.Backend, "availability", return_value={"available": True, "reason": "test"}), \
                 patch.object(mcp_server._context, "spawn_runner_detached", return_value=(None, True)):
             out = mcp_tools_dispatch._tool_dispatch(mcp_server._context, {"goal": "x", "cwd": str(self._base)})
         run_id = out.get("runId")
