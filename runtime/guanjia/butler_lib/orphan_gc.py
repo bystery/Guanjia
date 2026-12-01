@@ -1,19 +1,5 @@
 # -*- coding: utf-8 -*-
-"""butler_lib.orphan_gc — 无主原生账号档案的确认与整档回收。
-
-纪律：
-- 只处理 <data_dir>/native-accounts/<backend>/<ref>，ref 必须是 32 位十六进制
-  的 nativeProfile 标识；backend 根、homes 层与其他目录不进入删除面。
-- 引用优先：账号池（含停用条目）、login-enrollments、runs 里的
-  order/receipt/native-turn/chain-result/selected-account 只要引用该档案，
-  整档保留（只报告体积，绝不只删其中会话或数据库条目）。
-- 删除缺一不可：无引用、子树最新 mtime 早于保留窗、无进程占用、路径 resolve
-  后仍严格位于该 backend 目录、非符号链接/junction。
-- 链接不跟随也不穿透；判定失败、权限不足、无法证实空闲一律保留并如实记账，
-  绝不把失败计成 removed。
-- 删除失败写入 SQLite 重试台账，下一轮先重试；dry_run 只统计，
-  不删除也不改台账。
-"""
+"""butler_lib.orphan_gc — 无主原生账号档案的确认与整档回收（仅处理 native-accounts/<backend>/<ref>）。"""
 from __future__ import annotations
 
 import json
@@ -324,16 +310,7 @@ def _write_retry(data_dir: Path, entries: list[dict]) -> None:
 
 def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = False,
                   now: float | None = None, pid_source=None) -> dict:
-    """回收 native-accounts 下已确认无主的整份档案。
-
-    安全条件缺一不可：未被账号池/登录登记/run 证据引用；子树最新 mtime 早于
-    older_than_days；无进程占用（无法判定也算占用）；路径 resolve 后严格位于
-    data_dir/native-accounts/<backend>/；非符号链接/junction。返回
-    {examined, removed, kept, errors, retryQueued, removedBytes, examples, dryRun}；
-    examples 每项含 backend/ref/kind/sizeBytes/ageDays/reason/action。
-
-    dry_run 只统计不删除、不写台账。删除失败写入 SQLite，下一轮先重试。
-    """
+    """回收 native-accounts 下无引用、已超保留窗且未被进程占用的整份档案（含 SQLite 重试台账）。"""
     data = Path(data_dir)
     root = data / NATIVE_ROOT
     out = {"examined": 0, "removed": 0, "kept": 0, "errors": 0, "retryQueued": 0,

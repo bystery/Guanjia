@@ -47,10 +47,7 @@ async function probeUsage(openapiBase, token) {
     signal: AbortSignal.timeout(5000),
     redirect: 'error',
   });
-  // 端点取舍：/sash/api/v2/me/usage 返回套餐(userQuota)/加量包(addOnQuota)/组织
-  // 资源包(orgResourcePackage)三类余额明细 + isQuotaExceeded，是积分桶记账与面板
-  // 展示的事实来源；历史上核验过的 /api/v2/quota/usage 亦存在但仅返回总余额、无
-  // 分桶，不能替代本端点的记账口径，故保留前者，失败再退 /api/v3/user/status 兜底。
+  // Prefer /sash/api/v2/me/usage for per-bucket breakdown; fall back to /api/v3/user/status
   try {
     const detailed = await fetchUsage('/sash/api/v2/me/usage');
     if (detailed.ok) {
@@ -109,17 +106,8 @@ async function quota({ product, authDir, nativeProfile, cliRuntime, wasmPath,
   const startedAt = Date.now();
   const result = await probeUsage(openapiBase, token);
   if (result.status !== 'authentication_required' || result.httpStatus !== 401) return result;
-  // 401 补刷（对齐 bridges/qoder_auth.mjs checkDesktopSnapshot 的既有刷新通道，
-  // 端点 /api/v1/deviceToken/refresh）：快照凭据信封（readQoderAuth 解出）自带
-  // refreshToken，可复用 refreshSnapshot 刷新后用新 token 重试探测。隔离档 CLI
-  // 原生凭据（nativeAuth 解出 security_oauth_token/access_token）经全仓核查无
-  // refresh 凭据字段、无既有刷新通道 —— token 过期只能重登，保持现状返回，不凭
-  // 空造端点或字段。
+  // 仅当有 refreshToken（非 nativeProfile）且首次探测快速 401（<3s）时补刷，防止耗尽外层 13s 超时
   if (nativeProfile || typeof auth?.refreshToken !== 'string' || !auth.refreshToken) return result;
-  // 时间预算：上游 _quota_driver 外层窗口 13s（超时按 unknown/timeout fail-closed）。
-  // 仅当两个端点都快速返回 401（健康账号 token 恰好过期的典型路径，<3s）才补刷；
-  // 首轮探测已耗时较久（端点挂起）则不再补刷，保持现状判定，避免刷新链把窗口
-  // 撑爆、把本可判定的 401 误降级成 timeout。
   if (Date.now() - startedAt >= 3000) return result;
   let refreshError;
   try {

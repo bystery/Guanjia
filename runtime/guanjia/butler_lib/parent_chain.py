@@ -1,23 +1,5 @@
 # -*- coding: utf-8 -*-
-"""butler_lib.parent_chain — 父子回执链（真实父子回执验收）。
-
-外部执行者自己派原生子智能体时，管家以真实父子回执链验收，不能只在提示词里
-声称"派过"：
-- order.json 支持可选 parentRunId（本 run 归属的父 run）/ children（本 run 的
-  子 runId 清单）字段；chain-result.json 继承 parentRunId（execution.execute）。
-- 子 run 派工时校验 parentRunId：父订单必须真实存在，cwd（resolved）与
-  ownerSessionId 必须与子订单一致，防伪造归属。错误码：
-  E_BAD_PARENT_RUN_ID / E_PARENT_RUN_NOT_FOUND / E_PARENT_CWD_MISMATCH /
-  E_PARENT_OWNER_MISMATCH。
-- 子 run 复用现有 receipt/ack 链，不另造第二套回执；本模块只做汇总与对账：
-  - children_summary：给定父 run，汇总 children 终态与产物清单；父 completed
-    而任一 child 非 completed → childrenIncomplete:true（不推翻父的 native 回执，
-    只如实标注）。
-  - reconcile_child_reports：读取项目内约定文件 .guanjia/child-reports.jsonl
-    （路径经 dispatch_template 注入派工 prompt 的【回报格式】段），外部执行者
-    派子 agent 后把子任务清单写进该文件；管家与真实派工记录对账，差异如实
-    上报（claimed-but-unverified / unclaimed-dispatched / parse_errors）。
-"""
+"""butler_lib.parent_chain — 子 run 归属校验、children 状态汇总与 .guanjia/child-reports.jsonl 对账。"""
 from __future__ import annotations
 
 import json
@@ -87,10 +69,7 @@ def register_child(root, parent_run_id, child_run_id) -> list:
 
 
 def terminal_state(receipt: dict, chain: dict | None = None) -> str:
-    """子 run 终态：消费 orchestrator.derive_public_result 唯一权威派生（
-    不独立发明终态）。accepted=True → completed；否则按 execution 事实映射到
-    dispatch_contract 状态词表（failed 归 unknown，与 dispatch_state 语义一致）。
-    缺失回执 → unknown。"""
+    """消费 orchestrator.derive_public_result 派生子 run 终态。"""
     if isinstance(chain, dict) and chain.get("accepted") is True:
         return dispatch_contract.COMPLETED
     from .orchestrator import derive_public_result
@@ -152,11 +131,7 @@ def children_summary(root, parent_run_id) -> dict:
 
 
 def reconcile_child_reports(root, parent_run_id, cwd=None) -> dict:
-    """对账 .guanjia/child-reports.jsonl 与真实派工记录。
-    匹配规则：claimed 行的 runId 命中父订单 children → 直接匹配；
-    否则 childTaskId 与子订单 taskId 匹配。匹配后子 run 终态非 completed，
-    或无任何匹配派工记录 → claimedButUnverified；有派工记录但未被任何
-    claimed 行认领 → unclaimedDispatched。差异如实上报，不推测。"""
+    """将 .guanjia/child-reports.jsonl 声明与真实子派工记录对账，上报差异。"""
     parent = read_order(root, parent_run_id)
     project = Path(cwd or parent.get("cwd") or ".")
     expected = child_reports_path(project, parent_run_id)

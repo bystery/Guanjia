@@ -1,25 +1,7 @@
-"""Site-neutral reply acceptance (layer 3). A site adapter must supply real
-DOM/event facts; this contract never invents them.
+"""Site-neutral reply acceptance and streaming stability contract.
 
-Fail-closed association:
-  * association proven for THIS turn            -> keep observing;
-  * association evidence temporarily disappears -> reset stability, wait for
-    re-identification (a None probe / ``association="lost"``);
-  * association cannot be established           -> never accept, end incomplete
-    (``association="unverified"``, historical parent/key, integrity mismatch).
-A historical reply is NEVER used to fill a turn, even when the page shows
-non-empty text: the adapter reports the identity triple + association, and this
-layer refuses any terminal acceptance that is not provably bound to this turn.
-
-Identity triple: conversation_id + assistant_key +
-text_sha256, plus this turn's user_message_id. ``text_sha256`` is the sha256 of
-the EXTRACTED reply text (use :func:`reply_text_sha256`), not of raw_html.
-
-Empty-text completion: a pure formula/table/code reply whose
-extracted text is empty still completes when raw_html is intact, terminal
-evidence is observed and content_preserved is True. text.strip() is never forced
-non-empty. Images/charts/canvas are flagged by the extractor as needing separate
-capture (content_preserved=False) — they are not pretended complete.
+Requires observed terminal evidence, fail-closed turn association, and intact
+content (honouring empty-text completion when ``content_preserved=True``).
 """
 from __future__ import annotations
 
@@ -111,17 +93,7 @@ class ReplyResult:
 async def collect_reply(sample, binding: Binding, *, timeout_s=120, interval_s=0.15,
                         probe_timeout_s=10, stable_samples=2, clock=time.monotonic,
                         sleeper=asyncio.sleep):
-    """A sentence pause never completes a turn. sample(remaining_s) is read-only.
-
-    Completion proof must be taken from an actually verified site-specific state,
-    not filled with a constant by an adapter. Offline tests verify this contract,
-    not the correctness of a website's proof selector.
-
-    Status mapping is explicit (never collapsed to UNKNOWN): completed /
-    incomplete / failed / interrupted. ``incomplete`` is the fail-closed outcome
-    when association cannot be established or the budget expires; the caller
-    (backend) maps it to observation_unknown WITHOUT closing the tab or resending.
-    """
+    """Poll read-only ``sample(remaining_s)`` until completed/failed/interrupted or incomplete on timeout."""
     if stable_samples < 2 or timeout_s <= 0 or probe_timeout_s <= 0 or interval_s <= 0:
         raise ValueError("positive budgets/interval and at least two terminal samples required")
     deadline = clock() + timeout_s

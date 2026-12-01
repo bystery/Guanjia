@@ -1,21 +1,7 @@
-"""DeepSeek chat adapter — site DOM specifics behind the CORE lifecycle protocol.
+"""DeepSeek chat adapter implementing the site-neutral lifecycle protocol.
 
-Site specifics kept here (never flattened into the core): textarea +
-execCommand insert, virtual-list message nodes, action-row terminal signal,
-strict conversation-URL identity (any change raises).
-
-Identity triple: chatId from the /a/chat/s/<id> URL marker +
-assistantKey = the native [data-virtual-list-item-key] of the reply's message
-node + textSha256 of the extracted text. User node keys are UNSTABLE (React
-re-render) — they are observation aids only; this turn's user message is
-attributed by prompt text (full / >=20-char prefix / chip containment), last
-match wins. The coarse send path keeps the positional user association token
-(ds-vluser#<idx>@fp=) for backend compatibility; the reply's native key is
-read on every sample and history is rejected via prior_assistant_keys.
-
-Fine-grained hooks (snapshot/type_prompt/click_send/bind_turn/discover/
-terminal) enable the CORE per-phase state machine and
-identity-based crash recovery; bind_turn re-attaches observation, never sends.
+Owns textarea input, virtual-list message probing (``data-virtual-list-item-key``),
+action-row terminal detection, and strict conversation-URL identity checks.
 """
 from __future__ import annotations
 
@@ -33,19 +19,11 @@ from .reply_extract import extract_reply
 from .workflow import (SiteAdapterBase, bound_frame, completion_proof,
                        confirm_send_receipt, pre_reply_ids, short_hash)
 
-# 站点实测选择器（DeepSeek 的 hashed composer class 会随改版漂移，站点改版
-# 后先回真实页面复核再改）。发送与文件入口走 cdp_click / input[type=file]。
 SEND_SELECTOR = ".ds-button--primary"
 FILE_INPUT_SELECTOR = 'input[type="file"]'
-# Observed site refusals: .zip is absent from the
-# accept list (picker filters it, 0 cards); .jsonl passes accept but the site
-# silently drops it (no card ever renders). Refused up front — the same-byte
-# extension-rename bypass would disguise the file type and needs explicit user
-# authorization this chain does not have.
+# Upfront extension refusals: .zip is filtered by accept; .jsonl passes accept but renders no card.
 KNOWN_REJECTED_EXTENSIONS = frozenset({".zip"})
 KNOWN_DROPPED_EXTENSIONS = frozenset({".jsonl"})
-# DeepSeek 的类名大量哈希化（.fbb737a4 之类），不能只赌语义 class：附件卡
-# 收集沿用"任意叶子文本"的广度，归属边界统一交给共享的 match_chip_counts。
 CHIP_TEXT_SELECTORS_WIDE = CHIP_TEXT_SELECTORS + ", div, span, li, p"
 # 广选择器必须排除导航/侧栏/回复正文：这些区域的同名文本不是 composer 卡，
 # 计入基线或增量会制造假卡/假成功。
@@ -175,18 +153,7 @@ class DeepSeekAdapter(SiteAdapterBase):
   # ---- attachments: real upload chain (never types/clicks send) ------------
     async def upload_attachments(self, files: list[dict], *, timeout_s: float = 60.0,
                                  interval_s: float = 0.5, clock=None, sleeper=None) -> dict:
-        """Native hidden input + DOM.setFileInputFiles + change/input events +
-        THIS turn's new-card evidence (basename count INCREMENT over the
-        pre-upload baseline — old same-name cards never count).
-
-        Three proofs stay separate: card visible != site read the bytes !=
-        message sent. This method only produces the first; the lifecycle
-        owns acceptance and reply binding. Refused/dropped types fail honestly
-        (no extension disguise, no silent content reduction). Defaults /
-        accept gate / evidence poll are shared in dom_input; only DeepSeek-
-        specific steps (observed extension refusals, static input, batching)
-        remain here.
-        """
+        """Upload files via native file input and verify per-turn new attachment cards."""
         files, clock, sleeper = upload_defaults(files, clock, sleeper)
         for f in files:
             ext = Path(f["name"]).suffix.lower()
@@ -429,27 +396,18 @@ class DeepSeekAdapter(SiteAdapterBase):
             d = await self._sample_probe(probe, remaining_s)
             if d is None:
                 return None
-  # Strict conversation identity: ANY url change (even while the bound
-  # reply is absent) means the chat was switched/replaced — raise, never
-  # silently continue sampling a foreign conversation.
+            # Any conversation URL change invalidates binding; raise rather than sampling a foreign chat
             if d.get("absent"):
                 if d.get("url") and d.get("url") != binding.conversation_id:
                     raise ConditionContractError(
                         f"conversation url changed: {binding.conversation_id} -> {d.get('url')}")
-  # Association evidence temporarily gone -> wait for re-identification.
                 return None
             if d.get("url") != binding.conversation_id:
                 raise ConditionContractError(
                     f"conversation url changed: {binding.conversation_id} -> {d.get('url')}")
             if not d.get("parentOk"):
-  # our user prompt no longer in the vl -> parent binding lost
                 return None
             reply_id = f"ds-vlreply#{d.get('vlReplyIdx','-')}@user={d.get('userIdx','-')}@fp={prompt_fp}"
-  # frame.text is the EXTRACTED text (raw textContent concatenates MathML
-  # render + TeX source + fallback spans). Extraction runs on the
-  # DOM-cleaned copy (UI chrome stripped in JS: code-block banners,
-  # action buttons, non-katex svgs); raw_html keeps the original for
-  # audit. extract_reply handles .katex/.math via the annotation TeX source.
             cleaned_html = d.get("cleanedHtml", "") or d.get("html", "")
             extraction = extract_reply(cleaned_html)
             text = extraction.text
@@ -457,11 +415,6 @@ class DeepSeekAdapter(SiteAdapterBase):
             status = "generating"
             evidence = None
             content_preserved = False
-  # Terminal = action row present (provider renders copy/regenerate/朗读
-  # controls only on finish — a DOM signal, not text-length stability)
-  # AND a non-empty bound reply located AFTER our user message (so it is
-  # this turn's reply, not a stale one). collect_reply still requires 2
-  # identical stable samples before declaring completed.
             if bool(d.get("actionRowPresent")) and raw_text:
                 if not adapter._stop_seen_present:
                     adapter._first_sample_already_terminal = True
@@ -471,13 +424,8 @@ class DeepSeekAdapter(SiteAdapterBase):
                     observed_pre_terminal=adapter._stop_seen_present)
                 content_preserved = extraction.content_preserved
             else:
-  # no action row yet -> still generating; record the pre-terminal state
                 if raw_text:
                     adapter._stop_seen_present = True
-  # Association is proven by this probe: this turn's prompt text located
-  # (last match) + the reply node positioned after it. The native
-  # assistant key (when the DOM exposes it) joins the identity triple;
-  # history rejection happens via binding.prior_assistant_keys.
             return bound_frame(binding, reply_id, text=text, raw_html=d.get("html", ""),
                                status=status, evidence=evidence,
                                content_preserved=content_preserved,

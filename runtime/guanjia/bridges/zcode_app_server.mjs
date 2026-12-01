@@ -10,16 +10,7 @@ import { StringDecoder } from 'string_decoder';
 const DEFAULT_ZCODE_PATH = process.env.GUANJIA_ZCODE_CJS || '';
 const DEFAULT_PROVIDER = process.env.GUANJIA_ZCODE_PROVIDER || '';
 
-// ── stderr 完整诊断日志 ─────────────────────────────
-// 内存只保留有限预览（防无界增长）；完整证据脱敏后逐块追加落盘，
-// 预览字段不得替代完整日志。落点优先级：
-//   1. config.stderrLogPath —— 显式日志文件路径（可配置）
-//   2. config.runDir —— 本轮 run 目录 → <runDir>/zcode-app-server-stderr.log
-//   3. env GUANJIA_ZCODE_STDERR_LOG / GUANJIA_ZCODE_STDERR_LOG_DIR
-//   4. config.dataBaseDir —— 隔离数据根回落（普通派工即 <run_dir>/owned-zcode-home，
-//      日志随本轮 run 目录保存；托管续聊为稳定数据根，跨轮追加不覆盖）。
-// 当前 drivers/zcode_turn.mjs 未向适配器传 run 目录参数，故默认走 4；
-// 新增 config 键均为可选，适配器公开 API 不变。
+// Complete redacted stderr log priority: explicit stderrLogPath -> runDir -> env -> dataBaseDir.
 const STDERR_LOG_BASENAME = 'zcode-app-server-stderr.log';
 const STDERR_PREVIEW_LIMIT = 8192;
 
@@ -72,21 +63,7 @@ function projectEdit(params, cwd) {
   } catch {return false;}
 }
 
-/**
- * Provider-config discovery for headless `zcode.cjs app-server` launch.
- *
- * The CLI resolves its builtin provider config relative to the zcode.cjs bundle
- * directory (resources/glm/provider/zcode-builtin.json), which need not exist in
- * a given installation — the file may live one level up at
- * resources/config/provider/zcode-builtin.json. When the CLI cannot locate it,
- * it prints `无法定位 CLI ZCode Built-in Provider Config` to stderr and exits
- * code 1 before startup/storageState reaches phase:"ready".
- *
- * The CLI honours ZCODE_BUILTIN_PROVIDER_CONFIG_FILE +
- * ZCODE_PERSONAL_PROVIDER_CONFIG_FILE and requires BOTH or NEITHER (see zcode.cjs
- * `resolveNodeProviderRuntimePaths`). Discover the real files and pass them
- * through; report discovery failure honestly, never guess around it.
- */
+/** Discover both ZCODE_BUILTIN_PROVIDER_CONFIG_FILE and ZCODE_PERSONAL_PROVIDER_CONFIG_FILE for headless launch. */
 export function resolveZcodeProviderEnv(config = {}, env = process.env) {
   if (env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE && env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE) {
     return {
@@ -124,13 +101,7 @@ export function resolveZcodeProviderEnv(config = {}, env = process.env) {
   };
 }
 
-/**
- * Read the reasoningLevel tier list ZCode itself declares for a model.
- * Source of truth = the builtin provider config we already discovered
- * (config.modelRules[].modelMatch → config.optionSpecs.reasoningLevel.values).
- * Returns null when nothing declares tiers — the caller must then report the
- * server's own error rather than invent a tier.
- */
+/** Read the reasoningLevel tier list declared for a model in the builtin provider config. */
 export function lookupReasoningTiers({ modelId, builtinConfigFile } = {}) {
   if (!modelId || !builtinConfigFile || !existsSync(builtinConfigFile)) return null;
   let doc;
@@ -163,18 +134,7 @@ export function pickCheapestReasoningTier(values) {
   return values[0];
 }
 
-/**
- * ZCodeAppServerAdapter — manages a single app-server process and one session.
- *
- * Lifecycle:
- *   1. spawn app-server process
- *   2. wait for startup/storageState → ready
- *   3. session/create with workspace + model
- *   4. answer session/requestRuntimePreferences (runtime-materialization)
- *   5. on first send: answer session/requestRuntimePreferences (user-execution)
- *   6. session/send → wait for turn-completed → session/messages → extract reply
- *   7. repeat step 6 for subsequent turns (same process, same session)
- */
+/** Manages a single `zcode.cjs app-server` process and multi-turn session. */
 export class ZCodeAppServerAdapter {
   constructor(config) {
     this.zcodePath = config.zcodePath || DEFAULT_ZCODE_PATH;
@@ -183,16 +143,10 @@ export class ZCodeAppServerAdapter {
     this.providerId = config.providerId || DEFAULT_PROVIDER;
     if (typeof config.modelId !== 'string' || !config.modelId.trim()) throw new Error('modelId is required');
     this.modelId = config.modelId;
-    // "product default" means *inject nothing*: null → the protocol payloads omit
-    // reasoningLevel entirely, so ZCode's own product default runs. Defaulting to
-    // 'max' here would silently raise reasoning cost on every unspecified dispatch.
+    // Omit reasoningLevel for 'product_default' so ZCode's native default applies
     this.reasoningLevel = config.reasoningLevel
       && config.reasoningLevel !== 'product_default' ? config.reasoningLevel : null;
     this.reasoningRequested = this.reasoningLevel !== null;
-    // The mode must follow the caller's resolved permission profile. `yolo` is the
-    // full-access value (also ZCode's own default); a restricted request changes the
-    // process-level --mode and disables the headless auto-approval below, so the
-    // permission choice is enforced in the process, not just carried in a label.
     this.permissionAccess = config.permissionAccess || 'full';
     this.autoApprovePermissions = config.permissionProfile && typeof config.permissionProfile.autoApprove === 'boolean'
       ? config.permissionProfile.autoApprove
@@ -201,13 +155,6 @@ export class ZCodeAppServerAdapter {
     this.permissionMode = config.permissionMode
       || (this.permissionProfile && this.permissionProfile.permissionMode)
       || (this.autoApprovePermissions ? 'yolo' : 'build');
-    // Managed continuation: resume an existing native session instead of
-    // session/create. Protocol schema (zcode.cjs bundled): session/resume params =
-    // {sessionId (required), workspace {workspacePath, workspaceKey} optional,
-    // thoughtLevel optional, ...}.strict; result is the same snapshot shape as
-    // create (.session / .settings). The session store persists under
-    // ZCODE_DATA_BASE_DIR (.zcode/v2 + sessions), so a stable isolated data root is
-    // the resume carrier across processes.
     this.resumeSessionId = config.resumeSessionId || null;
     this.configureAccount = config.configureAccount;
     this.providerRuntimeAuth = config.providerRuntimeAuth;
@@ -278,11 +225,7 @@ export class ZCodeAppServerAdapter {
       throw new Error(`ZCode CLI not found at ${this.zcodePath}`);
     }
 
-    // --mode sets the permission mode at process level (yolo = auto-approve all
-    // tool calls; without it the app-server has no interactive user to approve
-    // permission requests, so Bash/Write get rejected — "Permission request failed").
-    // Prefer the Electron runtime (Node v24+) to avoid the Node v22 node:sqlite
-    // isTransaction migration mismatch bug.
+    // Prefer Electron runtime (Node v24+) over Node v22 due to node:sqlite migration compatibility
     const electronBin = this.electronBin || process.env.GUANJIA_ZCODE_ELECTRON || process.env.ZCODE_ELECTRON_BIN || '';
     const useElectron = existsSync(electronBin);
     const execBin = useElectron ? electronBin : (process.env.ZCODE_NODE_BIN || process.execPath);
@@ -595,18 +538,7 @@ export class ZCodeAppServerAdapter {
     }
 
     if (msg.method === 'interaction/requestPermission') {
-      // app-server mode has no interactive user to approve tool calls.
-      // Under the default full-access profile the controller auto-allows every
-      // permission request so Bash/Write/etc. don't get rejected.
-      // Result schema is STRICT (Zod .strict()): only {decision, reason,
-      // modifiedInput, permissionUpdates}. Extra keys (optionId, response)
-      // are rejected → treated as deny. decision enum: allow|deny|escalate|modify.
-      //
-      // When the caller chose restricted / confirm-before-change, auto-allowing
-      // here would silently upgrade their choice back to full access. There is no
-      // interactive operator in a headless worker, so the honest answer is
-      // deny-with-reason (the product then reports what it needs) — never a fake
-      // approval and never a pretend "user confirmed".
+      // Response payload is strict Zod ({decision, reason}); auto-allow only under full-access or accept-edits project writes
       const editAllowed = this.permissionAccess === 'accept-edits' && projectEdit(msg.params, this.cwd);
       if (!this.autoApprovePermissions && !editAllowed) {
         this.permissionDenials = (this.permissionDenials || 0) + 1;
@@ -664,24 +596,12 @@ export class ZCodeAppServerAdapter {
     });
   }
 
-  /**
-   * Build the model `options` payload. When no tier was requested the key is
-   * omitted entirely (not `null`, not 'max') so ZCode's own product default is
-   * what actually runs — readback then tells us what that was.
-   */
+  /** Build model options; omit reasoningLevel when using product_default. */
   _modelOptions() {
     return this.reasoningLevel ? { reasoningLevel: this.reasoningLevel } : {};
   }
 
-  /**
-   * Switch the active model on this adapter.
-   * The next sendTurn will use the new modelId in the session/send options.
-   * ZCode app-server accepts modelId in options on session/create and per-send;
-   * no session restart needed — modelId is read fresh each sendTurn.
-   * @param {string} modelId
-   * @param {object} [opts] - { reasoningLevel? }
-   * @returns {Promise<{ok, oldModel, newModel, reason}>}
-   */
+  /** Switch the active model for subsequent sendTurn calls. */
   async switchModel(modelId, opts = {}) {
     if (!modelId) return { ok: false, reason: 'modelId required' };
     const oldModel = this.modelId;
@@ -698,21 +618,11 @@ export class ZCodeAppServerAdapter {
     if (!this.sessionId) throw new Error('No active session');
     if (!this.isAlive()) throw new Error('app-server process is not alive');
 
-    // Record the message baseline (count of messages before this turn) so the
-    // reply slice only contains this turn's new messages. The baseline must be
-    // verified before sending: an unreadable baseline aborts with
-    // E_NATIVE_BASELINE_UNVERIFIED rather than guessing a slice offset.
     const baselineResult = await this._request('session/messages', { sessionId: this.sessionId }, 15000);
     if (!Array.isArray(baselineResult?.messages)) throw new Error('E_NATIVE_BASELINE_UNVERIFIED');
     const baselineCount = baselineResult.messages.length;
 
-    // Capture the turn-completed event index BEFORE sending. The server can
-    // complete the turn before our session/send RPC ack arrives (race window:
-    // turn-completed hits the wire, _onData pushes turnIds, then the send RPC
-    // resolves). A baseline taken after the await would already include the new
-    // turn, making the while-loop predicate `turnIds.length <= turnIndex`
-    // immediately true with the wrong turn. Capturing before the send keeps any
-    // turnIds push observable as growth.
+    // Capture indices before send so completions arriving during the session/send ack remain observable
     const turnIndexBeforeSend = this.turnIds.length;
     const eventIndexBeforeSend = this.eventLog.length;
 
@@ -743,16 +653,7 @@ export class ZCodeAppServerAdapter {
       throw error;
     }
 
-    // NO task-level time limits. Long silence only marks _state='unresponsive'
-    // (visible in getDiagnostics) so the daemon can observe "alive but not
-    // producing events" — it never throws and never kills a healthy long task.
-    // The Promise settles only on (a) a natural turn-completed/turn-failed event,
-    // (b) child exit (this._exited), (c) an explicit stop flag (this._stopped),
-    // or (d) explicit kill (this._state==='exited'). The while-loop must check the
-    // exit/stop/kill conditions every iteration, otherwise it hangs forever when
-    // the child dies or the caller stops/kills. The turnIndexBeforeSend baseline
-    // keeps a turn that completed DURING the send RPC observable (turnIds will
-    // have grown above it).
+    // Settle on turn completion, child exit, stop, or kill (silence only marks 'unresponsive').
     let lastEventAt = Date.now();
     this._state = 'running';
     this._stopped = false;
@@ -783,12 +684,7 @@ export class ZCodeAppServerAdapter {
     }
 
     this._state = 'idle';
-    // Trust the turnId returned by session/send — that is the server's explicit
-    // association of its completion to OUR send. Do NOT take turnIds[length-1]
-    // blindly: a FOREIGN turn-completed event arriving between our send and our
-    // check would be the last element and pollute our result. If sendResult.turnId
-    // is absent (older servers), fall back to the first NEW turnId past
-    // turnIndexBeforeSend that is not in failedTurnIds.
+    // Prefer explicit sendResult.turnId over turnIds.at(-1) to avoid binding a concurrent foreign turn event
     let completedTurnId = sendResult.turnId || null;
     if (!completedTurnId) {
       const newTurnIds = this.turnIds.slice(turnIndexBeforeSend)
@@ -885,14 +781,7 @@ export class ZCodeAppServerAdapter {
   }
 
   async stopTurn() {
-    // User-initiated stop is an explicit exit. ZCode is a long-connection backend
-    // (one process shared across turns), so stopTurn sends a session/stop RPC
-    // rather than killing the child. It does NOT locally reject the pending
-    // sendTurn promise: let sendTurn settle from the native terminal event, since
-    // a local rejection would only prove that observation stopped, not execution.
-    // confirmation_type is 'adapter_stop_request_sent' (a stop request was
-    // dispatched; process-tree exit is not verified because the process is shared
-    // across turns). raw_facts reflects that no process kill was attempted.
+    // Send session/stop RPC without killing the shared app-server child; wait for native terminal settle.
     const child = this.child;
     const pid = child ? child.pid : null;
     const aliveBeforeStop = child ? !child.killed : false;

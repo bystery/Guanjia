@@ -372,9 +372,7 @@ def _providers(seed: Path) -> dict:
 
 
 def _restore_model_mismatch(result: dict) -> dict:
-  # zcode_turn.mjs 仅因模型/提供商原始字符串不等就把已 accepted 的轮降级 unknown
-  # （E_NATIVE_MODEL_MISMATCH+unknown 只出现在该降级路径；发送前拒发是 not_sent）。
-  # 执行完成是原生事实，恢复之；配置符合性由 config 事实单独报告。
+    # zcode_turn.mjs 会将模型/提供商字符串差异的已成功轮降级为 E_NATIVE_MODEL_MISMATCH+unknown；恢复执行终态，差异由 config 事实报告
     if (result.get("error_code") == "E_NATIVE_MODEL_MISMATCH"
             and result.get("dispatchState") == "unknown"
             and isinstance(result.get("reply"), str) and result["reply"].strip()):

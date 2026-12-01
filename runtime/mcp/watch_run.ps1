@@ -28,11 +28,7 @@ function Write-WatchdogEvent {
     Move-Item -LiteralPath $tmp -Destination $target -Force
 }
 
-# 宿主契约不改 guanjia.completed 事件名；payload 顶层用 outcome 强显式标注成败：
-# completed 且验收通过=succeeded；completed 但 accepted=false=uncertain（产物
-# 验收没过）；deliveryUncertain=true（配额假完成检出）也=uncertain——否则唤醒
-# 事件顶层写 succeeded 会和 result_presenter 的"疑似配额假完成"headline 正面冲突
-# ；failed/cancelled/not_sent 原样如实；其余（unknown 等）=uncertain。
+# 配额假完成等 deliveryUncertain 场景须降级为 uncertain，避免顶层误报 succeeded
 function Resolve-GuanjiaOutcome {
     param([object]$State, [object]$Accepted, [object]$DeliveryUncertain)
     if ($DeliveryUncertain -eq $true) { return 'uncertain' }
@@ -76,12 +72,7 @@ try {
     $watchdogFired = $false
     $lastEventAt = Get-Date
     $receiptFile = Join-Path $directory 'receipt.json'
-    # receipt 是执行入口在 chain 之前写的合法终态回执；正常 run 的
-    # chain 通常紧随其后。给它 5 秒稳定窗，避免在正常“回执已写、验收/chain
-    # 尚未落盘”的间隙提前唤醒；超过稳定窗仍无 chain 才发 partial 完成事件。
-    # completed 的 partial 只提醒、不退出（chain/验收可能仍在跑，watcher 必须
-    # 继续活着等最终 chain）；failed/cancelled/not_sent 不会再有 chain，才退出。
-    # 这是完成检测的稳定窗，不是任务执行期限，不会停止任何执行者。
+    # receipt 已落盘后给 chain-result 留 5s 稳定窗，超时仅发 partial 提醒而不退出 completed watcher
     $receiptSeenAt = $null
     $receiptNotified = $false
     while ($true) {

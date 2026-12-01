@@ -1,21 +1,5 @@
 # -*- coding: utf-8 -*-
-"""butler_lib.session_gc — CLI 执行者隔离档案内的会话残留回收（第二层 GC）。
-
-范围与纪律：
-- 只清理 data_dir/native-accounts 下执行者档案内的会话/日志/缓存条目；
-  档案根目录本身的回收归孤儿清扫，本模块绝不整档删除。
-- 删除目标 resolve 后必须仍位于 data_dir/native-accounts 或
-  runs_root/managed-sessions 内；符号链接/junction 不跟随、不删除。
-- 登录态、产品配置与续聊状态永不清：Antigravity 的 oauth token、
-  .gemini/config、installation_id、builtin、updater；ZCode 的 .zcode/v2
-  凭据/配置/secret/telemetry；Qoder 共享快照的 auth/Local State/lock；
-  WorkBuddy 的 auth.json/product.json。
-- 在途（未定态/无回执）与仍可续聊（managed-sessions 指针链头）的 run
-  所引用的 native 会话、账号档案受保护；进程仍持有档案（HOME/
-  USERPROFILE/open_files 指向档案）时整档保留，无法判定按保留处理。
-- 删除失败（占用/权限）不计成功，写入 SQLite 重试台账
-  供下轮重试；dry_run 只统计、不改盘。
-"""
+"""butler_lib.session_gc — 执行者隔离档案内过期会话/日志/缓存的回收（不触碰凭据与在途引用）。"""
 from __future__ import annotations
 
 import json
@@ -544,11 +528,7 @@ def _report_managed_sessions(ctx: _Context) -> None:
 def collect_session_residue(data_dir, runs_root, *, older_than_days: float = 1.0,
                             dry_run: bool = False, now: float | None = None,
                             pid_source=None) -> dict:
-    """回收执行者档案内的过期会话残留。
-
-    返回 {examined, removed, kept, errors, retryQueued, examples, backends,
-    notes, dryRun}（另有 retried/managedSessions 诊断键）。删除失败只入重试
-    台账并计 errors，绝不按成功计；dry_run 只统计不改盘。"""
+    """回收隔离档案内的过期会话残留，删除失败写入重试台账。"""
     ctx = _Context(Path(data_dir), Path(runs_root), older_than_days=older_than_days,
                    dry_run=dry_run, now=time.time() if now is None else float(now),
                    pid_source=pid_source)

@@ -1,24 +1,8 @@
-"""Persistent send-intent journal — the anti-duplicate-send state machine.
+"""Persistent atomic send-intent state machine (schema ``butler-web-send-intent/2``).
 
-Site-neutral core (schema ``butler-web-send-intent/2``); no site selectors, no
-network imports. The journal is the single source of truth for
-"may this message already have been sent?":
-
-    prepared -> submitting -> submitted -> native_accepted -> observing -> observed
-
-``submitting`` is persisted BEFORE the send click, so a crash inside the click
-window is always reconciled (never blindly resent). Branch states:
-
-    not_sent             proven NOT submitted (page-side evidence); a fresh
-                         run may send again.
-    observation_unknown  may have been submitted; recovery reconciles by
-                         message identity, never resends; carries a cursor.
-    failed               the site explicitly failed this turn.
-    interrupted          generation was explicitly interrupted.
-
-Every write is atomic (``.tmp`` + ``os.replace``, ``write_text(newline="")``
-so CRLF content survives byte-exact for sha256 checks) and immediately
-readable back via :meth:`SendJournal.load`.
+Tracks ``prepared -> submitting -> submitted -> native_accepted -> observing -> observed``
+(plus ``not_sent / observation_unknown / failed / interrupted``) so crash recovery
+reconciles rather than resending.
 """
 from __future__ import annotations
 
@@ -216,12 +200,7 @@ class SendJournal:
     def record_identity(self, *, url: Optional[str] = None, chat_id: Optional[str] = None,
                         target_id: Optional[str] = None, user_msg_id: Optional[str] = None,
                         assistant_msg_id: Optional[str] = None) -> None:
-        """Record the REAL conversation identity atomically.
-
-        The home -> real-chat navigation must land here (chatUrl/chatId no
-        longer stay on the site home). None/empty values never erase a recorded
-        identity; message ids merge into the existing user/assistant records.
-        """
+        """Atomically record conversation and message identity fields without clearing prior values."""
         fields: Dict[str, Any] = {}
         ident = dict(self.data.get("identity") or {})
         for key, value in (("chatUrl", url), ("chatId", chat_id), ("targetId", target_id)):
@@ -269,13 +248,7 @@ class SendJournal:
 
 
 def duplicate_guard(journal: Union[str, Path, SendJournal, None]) -> None:
-    """E_DUPLICATE_SEND when a journal exists in a may-have-sent state.
-
-    Accepts a path (loaded from disk) or a SendJournal. None / missing /
-    prepared / not_sent pass: those are proven-not-sent and a fresh run may
-    send. Recovery reconciliation bypasses this guard on purpose — it never
-    sends, it only observes.
-    """
+    """Raise DuplicateSendError if an existing journal is in a may-have-sent state."""
     j = SendJournal.load(journal) if isinstance(journal, (str, Path)) else journal
     if j is not None and j.may_have_sent:
         raise DuplicateSendError(

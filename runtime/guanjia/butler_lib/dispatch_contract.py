@@ -180,18 +180,11 @@ def delivery_uncertain(receipt) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 网页假完成检出：网页执行者的"回复"可能是配额/订阅提示文案而非任务
-# 产出（站点把提示当正常回复返回，回执 acceptance 照常 pass:true）。纯函数：
-# 文本进 → 结果出，供 backend_browser 回执组装处调用，CLI 侧未来复用。
+# 网页假完成检出（纯函数）
 # ---------------------------------------------------------------------------
 
-# 配额/订阅类提示模式（中英）。命中只是第一道保险；后三道保险见
-# QUOTA_PROMPT_MIN_SHARE（占比门）、QUOTA_PROMPT_SHORT_REPLY_CHARS（短回复
-# 兜底）与 _quota_trailing_canned（结尾罐头规则）——命中 ∧ 任一门才判"疑似"，
-# 模型正常回复里"提到"配额一词绝不触发。matchedPattern 取表内首个命中的稳定
-# 名（表序即优先级）。
+# 弱信号（警告/升级引导/订阅词）在正常产出里很常见，仅受占比门约束；强信号受短回复/末行门兜底。
 _QUOTA_PROMPT_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
-  # 明确额度终态（最强信号）
     ("quota_reached",
      re.compile(r"quota\s*(?:has\s+been\s+)?(?:reached|exhausted|exceeded|used\s*up)"
                 r"|quota\s+(?:is\s+)?(?:over|exhausted|used\s+up|has\s+run\s+out|run\s+out)", re.I)),
@@ -205,15 +198,10 @@ _QUOTA_PROMPT_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
      re.compile(r"upgrade\s+to\s+(?:a\s+|the\s+)?(?:paid|pro|plus|premium|super|business|team|enterprise)\b"
                 r"|upgrade\s+to\s+continue", re.I)),
     ("subscription_prompt", re.compile(r"\bsubscri(?:ption|be|bed)\b", re.I)),
-  # 中文
     ("cn_quota_exhausted",
      re.compile(r"(?:额度|配额|用量|使用量|使用次数|次数)(?:已经?)?"
                 r"(?:耗尽|用完|用尽|用光|超限|超标|不足|告罄|已?达到?上?限|已满|满了)")),
-  # 前置语序变体："已达到[今日/本月/免费]用量上限"——名词在宾语位而非主语位，
-  # cn_quota_exhausted 的"名词在前"结构覆盖不到（生产漏报：该语序常与升级引导
-  # 混排在同一罐头行，如"您已达到今日用量上限，请升级会员后继续"）。名词必须
-  # 出现（裸"已达到上限"太泛，"并发已达到上限"类技术叙述会误伤）；仅允许日期/
-  # 范围限定词插在动词与名词之间，不放开任意插入语。
+    # 前置语序要求带用量/额度等名词，避免误伤"并发已达到上限"等正常叙述
     ("cn_limit_reached",
      re.compile(r"(?:您|你)?(?:已经?)?达到?"
                 r"(?:今日|今天|本月|当月|本日|当日|每[日天月]|免费)?"
@@ -222,43 +210,16 @@ _QUOTA_PROMPT_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
     ("cn_upgrade_prompt",
      re.compile(r"(?:升级|开通|订阅)(?:到|至)?[^。！？!?\n]{0,16}"
                 r"(?:会员|套餐|计划|专业版|高级版|高级功能|付费|pro|plus|premium|订阅|继续使用|解锁)", re.I)),
-  # 站点告示符（最弱信号，放表尾；仍受占比门约束）
     ("warning_notice", re.compile(r"⚠")),
 )
 
-# 弱信号模式：单独出现不触发短回复兜底门。正常任务产出里这些词远比配额
-# 字样常见（构建告警 "⚠ 有 2 个 warning，详见日志"、发布说明"建议升级到
-# 最新版本以继续使用"），<400 字符命中即判会误伤（实际样例）；它们仍受
-# 占比门约束（配额文案占回复主体 >40% 才判）。强信号（quota/limit/额度/限流
-# 字样）单独出现即可走短回复门——派工语境下短文本带强配额字样几乎必是罐头提示。
 _QUOTA_PROMPT_WEAK_PATTERNS = frozenset(
     {"upgrade_prompt", "subscription_prompt", "cn_upgrade_prompt", "warning_notice"})
 
-# 第二道保险：命中片段（含命中的整句/整行）须构成回复主体——占比 >40% 才判
-# 疑似。选占比门而非固定长度门的理由：占比直接度量"回复主体被配额文案占据"
-# 这一语义，与绝对长度无关——32 字单行与 500 字长配额文案都能命中（固定长度
-# 门在 >400 字的配额长文案上必然漏报）。片段按句子/行切分（命中片段=含命中
-# 模式的整句/整行），避免关键词跨句拼占比。
-# 第三道保险（短回复兜底，QUOTA_PROMPT_SHORT_REPLY_CHARS）：可见文本 <400 字符
-# 且命中**强信号** → 不限占比直接判疑似。WHY：派工语境下短文本带 quota/limit/
-# 额度/限流字样几乎不可能是正常产出，而站点罐头提示（单行/两行 quota 文案）恰
-# 是短文本，且三段式升级引导、120 字三句话里只带一句配额提示等漏报场景
-# 占比都 <40%，占比门救不回来（生产回放：32 小时会话的假完成回执
-# 全部是 <400 字符的罐头提示或短叙述混排，罐头文案本就是短文本；其中低占比混排
-# 一旦出现即为漏报）。弱信号（⚠/升级引导/订阅词）不触发兜底——它们在
-# 正常任务产出里很常见（"⚠ 有 2 个 deprecation warning"、"建议升级到最新版本
-# 以继续使用"），误伤会诱导宿主重派正常完成的任务；弱信号仍受占比门约束。
-# 代价是极小概率把"短正常回复里提到配额"标为疑似——后果只是 warning 不改终态，
-# 可接受；>400 字符的长回复仍走占比门防误伤（长报告里顺带一句配额占比必然很低）。
 QUOTA_PROMPT_MIN_SHARE = 0.4
 QUOTA_PROMPT_SHORT_REPLY_CHARS = 400
 QUOTA_PROMPT_SNIPPET_CHARS = 200
 _SEGMENT_SPLIT_RE = re.compile(r"[。！？!?\n\r]+")
-
-# 第四道保险（结尾罐头规则）的末行长度上限。WHY：站点罐头提示本就是短文本
-# （站点罐头提示本就是短文本），与短回复门同源取 400；超过此
-# 长度的"末行"是叙述段落而非罐头行（长报告收尾引用配额词属叙述，归占比门
-# 管辖），不得触发。
 QUOTA_PROMPT_TRAILING_CANNED_MAX_CHARS = QUOTA_PROMPT_SHORT_REPLY_CHARS
 
 QUOTA_PROMPT_REPLY_WARNING = (
@@ -266,17 +227,7 @@ QUOTA_PROMPT_REPLY_WARNING = (
 
 
 def _quota_trailing_canned(last_seg):
-    """结尾罐头规则：回复最后一个非空行本身是罐头配额/订阅提示 → (模式名, 末行)。
-
-    这类漏报的形态是「>400 字符进度叙述 + 末尾短配额行」：罐头行占比低，占比门（>40%）够不着；全文又 ≥400 字符，
-    短回复门也够不着——组合盲区。罐头行的判定语义不是"占回复主体"而是"以受限
-    提示收尾"，故不受占比门限制。触发三要素：
-    ① 末行命中强信号模式（额度终态陈述）；
-    ② 同行并存第二类提示要素（升级/订阅/⚠ 等）——罐头的标准结构是"额度终态
-      陈述 + 补救引导"，叙述正文引用配额词（如"虚假限流"）只有陈述无引导；
-    ③ 末行是短文本（≤ QUOTA_PROMPT_TRAILING_CANNED_MAX_CHARS）。
-    末行仅弱信号不触发（与短回复门同一红线）。任何输入不抛异常。
-    """
+    """末行同时包含强配额信号与另一类提示词且为短文本时，返回 (模式名, 末行)。"""
     if len(last_seg) > QUOTA_PROMPT_TRAILING_CANNED_MAX_CHARS:
         return None
     names = [name for name, pattern in _QUOTA_PROMPT_PATTERNS if pattern.search(last_seg)]
@@ -287,18 +238,7 @@ def _quota_trailing_canned(last_seg):
 
 
 def detect_quota_prompt_reply(text) -> dict | None:
-    """网页假完成检出（纯函数）：None=未命中；dict=疑似配额/订阅提示。
-
-    判定（命中 ∧ 四门任一）：① 文本命中配额/订阅类模式；其二——命中片段
-    （含命中的句子/行）占可见文本主体 >40%（长回复的主保险）；其三——可见
-    文本 <400 字符且命中**强信号**（quota/limit/额度/限流字样）即判疑似（短
-    回复兜底，不限占比：派工语境下短文本带强配额字样几乎必是罐头提示）；其
-    四——回复最后一个非空行本身是罐头提示（强信号 ∧ 同行含第二类提示要素 ∧
-    末行短文本，见 _quota_trailing_canned）：站点常把配额提示追加在长任务叙述
-    之后，罐头行占比低但"以受限提示收尾"即是信号。⚠/升级引导/订阅词等弱信号
-    不触发后两门（防误伤正常的构建告警/升级说明）。
-    只读不改文本；任何输入都不抛异常（None/非串/空 → None）。
-    """
+    """检测网页回复是否疑似配额/订阅提示（占比门 / 短文本强信号门 / 末行罐头门）。"""
     if not isinstance(text, str):
         return None
     segments = [seg.strip() for seg in _SEGMENT_SPLIT_RE.split(text) if seg.strip()]
@@ -427,14 +367,7 @@ def artifact_fact(acceptance: dict | None) -> dict:
 
 
 def derive_facts(receipt: dict, acceptance: dict | None = None) -> dict:
-    """三事实权威推导：旧 receipt 无 facts 时的兼容路径，不抛异常。
-
-    execution 由 dispatch_state 派生（cancelled 是已确认终态 → failed 并注明用户停止）；
-    config 用 normalize_model_id 比对请求与回读。artifact 复用既有 accept_order 验收：
-    派工发生在 accept_order 之前，backend 无产物证据、不预判，故未提供 acceptance 时
-    省略 artifact，从 chain.acceptance 权威派生；仅当调用方已持有 accept_order
-    结果时才填 artifact（不新造核验）。
-    """
+    """按回执与可选验收结果推导三事实（execution / config / artifact）。"""
     state = dispatch_state(receipt)
     reply = receipt.get("reply")
     has_reply = isinstance(reply, str) and bool(reply.strip())
@@ -497,13 +430,7 @@ class QuotaDenial:
 
 
 def normalize_quota_denial(receipt: dict) -> dict:
-    """把明确因额度拒绝的驱动回执统一归一为 E_QUOTA_EXHAUSTED。
-
-    只认结构化额度证据：原生 provider 额度错误码（quota_exhausted /
-    insufficient_quota）或 Qoder CLI 额度门 error_code 118；不对自由文本猜额度
-    （自由文本如 "429 quota exceeded" 无接单证据，保持 unknown 不改派）。
-    归一不改变 dispatchState 的 not_sent 门与冷却规则语义；原文保留在 rawError。
-    """
+    """将结构化额度拒绝回执统一归一为 E_QUOTA_EXHAUSTED（不猜自由文本）。"""
     if receipt.get("accepted") is True or receipt.get("error_code") == QUOTA_EXHAUSTED:
         return receipt
     code = receipt.get("error_code")

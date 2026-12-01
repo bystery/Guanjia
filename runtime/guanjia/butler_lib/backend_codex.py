@@ -1,11 +1,4 @@
-"""Codex CLI backend：``codex app-server`` 单进程单轮执行，ChatGPT 原生账号。
-
-与 backend_antigravity 同构的原生账号型 CLI 后端：每个池账号一个隔离 CODEX_HOME
-（data_dir()/native-accounts/codex/<nativeProfile>），凭据由登录流程种入该目录，
-运行时绝不回落宿主 ~/.codex；协议与进程生命周期在 codex_app_server，登录编排在
-codex_login。派工预检走 probe（account/read + 身份摘要比对），纠偏走
-原生 turn/steer（steer_supported 的真实依据），取消走原生 turn/interrupt。
-"""
+"""Codex CLI backend：通过 ``codex app-server`` 与隔离 CODEX_HOME 执行派工、续聊、纠偏与取消。"""
 from __future__ import annotations
 
 import hashlib
@@ -23,10 +16,7 @@ from .install_paths import InstallPath
 
 _DEFAULT = Path.home() / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe"
 _LOCAL = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
-# 发现定序（依赖 InstallPath.inspect 全局顺序，commands 即 PATH 查找恒居末位）：
-# plugin-appserver（default/candidates）→ LOCALAPPDATA/OpenAI/Codex 官方安装目录
-# glob → ~/.codex/.sandbox-bin glob → PATH。多版本共存时 PATH 旧版 codex 不得
-# 抢先于官方安装目录。
+# Official install dirs precede PATH so stale global binaries cannot shadow managed builds.
 CODEX_EXE = InstallPath(
     "GUANJIA_CODEX_EXE", str(_DEFAULT),
     candidates=(_DEFAULT,),
@@ -44,11 +34,7 @@ def _home(entry: dict) -> Path | None:
 
 
 def _credential_fingerprint(home: Path) -> str:
-    """兜底凭据指纹（auth.json 内容摘要，不解密不外传）：仅当本轮 probe 拿不到
-    登录邮箱（probe 失败/未登录/未返回 email）时才用作续聊绑定。auth.json 里的
-    token 正常续期就会改变内容，故它不是稳定身份——订单携带的是邮箱摘要时，
-    回退指纹与之一比对即按账号轮换 fail-closed（同 qoder_session.auth_fingerprint
-    口径）。保留原实现仅作邮箱不可得时的兜底。"""
+    """probe 拿不到登录邮箱时，退回使用 auth.json 摘要作续聊凭据指纹。"""
     digest = hashlib.sha256(b"codex-auth.json")
     try:
         digest.update((home / "auth.json").read_bytes())
@@ -96,10 +82,7 @@ def _gate(entry: dict, home: Path, probe: dict | None = None) -> dict | None:
 
 def _finalize(result: dict, profile: ExecutionProfile, *, fingerprint: str | None = None,
               resume: bool = False) -> DispatchReceipt:
-    """回执收尾：账号绑定值、argv 留证与三事实重推（模型回读在 effectiveConfig）。
-    managedCredentialFingerprint 沿用既有契约字段名（qoder_session/workbuddy_session/
-    managed_cli 等同名沿用），仅对 codex 改变值语义：放稳定身份摘要（登录邮箱的
-    identity_digest），邮箱不可得时放 auth.json 兜底指纹。"""
+    """写入凭据指纹、argv 留证并推导三事实；managedCredentialFingerprint 优先存邮箱身份摘要。"""
     if fingerprint is not None:
         result["managedCredentialFingerprint"] = fingerprint
     sandbox = codex_app_server.sandbox_for(profile.get("access", "accept-edits"))

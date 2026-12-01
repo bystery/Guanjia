@@ -1,38 +1,9 @@
 # -*- coding: utf-8 -*-
-"""butler_lib.runs_gc — 终态 run 目录回收。
+"""butler_lib.runs_gc — 终态 run 目录与可弃临时产物的分层回收。
 
-纪律：
-- 只回收"证据链已闭环且足够陈旧"的 run：receipt/chain-result 在案且
-  dispatch_contract.settlement_state 非 None（已定态）、定案距今超过阈值、
-  runner.pid 在案时进程确死（pid+createTime 校验，复用
-  process_identity）。缺一不可——无回执的在飞 run 一律保留（收口归
-  recovery.reap_stale_runs，删除归本模块，两步绝不合并）。
-- unknown 不伪造终态，只在有独立失败证据时删证据：facts.execution.status
-  已是 failed/not_sent，或 runner.pid 确认进程已死，且定案超窗 → 可删。
-  无证据的 unknown 继续保留（可能仍在执行，删除即毁证）。
-- 已定态的取消请求不算"未决"：结果已定案，stop 后自然完成的 run
-  不因残留 cancel-request 永久滞留。unknown/缺失定态下刚请求停止（未过
-  recovery 宽限）的 run 由 recovery 收口，GC 不抢删证据；过了宽限仍无
-  回执且进程已死的，按失败证据回收。
-- runner.pid 缺失视为满足探活条件：终态 run 无活进程是常态，不能因证据
-  文件缺失而永久保留垃圾；但 pid 在案而无法证死（探活失败/身份不符/文件
-  损坏）一律保留——与 recovery 的 fail-closed 同款纪律，绝不误删活进程。
-- managed-sessions/<runId> 条目（.json 文件或 qoder-home/ 目录树）只随其 run
-  目录一起删（绝不独立判断），未定态 run 的条目绝不触碰。直接 rmtree 不归档；
-  dry_run 只统计不删。
-- 第一层回收只修剪 run 内的可弃临时产物（wb-attempt-*/CLI 原始日志/浏览器中间
-  产物）、有 ack 证明的已消费通知、过期 workflow 定位索引、无独有交付的工作流
-  副本：证据文件与 run 目录本身不在这里删；判不了的一律保留并计 kept。临时产物
-  用独立的 2 小时窗口（TEMP_WORKDIR_MAX_AGE_SECONDS），与续聊/审计骨架的 24 小时
-  保留期解耦——骨架（order/receipt/chain-result/native-*/managed-sessions）满
-  24 小时才随 run 整体回收。
-- 无失败证据的 unknown run 不再永久滞留：无活进程（或无 runner.pid）且定案超过
-  UNKNOWN_ORPHAN_MAX_AGE_SECONDS 时按僵尸回收；有活进程/无法证死一律保留。
-- 自动触发每小时最多一次（时间戳/触发计数落 data_dir()/last-gc.json）；
-  首次触发只 dry_run 统计整目录回收，连续第二次触发才真删——保守灰度；可弃
-  临时产物的 2 小时窗口不受灰度限制，自动触发首轮即清理。单目录异常跳过并
-  计数，绝不中断整批（fail-fast）。低频磁盘维护（housekeeping）挂在同一触发
-  点但按天节流，报告并入返回值，异常不拖垮 GC。
+第一层按 2 小时窗清理 wb-attempt-*/CLI 日志/浏览器中间产物，第二层按天数与
+进程探活安全条件回收整条终态 run 及其 managed-sessions 条目；自动触发按小时节流，
+首轮仅 dry_run 统计（force_temp=True 时临时产物首轮即清）。
 """
 from __future__ import annotations
 
@@ -55,26 +26,13 @@ from .storage import file_lock, iso_epoch, now_iso
 
 GC_STATE_KEY = "gc.runs"
 GC_STATE_SCHEMA = "butler-runs-gc/1"
-# 删除范围版本：GC 状态跨升级持久，范围变化时 dryRunCount 归零重新
-# 灰度——否则旧版本攒下的 dry-run 计数会让升级后首次触发直接真删，"首次
-# 触发只统计"的承诺对升级用户落空。范围变更必须重新起算灰度。
-GC_SCOPE_VERSION = 6
-GC_MIN_INTERVAL_SECONDS = 3600  # 自动触发节流：每小时最多一次
-# 第一层临时产物（wb-attempt-*/CLI 原始日志/浏览器中间产物）独立保留窗：run
-# 结束后 2 小时即清，续聊/审计骨架仍按 24 小时保留（避免与跨轮 continueFrom 冲突）。
+GC_SCOPE_VERSION = 6  # 范围变更时重置 dryRunCount 灰度
+GC_MIN_INTERVAL_SECONDS = 3600
 TEMP_WORKDIR_MAX_AGE_SECONDS = 2 * 3600
-# 无失败证据的 unknown run 的僵尸兜底窗：超过即按回收处理，防永久滞留。
 UNKNOWN_ORPHAN_MAX_AGE_SECONDS = 24 * 3600
-# 孤儿清扫的指针新鲜度门：managed_cli.reserve 在锁内写指针后，run 目录要等
-# 调用方下一步才创建（毫秒~几十毫秒窗口）——刚写过的指针指向不存在的 run
-# 目录 ≠ 链已死，可能是正在建立。指针 1 小时内动过就跳过本轮清扫。
-_ORPHAN_SWEEP_MIN_AGE_S = 3600
-# 单次真删上限：GC 挂在 status 尾部，一次排空几百个目录会把 status 拖到
-# 十秒级；分批（每小时 100 个）让积压平滑排空，单次成本稳定在秒内。
+_ORPHAN_SWEEP_MIN_AGE_S = 3600  # 避开 managed_cli.reserve 先写指针后建 run 目录的窄窗口
 GC_DELETE_CAP_PER_TRIGGER = 100
-# 第一层回收（run 目录内临时产物）：只修剪已知可弃的中间态，证据文件与
-# 整个 run 目录的删除不在这里（后者由上面的定态判定负责）。
-_RUN_TEMP_LOG_SUFFIXES = (".stdout.log", ".stderr.log")  # 原始 CLI 标准输出/错误日志
+_RUN_TEMP_LOG_SUFFIXES = (".stdout.log", ".stderr.log")
 
 
 def _temp_prefixes() -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -85,8 +43,8 @@ def _temp_prefixes() -> tuple[tuple[str, ...], tuple[str, ...]]:
         dirs.extend(getattr(adapter, "temp_dir_prefixes", ()) or ())
         logs.extend(getattr(adapter, "temp_log_prefixes", ()) or ())
     return tuple(dict.fromkeys(dirs)), tuple(dict.fromkeys(logs))
-# 证据文件：任何回收路径都绕开（Qoder 续聊身份核验读 native-io.log，steer-* 是
-# 转向账本；其余是回执/验收/监视证据）。按名字前缀判定，避免未来变体被误删。
+
+
 _RUN_EVIDENCE_NAMES = frozenset({
     "order.json", "receipt.json", "chain-result.json", "native-turn.json",
     "native-reply.txt", "native-io.log", "notification-ack.json",
@@ -94,16 +52,11 @@ _RUN_EVIDENCE_NAMES = frozenset({
     "acceptance-diagnostics.json",
 })
 _RUN_EVIDENCE_PREFIXES = ("steer-",)
-# browser/ 内只清中间产物：journal.json 是发送状态机账本、evidence.json 是
-# 外部证据、reply.md 是网页 run 的回复正文，三者同样不可再生。
 _BROWSER_KEEP_NAMES = frozenset({"evidence.json", "journal.json", "reply.md"})
 _WORKFLOW_DIR_PREFIX = ".butler-workflow-"
-# 磁盘维护按天节流：单轮可能遍历数百 MB 缓存，比 GC 本身贵一个量级，
-# 挂在每小时触发的 GC 尾部但每天最多跑一次。
 HOUSEKEEPING_MIN_INTERVAL_SECONDS = 86400
 from .storage import RESERVED_RUNS_NAMES as RESERVED_NAMES
 _EXAMPLES_LIMIT = 10
-# 已定态全词表：终态三元组 + 真正未发送（requestAccepted 非 True 的 not_sent）。
 _SETTLED_DISPATCH_STATES = frozenset(_TERMINAL_DISPATCH_STATES | {"not_sent"})
 
 
@@ -306,20 +259,7 @@ _rmtree_force = fs_safety.rmtree_force
 
 def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = False,
                     force_temp: bool = False) -> dict:
-    """删除满足全部安全条件的已定态 run 目录 + 其 managed-sessions/<runId> 条目。
-
-    安全条件（缺一不可）：receipt.json 或 chain-result.json 在案且
-    settlement_state 非 None（completed/failed/cancelled，含真正 not_sent）；
-    定案时间（回执文件 mtime/回执内时间戳，绝不取会被 ack 刷新的目录 mtime）
-    距今 > older_than_days；runner.pid 存在时进程已死（pid 文件缺失视为满足）。
-    unknown 回执不伪造终态：仅当 facts.execution.status ∈ {failed,not_sent}
-    或 runner 确认已死时按"删证据"处理。返回 {examined, removed,
-    removedSessions, kept, examples}（另附 dryRun/errors/deferred 诊断键，以及
-    第一层回收分报告 workdirs/consumedNotifications/workflowIndexes/
-    workflowCopies——各自 examined/removed/kept/errors/examples）。
-    dry_run 只统计不删；真删按 GC_DELETE_CAP_PER_TRIGGER 分批（最老优先），
-    其余计入 deferred 等下一轮触发。force_temp=True 时第一层可弃临时产物不受
-    dry_run 灰度限制（自动触发首轮即清 2 小时窗口外的 wb-attempt-*/CLI 日志）。"""
+    """回收满足安全条件的已定态 run、关联 managed-sessions 及可弃临时产物（按 cap 分批）。"""
     runs_root = Path(runs_root)
     now = time.time()
     out = {"examined": 0, "removed": 0, "removedSessions": 0, "kept": 0,
@@ -389,36 +329,13 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
 
 
 def _remove_session_entry(runs_root: Path, run_id: str, out: dict, dry_run: bool) -> None:
-    """回收 runs/<runId> 对应的会话条目（qoder-home/ 目录树 + .json 指针 + .lock）。
-
-    多轮管理型会话共用首轮的 sessionId（managed_cli.reserve 的指针文件记
-    lastRunId，目录即会话 home，HOME 重定向在里面）：指针指向别的轮次且该轮
-    run 目录还在 = 会话仍活跃，删条目/目录会炸 continueFrom/steer，必须拦住。
-    只有指针指自己（无后续轮）或指针指向的 run 目录已不存在（后续
-    轮已被本 GC 回收）才允许回收；dry_run 只统计不删。
-    managed-sessions/<runId>/qoder-home 是 CLI 执行者的完整 home 档（.auth/
-    .cache/.exe 等大量文件）——只删 .json 会把目录树整个漏掉，
-    会话目录会不断积累。
-
-    删除全程持 <sid>.lock（与 managed_cli.reserve 同锁互斥）：reserve 在锁内
-    写指针后 run 目录才由调用方创建，无锁删除会在"指针已写、run 目录未建"
-    的窗口里误判孤儿并炸掉刚建立的续聊链；锁内复查指针后再动手。
-    删除顺序 = home 树 → 指针：home 树删除失败（杀毒/索引器瞬时占用）时保留
-    指针等下轮重试——指针先没了会让孤儿清扫永远摸不到这棵树，"泄漏"换个
-    形态回归。.lock 文件最后在锁释放后尽力删（他人持有时 unlink 失败即留给
-    下轮）。"""
+    """回收 runs/<runId> 对应的托管会话目录与指针（在 <runId>.lock 内先删 home 再删指针）。"""
     ms_entry = runs_root / "managed-sessions" / run_id
     lock_file = runs_root / "managed-sessions" / (run_id + ".lock")
     session_file = runs_root / "managed-sessions" / (run_id + ".json")
 
     if not ms_entry.exists() and not session_file.is_file():
-        return  # 纯 run 回收（该 run 从无会话条目）：进锁即经 storage.site_lock
-        # 的 path.parent.mkdir 在 runs 根上凭空创建 managed-sessions/ 空目录
-        # 无条目可处理时绝不
-        # 进锁/建目录。检查后到锁前条目才出现的窗口无风险：能写本条目的只有
-        # reserve（同 <runId>.lock 互斥），而它写的一定是 lastRunId=新 runId
-        # 的首轮指针（续轮要求 <sid>.json 已在案，不会走到"两皆缺失"分支），
-        # 与刚回收的这个 runId 无关，本就没有要删的东西。
+        return  # 避免无条目时进锁触发 site_lock 凭空建出 managed-sessions/ 目录
 
     def _pointer_active() -> bool:
         state = read_json_dict(session_file) if session_file.is_file() else None
@@ -542,11 +459,7 @@ def _run_temp_targets(run_dir: Path):
 
 
 def _sweep_run_workdirs(children, cutoff: float, out: dict, dry_run: bool) -> None:
-    """修剪超保留窗 run 目录内的临时 home/CLI 日志/浏览器中间产物。
-
-    双闸：run 目录自身 mtime 超窗（活跃 run 的写入会刷新它）且条目 mtime 超窗；
-    不删证据文件、不删 run 目录本身（后者只归定态判定）。删除失败如实计
-    errors/kept 并保留原路径；真删按 GC_DELETE_CAP_PER_TRIGGER 分批。"""
+    """按 2 小时窗清理 run 内的临时目录、CLI 日志与浏览器中间产物（不删证据文件与 run 根）。"""
     report = {"examined": 0, "removed": 0, "kept": 0, "errors": 0,
               "deferred": 0, "examples": []}
     out["workdirs"] = report
@@ -605,10 +518,7 @@ def _sweep_run_workdirs(children, cutoff: float, out: dict, dry_run: bool) -> No
 
 
 def _workflow_owner_cwds(path: Path) -> list:
-    """订单 cwd 落在 stateDir/workcopies/<task> 时，补上 stateDir 与其父目录
-    （提交时的项目 cwd）——workflow 索引与 workcopies 都在那里，仅按订单 cwd
-    找会永远找不到。以 `.butler-workflow-` 目录段为唯一锚，路径段对齐才补，
-    不做祖先遍历猜测。"""
+    """订单 cwd 落在 .butler-workflow-*/workcopies/<task> 时，补回 stateDir 及其父项目 cwd。"""
     for part in (path, *path.parents):
         if part.name.startswith(_WORKFLOW_DIR_PREFIX):
             return [part, part.parent]
@@ -616,10 +526,7 @@ def _workflow_owner_cwds(path: Path) -> list:
 
 
 def _workspace_cwds(children) -> list:
-    """runs 根可发现的 cwd：读 run 的 order.json `cwd`，去重且目录仍存在。
-
-    索引/工作流副本只在这批 cwd 里找——索引指针的权威来源就是提交时的 order；
-    工作流任务的订单 cwd 是副本目录，按 _workflow_owner_cwds 补回项目 cwd。"""
+    """从各 run 的 order.json 提取去重且仍存在的项目 cwd。"""
     cwds = {}
     for child in children:
         if not child.is_dir() or child.name in RESERVED_NAMES:

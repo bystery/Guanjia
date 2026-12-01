@@ -1,19 +1,7 @@
 # -*- coding: utf-8 -*-
-"""butler_lib.recovery — 故障恢复纯函数（对账 / 判停 / 失联观察 / 终态补账）。
+"""butler_lib.recovery — 故障恢复与终态裁决（对账 / 判停 / 失联观察 / 终态补账）。
 
-核心纪律：
-- 回执不明：journal 有账（orders.check_duplicate_request 语义）而
-  runs/<runId>/receipt.json 缺 → 回执不明；receipt 在案且带 accepted 字段 → 定态。
-- 停止未确认：判停 = runner.pid 记录的 pid 已死 **且** 产物目录 mtime 冻结
-  （≥N 分钟无新产物）双证据；两证据不齐 → 停止未确认，禁止重派任何修改同目录的
-  替代执行者（fail-closed：pid 缺失/无法探活视为未确认）。
-- 上浮：attempts≥2 → 上浮用户。
-
-纪律：reconcile/guard 只读，不启动任何进程/GUI（tasklist 探活是唯一子进程，
-仅在 psutil 不可用时调用）。失败证据不删：定态结果只报告，不改写 journal 与
-receipt。写入口只有失联观察文件与有据终态补账（observation.json /
-chain-result.json）；观察失联≠失败，绝不改判 failed。终态裁决与补账由本模块
-单一入口提供，status/result/stop 不再各自扫树或各自拼判定。
+仅写入 observation.json 与终态补账 chain-result.json；绝不杀进程或改判失败证据。
 """
 from __future__ import annotations
 
@@ -39,13 +27,8 @@ RUNNER_PID_FILENAME = "runner.pid"
 CANCEL_GRACE_SECONDS = 15  # 取消请求宽限：先给原生停止一轮时间，再按取消定态
 E_CANCEL_UNCONFIRMED = "E_CANCEL_UNCONFIRMED"
 E_RUN_STALLED = "E_RUN_STALLED"  # 静默收口（含死 pid 短静默）的失败终态码
-REAP_STALE_HOURS = 24  # reap_stale_runs 的冻结阈值：无 pid 证据时静默超过它才允许补终态
-# 死 pid 收口静默宽限：沿用 mtime 冻结观察窗（DEFAULT_QUIET_MINUTES）的语义——
-# "目录连续 N 分钟无新产物"。取 5 分钟的理由：①死 pid 已有正向死亡证据，不必
-# 等无 pid 通道的 24h（REAP_STALE_HOURS）那么久，僵尸当天即可解除；②5 分钟足以
-# 跨过"刚探到死亡、runner 恰好正在补写回执"的窄竞态窗口（观察本身排除
-# observation.json 自污染），比 24h 短一个量级；③与 observe_lost/guard_frozen
-# 已有的冻结口径同值，不引入第三套静默常量。
+REAP_STALE_HOURS = 24
+# 死 pid 已有正向死亡证据，只需短暂静默跨越"探到死亡到补写回执"的窄竞态，无需等 24h
 DEAD_RUNNER_QUIET_MINUTES = DEFAULT_QUIET_MINUTES
 DEAD_RUNNER_TERMINAL_REPAIR = "dead_runner_unconfirmed"
 from .storage import RESERVED_RUNS_NAMES as _RESERVED_RUNS_NAMES
@@ -297,13 +280,8 @@ def guard_frozen(target_dir: Path, quiet_minutes: int = DEFAULT_QUIET_MINUTES,
     return {"stopped": stopped, "pid_alive": pid_alive, "frozen": frozen, "detail": detail}
 
 # ---------------------------------------------------------------------------
-# 4. observe_lost：执行进程失联接管
+# 4. observe_lost：失联接管（只写 observation.json，不改判 failed）
 # ---------------------------------------------------------------------------
-# 不变量：观察失联 ≠ 失败。本函数永不产出 failed 判定、不改写 journal /
-# receipt / orchestrator-state；"接管"只做两件事——按 guard_frozen 双证据把
-# run 如实标记为 observed_lost（确认失联）或 observation_unknown（证据不齐，
-# 继续恢复观察），并产出供主对话决定接管方式的恢复建议。观察结果落
-# runs/<runId>/observation.json（新增证据文件，重复调用覆盖旧观察，失败证据不覆盖）。
 
 OBSERVATION_SCHEMA = "butler-observation/1"
 _OBSERVATION_EVIDENCE_FILES = ("chain-result.json", "native-io.log",
@@ -319,9 +297,7 @@ def _evidence_files(run_dir: Path) -> list:
     return out
 
 def _recovery_advice(order: dict, pid_alive, run_dir: Path | None = None) -> list:
-    """恢复建议（只建议不执行；主对话决定接管方式）。按 Backend 能力路由：
-    网页 run（browser/journal.json 在案）续聊走 conversationId/targetId，
-    绝不给 CLI-only 的 continueFrom/managedSession/managed ack 建议。"""
+    """按执行者类型生成恢复建议（网页走 conversationId/targetId，托管 CLI 走 continueFrom）。"""
     advice = [
         "重连读取证据文件核实执行现状（按新鲜度优先）：chain-result.json / "
         "native-io.log / native-turn.json / dispatch-runner.log（在案清单见 evidenceFiles）",
@@ -364,10 +340,7 @@ def _recovery_advice(order: dict, pid_alive, run_dir: Path | None = None) -> lis
     return advice
 
 def _freeze_target_dir(order: dict, run_dir: Path) -> Path:
-    """冻结证据目录（判停/失联观察同一口径）：预期产物的父目录 → run 目录 →
-    order.cwd。执行者真正在写产物的是产物目录，先看它；没有产物声明时 run
-    目录已能反映 runner 是否还在写（observation.json 已在 _latest_mtime 排除，
-    观察本身不会把目录"焐热"）；cwd 兜底只为旧记录。"""
+    """返回判停/失联冻结检查目录：预期产物父目录 → run 目录 → order.cwd。"""
     run_dir = Path(run_dir)
     cwd = Path(str(order.get("cwd") or run_dir))
     for item in order.get("expectedArtifacts") or []:
@@ -386,17 +359,7 @@ def _freeze_target_dir(order: dict, run_dir: Path) -> Path:
 
 
 def runner_death_verdict(run_dir: Path) -> dict:
-    """进程死亡裁决的单一证据门（只读探活，绝不杀进程）：
-
-    - dead：pid 与 createTime 都在案，按 (pid, createTime) 身份核对确认原执行
-      进程已消失（进程不在，或 pid 被复用但创建时间不符——process_identity
-      语义下原进程同样已消失）；
-    - alive / unknown：pid 存活、探活失败、或 createTime 缺失无法核对身份。
-      一律 fail-closed 视为未被证死，禁止据此收口——创建时间缺失时裸 pid
-      可能是复用进程，不能凭"当下 pid 不在/在"反推本轮 runner 的生死。
-
-    本函数只回答"原执行进程是否确已消失"，不判断目录静默、不写任何文件。
-    """
+    """按 (pid, createTime) 核对原 runner 是否确已消失；缺 createTime 或探活失败返回 unknown。"""
     run_dir = Path(run_dir)
     pid, create_time = process_identity.read_runner_identity(run_dir / RUNNER_PID_FILENAME)
     if pid is None or create_time is None:
@@ -424,18 +387,7 @@ def runner_death_verdict(run_dir: Path) -> dict:
 def observe_lost(runs_root: Path, run_id: str, *,
                  quiet_minutes: int = DEFAULT_QUIET_MINUTES,
                  executor_pid: int | None = None) -> dict:
-    """失联接管（只读定态 + 追加观察文件，绝不改判 failed）：
-    - receipt 在案且有 accepted 字段 → 定态已闭环，E_ALREADY_SETTLED（不覆盖）；
-    - order.json 缺失 → E_RUN_NOT_FOUND；
-    - guard_frozen（pid 证据取 runner.pid，或调用方显式传 executor_pid；产物目录见
-      _freeze_target_dir：预期产物父目录 → run 目录 → cwd）双证据判定：
-      * pid 存活 → executor_alive（不写观察文件——执行者还在跑，无需接管）；
-      * pid 消失 且 frozen → observed_lost（确认失联，写 observation.json）；
-      * 其余（pid 缺失 / pid 消失但目录仍在产出）→ observation_unknown
-        （证据不齐，写 observation.json，恢复观察）。
-    返回观察记录 dict（含 evidence/recovery 建议）；写盘走 storage.write_json
-    原子落盘，重复调用以最新一次观察为准（旧观察被覆盖，但 journal/receipt
-    与任何失败证据永不被本函数触碰）。"""
+    """按 pid + 目录冻结双证据判定失联状态并写入 observation.json（不改判 failed）。"""
     runs_root = Path(runs_root)
     run_dir = runs_root / str(run_id)
     order = read_json_dict(run_dir / "order.json")
@@ -482,12 +434,8 @@ def observe_lost(runs_root: Path, run_id: str, *,
     return observation
 
 # ---------------------------------------------------------------------------
-# 5. repair_cancelled_terminal：取消请求过了宽限、进程确已消失 → 补写取消终态
+# 5. repair_cancelled_terminal：取消请求过宽限且进程确已消失时补写取消终态
 # ---------------------------------------------------------------------------
-# 问题：stop 之后 runner 已退出而没写回执，run 永久在飞（wait 永远 terminal=false）。
-# 纪律：只有三证据齐（cancel-request 在案 + 已过宽限 + pid 确认消失）才写；
-# pid 缺失/探活失败（fail-closed 视为存活）一律不写——绝不把在跑任务判成取消。
-# 本函数绝不 taskkill/terminate/发信号：恢复只补账，不做执行。
 
 def _iso_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()) + time.strftime("%z")
@@ -616,24 +564,14 @@ def repair_cancelled_terminal(run_dir: Path, run_id: str, *,
             "detail": "执行进程已消失且取消请求已过宽限：已按取消定态补写回执（未杀任何进程）"}
 
 # ---------------------------------------------------------------------------
-# 6. reap_stale_runs：超长静默自动收口（仅无 pid 证据的 run）
+# 6. reap_stale_runs：无 pid 证据 run 的超长静默自动收口
 # ---------------------------------------------------------------------------
-# 本通道只收**无 pid 证据**的 run（如网页 run）：产物目录冻结超过
-# REAP_STALE_HOURS（24h）。有 pid 证据的 run 不在这里收口——死 pid 走
-# terminal_verdict 的 dead_runner_complete → repair_dead_runner_terminal（5min
-# 静默），有 cancel-request 的走 repair_cancelled_terminal（取消语义不合并）。
-# 写入口按证据分流、互不重叠，避免两套口径互相覆盖；真实回执一律保留。
-# 纪律：静默/死亡≠确证失败，补账只为解除"永久在飞"，unconfirmed=true 如实
-# 标注，绝不据此自动重派或清理，也绝不杀进程、删产物。
 
 def _reap_chain(run_id: str, order: dict, *, dispatch_state_value: str, error: str,
                 one_line: str, notification_type: str, unconfirmed_key: str,
                 stop_requested_at, repaired_at: str, terminal_repair: str,
                 stale_hours: int, evidence_detail: str | None = None) -> dict:
-    """补账 chain-result（形状与 repair_cancelled_terminal 对齐）；receipt 带
-    facts.execution 让 derive_public_result 派生出对应终态而非 unknown——
-    dispatch_state() 词表无 failed，receipt 缺 facts 时 "failed" 会被折叠成
-    unknown 呈现为"可能仍在执行"，与收口语义相反。"""
+    """构造收口补账 chain-result（内含 facts.execution 以便对外直接派生终态）。"""
     return {
         "runId": run_id,
         "requestId": order.get("requestId"),
@@ -846,23 +784,16 @@ def repair_dead_runner_terminal(run_dir: Path, run_id: str, *,
                       % quiet_minutes}
 
 # ---------------------------------------------------------------------------
-# 7. 终态裁决与补账单一入口（status / result / stop / GC 共用）
+# 7. terminal_verdict / settle_runs：终态裁决与补账单一入口
 # ---------------------------------------------------------------------------
-# 过去 status/result 各自拼"已定态"判定、各自跑取消补账与广域 reap，触发时机
-# 与重复工作都失控。本节把裁决收敛到 terminal_verdict（只读）、补账收敛到
-# settle_runs（唯一写入口）；广域扫再由 maybe_settle_runs 按小时节流。
-# 纪律：证据不齐一律 action=none（fail-closed），补账只在有据且需要时发生；
-# 取消宽限内不动、进程存活不动、pid 缺失不动——绝不把在跑任务判成终态，也绝不
-# 杀进程。裁决本身纯只读，不产生任何写盘。
 
-REAP_MIN_INTERVAL_SECONDS = 3600  # 广域补账节流：每小时最多一次全树扫
+REAP_MIN_INTERVAL_SECONDS = 3600
 REAP_STATE_FILENAME = "last-reap.json"
 REAP_STATE_SCHEMA = "butler-reap/1"
 
 
 def _effective_receipt(run_dir: Path) -> dict:
-    """生效回执：receipt.json 优先、chain-result.receipt 兜底（与查询/stop
-    读盘口径同源）；两份都缺或坏 → {}。"""
+    """返回生效回执：优先 receipt.json，缺失时回退 chain-result.receipt。"""
     receipt = read_json_dict(Path(run_dir) / "receipt.json")
     if not receipt:
         receipt = read_json_dict(Path(run_dir) / "chain-result.json").get("receipt")
@@ -874,22 +805,7 @@ def terminal_verdict(run_dir: Path, *, run_id: str | None = None,
                      grace_seconds: int = CANCEL_GRACE_SECONDS,
                      stale_hours: int = REAP_STALE_HOURS,
                      quiet_minutes: int = DEAD_RUNNER_QUIET_MINUTES) -> dict:
-    """单 run 终态裁决（只读，绝不补账/杀进程）：status/result/stop 共用。
-
-    返回：
-    - terminal：是否已有终态（settlement_state 非 None，或遗留 chain-only 终账）；
-    - state：settlement_state 词表中的终态，chain-only 为 None；
-    - action：none / cancel_complete / dead_runner_complete / reap_stale——补账动作；
-    - reason：裁决依据（settled / chain_only / cancel_grace / cancel_alive /
-      cancel_unknown_pid / cancel_unknown_time / cancel_dead_pid / stale_fresh /
-      pid_alive / pid_probe_unknown / dead_not_quiet / dead_runner_quiet /
-      no_order / stale_no_pid）。
-
-    有 pid 证据时按身份分级：存活、探活失败、缺 createTime 一律 action=none
-    （fail-closed）；按 (pid, createTime) 确证原进程已消失且目录静默足够长
-    才给 dead_runner_complete。无 pid 证据仍走 24h 静默通道。取消证据门优先
-    于全部通道。unknown 回执仍算在飞，只有回执定态或遗留 chain 才算 terminal。
-    """
+    """单 run 终态裁决（只读）：返回 {terminal, state, action, reason}，证据不齐一律 action=none。"""
     run_dir = Path(run_dir)
     run_id = str(run_id or run_dir.name)
     now = time.time() if now is None else now

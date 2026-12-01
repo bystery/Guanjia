@@ -1,13 +1,4 @@
-"""Extract one reply's HTML without deleting mathematics to remove duplicates.
-
-No browser, third-party DOM package or model is required. extract_reply takes the
-bound reply container (the adapter already selected the last real message node);
-extract_last_reply selects the LAST real message node from a transcript itself.
-Both recursively strip interleaved thinking blocks + step markers (element/text
-double clean), report residualThinking/noiseStripped, and fail honestly when the
-strip leaves nothing — NEVER a longest-string fallback. Raw HTML is returned
-unchanged for audit. Slash class names (group/message) use the zero-escape
-attribute selector [class*="group/message"]."""
+"""Stdlib HTML reply extractor preserving math/code/tables and stripping thinking/step noise."""
 from __future__ import annotations
 
 import re
@@ -82,13 +73,7 @@ def _dominated_by(text, markers, max_len=40):
 
 def _strip_noise(root, *, thinking_class_hints, step_class_hints,
                  thinking_text_markers, step_text_markers):
-    """Element + text double clean, looped until no thinking/step control remains.
-
-    Thinking blocks / step markers interleave many times inside ONE message; a
-    single block-level pass is not enough. Removes matching element subtrees and
-    stray marker text nodes, recording a noise signature for each removal
-    (noiseStripped). raw_html is never mutated — only the extraction tree.
-    """
+    """Iteratively strip thinking blocks and step markers from the parsed tree, returning removed signatures."""
     stripped = []
 
     def noise_signature(node):
@@ -284,11 +269,7 @@ def extract_reply(raw_html, *, ui_classes=(), strip_noise=True,
                   step_class_hints=DEFAULT_STEP_CLASS_HINTS,
                   thinking_text_markers=DEFAULT_THINKING_TEXT_MARKERS,
                   step_text_markers=DEFAULT_STEP_TEXT_MARKERS):
-    """Extract ONE bound reply container's HTML (the adapter already selected the
-    last real message node). Recursively strips interleaved thinking blocks + step
-    markers (element/text double clean), preserves math/code/tables, and reports
-    residualThinking/noiseStripped. Raw HTML is returned unchanged for audit.
-    """
+    """Extract rendered text, math/content preservation flags, and noise diagnostics from a reply node."""
     if not isinstance(raw_html, str):
         raise TypeError("raw_html must be a string")
     tree = Tree()

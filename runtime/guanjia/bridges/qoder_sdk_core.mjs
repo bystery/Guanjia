@@ -1,53 +1,5 @@
-// qoder_sdk_core.mjs — Qoder SDK NDJSON control-protocol execution core (single copy).
-//
-// Shared by the product adapters qoder_sdk_qodercn.mjs / qoder_sdk_workcn.mjs /
-// qoder_sdk_qoder.mjs. Product differences (CLI launch shape, credential store,
-// SDK version env, openapi base, language) live in the adapters via a small
-// profile + two spawn seams; execution/session/protocol logic is maintained
-// ONLY here.
-//
-// SDK mode (NOT -p, NOT --serve):
-//   spawn <CLI> --print --output-format stream-json --input-format stream-json
-//   with QODER_AGENT_SDK_ENTRYPOINT=sdk-ts + QODER_SDK_AUTH_PAYLOAD_FILE
-//
-// Protocol: NDJSON over stdin/stdout
-//   Host → CLI: {"type":"control_request","request_id":"...","request":{"subtype":"initialize"}}
-//   CLI → Host: {"type":"control_response","response":{"subtype":"success","request_id":"..."}}
-//   CLI → Host: {"type":"control_request","request":{"subtype":"fetch_job_token",...}} (reverse callback)
-//   Host → CLI: {"type":"control_response","response":{"subtype":"success","request_id":"...","response":{"token":"<dt-...>"}}}
-//   Host → CLI: {"type":"user","message":{"role":"user","content":[{"type":"text","text":"<prompt>"}]}}
-//   CLI → Host: {"type":"assistant","message":{...}} then {"type":"result",...}
-//
-// Design constraints (do not regress):
-//   - NO task-level deadline. The turn promise settles ONLY on (a) native `result`,
-//     (b) explicit stopTurn(), (c) explicit kill(), (d) child exit. Long silence
-//     only marks _state='unresponsive' so the daemon can observe "alive but not
-//     producing" — never an auto-kill, never a reject.
-//   - control_response MUST be matched by request_id against the outstanding
-//     control_request before resolving anything; unrelated responses are ignored.
-//   - NO heuristic "no-task reply → re-send": side-effecting work (file edits,
-//     Bash) already done on the first turn would be replayed. Retry is explicit.
-//   - stopTurn() rejects the local pending promise AND kills the child process
-//     tree (a live CLI could keep mutating files after a local-only "stop"),
-//     returning pid_gone/writes_stopped evidence.
-//   - QODER_AGENT_SDK_ENTRYPOINT is the ONLY SDK mode switch (not --bare, not the
-//     payload file alone). DO NOT add --bare (rejects user messages:
-//     bare_session_control_only).
-//   - Payload file {"type":"jobToken","jobTokenProvider":"host","hostTokenCallback":true}
-//     is deleted by the CLI after read → write a fresh one per start().
-//   - fetch_job_token may arrive multiple times (reason=initial/expiring/unauthorized).
-//   - Multi-turn: wait by result SEQUENCE NUMBER, not lastResult (stale prior turn).
-//   - No incremental streaming — a whole turn arrives as one assistant block.
-//   - result.usage tokens are always 0; only context_usage_ratio is meaningful.
-//   - --model must be passed explicitly (default model may be rate-limited on Free).
-//   - sendTurn waits for system/init (~10-18s after the handshake, dominated by the
-//     session-init hook sequence); a user message sent earlier can be treated as
-//     "system context" and answered with "I don't see a task". 25s ceiling covers
-//     the observed delay; after it, send anyway (late is better than never).
-//
-// Auth: the adapter profile names the isolated credential store. Expired device
-// tokens refresh via Qoder openapi (native fetch — no shell, no temp file).
-//
+// qoder_sdk_core.mjs — Shared Qoder SDK NDJSON control-protocol core.
+// Used by qoder_sdk_qodercn.mjs, qoder_sdk_workcn.mjs, and qoder_sdk_qoder.mjs.
 
 import { spawn } from 'child_process';
 import { existsSync, writeFileSync, rmSync, appendFileSync } from 'fs';
@@ -56,15 +8,7 @@ import { tmpdir } from 'os';
 import { isExpired, qoderIdentity, readQoderAuth } from './qoder_auth.mjs';
 import { StringDecoder } from 'string_decoder';
 
-// A model *name* is not a price tag. Qoder's per-account catalog
-// (catalog-v6) is encrypted, so no multiplier is readable locally and this constant is
-// an unverified fallback only — the free-first gate must resolve the model before the
-// adapter will run (worker_daemon throws E_MODEL_NOT_RESOLVED otherwise).
-
-// Refresh expired device token via Qoder openapi (native fetch: refresh_token
-// never lands in a temp file or shell command line). apiBase comes from the
-// product adapter profile; absence keeps the historical CN default so existing
-// profiles behave byte-identically.
+// Refresh expired device tokens via Qoder openapi (defaults to CN origin when omitted).
 const DEFAULT_API_BASE = 'https://openapi.qoder.com.cn';
 
 async function refreshQoderToken(refreshToken, apiBase) {
@@ -242,17 +186,9 @@ export class QoderSDKCore {
       env: {
         ...env,
         ...(this.configDir ? {QODERCN_CONFIG_DIR: this.configDir, QODER_CONFIG_DIR: this.configDir} : {}),
-        // 对齐 butler_lib/qoder_login.py:31-34（profile_env 隔离口径）：仅国际版
-        // 产品（authProfile=='qoder'，与登录路径 product=="qoder" 同一命名）且
-        // 隔离 profile 目录在位时注入 HOME=隔离目录 —— 国际版 CLI 在
-        // QODER_CONFIG_DIR 缺失分支会回退 os.homedir() 解析 ~/.qoder，HOME 兜底
-        // 指向隔离目录防止凭据落回宿主 ~/.qoder。CN 产品（qoder_cn/qoderwork_cn）
-        // 登录路径未注入，保持一致同样不注入。
+        // 仅国际版（authProfile=='qoder'）隔离档需要 HOME 重定向，避免 CLI 回退宿主 ~/.qoder
         ...(this.configDir && this._profile.authProfile === 'qoder' ? {HOME: this.configDir} : {}),
-        // QODER_AGENT_SDK_ENTRYPOINT 仅用于快照凭据（payload 鉴权）路径：SDK 模式
-        // 强制要求 QODER_SDK_AUTH_PAYLOAD_FILE，与隔离档原生鉴权互斥（实测 exit 41
-        // "SDK mode requires QODER_SDK_AUTH_PAYLOAD_FILE"），故 nativeProfile 不设。
-        // 目标模型的启动校验问题由 safeSpawnModel + set_model 方案解决，不经此开关。
+        // nativeProfile 原生鉴权与 QODER_AGENT_SDK_ENTRYPOINT 所需的 payload file 互斥（同时设会 exit 41）
         ...(this._nativeProfile ? {} : {QODER_AGENT_SDK_ENTRYPOINT: 'sdk-ts'}),
         QODER_AGENT_SDK_VERSION: this._profile.sdkVersion,
         QODER_AGENT_SDK_LANGUAGE: this._profile.language || 'zh-CN',
@@ -545,12 +481,7 @@ export class QoderSDKCore {
     this.currentTurnId = turnId;
     this._currentAssistantText = '';
 
-    // Wait for system/init before sending the user message: the CLI emits it
-    // ~10-18s after the initialize handshake (session-init hook sequence); a
-    // user message arriving earlier can be treated as "system context" and
-    // answered with "I don't see a task" instead of being executed. The 25s
-    // ceiling covers the observed delay; after it, send anyway — the risk is
-    // accepted because a missing init should be exceedingly rare.
+    // Wait for system/init (session-init hook takes ~10-18s) so early user prompts aren't treated as context.
     const initDeadline = Date.now() + 25000;
     const sendTurnStart = Date.now();
     while (!this._initReceived && Date.now() < initDeadline) {
@@ -560,14 +491,7 @@ export class QoderSDKCore {
       console.error(`[qoder-sendTurn] initReceived=${this._initReceived} after ${Date.now() - sendTurnStart}ms wait`);
     }
 
-    // 目标模型 ≠ spawn 模型时，先对齐目录再切换，两步都必须显式成功：
-    // 1) get_models（cache→live）把 worker 内存目录同步到当前身份（app 身份下
-    //    才含免费槽位），并消除磁盘旧缓存的陈旧视图——启动校验/路由器读的就是
-    //    这份内存目录；不预热时 cache-first 会拿陈旧缓存硬判 10404 模型不存在。
-    // 2) set_model 切到目标模型（与 GUI 桌面端切模同一控制通道）。
-    // 目录非空却无目标模型 → 显式失败（此时派发必被路由器拒绝，不许蒙混发回
-    // 合）；目录为空（同步全失败）→ 放行，对齐 worker 的 pass-through 语义，
-    // 由服务端最终裁决。
+    // 目标模型与 spawn 模型不同时，先预热 get_models 再调用 set_model 切至目标原生 key
     if (this._spawnModelId !== this.modelId) {
       let models = [];
       for (const strategy of ['cache', 'live']) {
@@ -579,11 +503,8 @@ export class QoderSDKCore {
             if (strategy === 'live'
                 || models.some(m => this._matchesTarget(m, this.modelId))) break;
           }
-        } catch { /* 该档失败降级到下一档；全失败按空目录放行 */ }
+        } catch {}
       }
-      // 配置口径可能是目录 id（显示名）或原生 key（如 hmodel）：以目录行把
-      // 两种写法都归一到原生 key —— set_model/推理层只认原生 key，显示名不
-      // 归一会在路由器处 10404。
       const row = models.find(m => this._matchesTarget(m, this.modelId));
       if (models.length && !row) {
         throw new Error(`Qoder catalog (${models.length} models, current identity) has no model "${this.modelId}"`);
@@ -596,22 +517,15 @@ export class QoderSDKCore {
       this._spawnModelId = this.modelId;
     }
 
-    // Send user message
     this._sendUserMessage(content, attachments);
     if (process.env.QODER_DEBUG) {
       console.error(`[qoder-sendTurn] user msg sent, content len=${content?.length || 0}`);
     }
 
-    // Wait for the native result (by sequence, not lastResult). No fixed
-    // timeout, no stall kill: long silence only marks 'unresponsive' for the
-    // daemon; stopTurn/kill are the explicit settles. No automatic re-send —
-    // retry is an explicit caller decision (side-effect replay risk).
     return await this._awaitResult();
   }
 
-  // Centralised result-wait. NO fixed timeout, NO stall kill. Only
-  // _state='unresponsive' on long silence; resolved by (a) result event,
-  // (b) stopTurn, (c) kill, (d) child exit.
+  // Wait for native result, stopTurn(), kill(), or child exit (long silence only marks 'unresponsive').
   _awaitResult() {
     return new Promise((resolve, reject) => {
       this._pendingResolve = resolve;
@@ -642,13 +556,7 @@ export class QoderSDKCore {
   }
 
   async stopTurn() {
-    // Stop contract: reject the local pending promise AND kill the remote worker
-    // tree — a live CLI could keep executing file edits / Bash after a
-    // local-only "stop". State goes to 'stopping', NOT 'idle': child.kill()
-    // reports signal delivery, not process exit; only the exit event confirms
-    // death, so no new task may start while the old process may still be alive.
-    // Returns {stopped, confirmation_type, raw_facts} with pid_gone +
-    // writes_stopped evidence for the daemon's stop_confirmed receipt.
+    // Reject pending promise, kill child tree, and transition to 'stopping' until process exit.
     const child = this._child;
     const pid = child ? child.pid : null;
     const aliveBeforeStop = child ? !child.killed : false;

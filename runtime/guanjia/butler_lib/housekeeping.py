@@ -1,15 +1,5 @@
 # -*- coding: utf-8 -*-
-"""butler_lib.housekeeping — 低频磁盘维护：陈旧锁、旧版登录文件、原生档缓存、
-执行者会话残留与无主原生档案。
-
-纪律（每一项独立 fail-soft，绝不让 GC 尾部路径被磁盘异常拖垮）：
-- 所有删除先 resolve + is_relative_to 校验，严格限制在传入根内；
-- 只删 mtime 超过保留窗的普通文件；符号链接/junction 不跟随、不进入、
-  不删除（lstat 判定，链接既不是清理对象也不是穿越通道）；
-- 缓存清理只认已知 Electron 缓存目录，凭据（auth*、Local State、*.dat、
-  network）无论多旧都不碰；
-- 单个路径的 OSError 计入 errors/skipped 后继续，不向上抛。
-"""
+"""butler_lib.housekeeping — 低频磁盘维护：清理超期锁、旧版登录文件、Electron 缓存并调用 session_gc/orphan_gc。"""
 from __future__ import annotations
 
 import os
@@ -90,10 +80,7 @@ def _unlink_stale(path: Path, root: Path, cutoff: float, out: dict,
 
 def cleanup_stale_locks(data_dir, now=None, min_age_days: float = STALE_DAYS, *,
                         runs_root=None, dry_run: bool = False) -> dict:
-    """回收超期的派工锁：<data_dir>/locks/web-*.lock（同站派工锁）与
-    <runs_root>/managed-sessions/*.lock（会话条目锁）。锁文件由 site_lock
-    以独占方式打开，正被持有的文件在 Windows 上 unlink 会失败——直接按
-    "跳过"处理，不冒险删除活跃锁。"""
+    """回收超期派工锁与会话锁（占用中文件在 Windows 上 unlink 失败即跳过）。"""
     data_dir = Path(data_dir)
     cutoff = _cutoff(now, min_age_days)
     out = _new_report(dry_run)

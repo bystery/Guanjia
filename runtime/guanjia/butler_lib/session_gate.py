@@ -1,14 +1,6 @@
-"""跨进程“会话建立”并发闸：基于 storage.site_lock 的 N 槽位文件锁信号量。
-只包会话建立的短临界区，绝不包整个任务执行。
+"""跨进程“会话建立”并发闸：基于 storage.site_lock 的 N 槽位文件锁。
 
-实现复用 storage.site_lock（msvcrt/fcntl 平台分支的唯一实现，file_lock 是其
-无限阻塞特例）——不另写锁分支，杜绝双实现漂移。每个槽位是独立文件
-<data_dir>/session-gate/slot-{i}.lock，acquire 轮询各槽 try-lock
-（site_lock timeout_s=0 即非阻塞抢占：忙则立刻抛 TimeoutError，当“槽忙”
-信号消费；槽文件短暂不可用的其他 OSError 同按该槽不可用跳过），全忙则
-sleep 50ms 重试直至截止。持锁进程退出（含 kill -9）时
-OS 自动释放该进程的字节区锁/ flock（见 storage.site_lock 文档），无需陈旧
-槽清扫；TimeoutError 如实上抛，由调用方按现有 setup 超时语义落账。
+仅覆盖会话建立临界区；进程退出时 OS 自动释放文件锁，TimeoutError 直接上抛。
 """
 from __future__ import annotations
 
@@ -63,13 +55,7 @@ class SetupSlot:
 def acquire(data_dir, *, timeout_s: float = DEFAULT_GATE_TIMEOUT_S,
             max_slots: int = MAX_CONCURRENT_SESSION_SETUPS,
             poll_s: float = POLL_S) -> SetupSlot:
-    """抢占一个会话建立槽位（跨进程）。
-
-    轮询 slot-0..N-1 逐槽 try-lock；全忙则 sleep poll_s 重试，直至截止。
-    成功返回 SetupSlot（调用方必须 try/finally release）；全部槽位在
-    timeout_s 内不可得则如实抛 TimeoutError——吞掉/改码都不做，让上层按
-    现有 setup 超时语义落账。timeout_s=0 即“有空槽就占、全忙立刻超时”。
-    """
+    """跨进程抢占一个会话建立槽位；超时抛 TimeoutError，调用方须释放。"""
     if max_slots < 1:
         raise ValueError("max_slots must be >= 1")
     deadline = time.monotonic() + max(0.0, float(timeout_s))

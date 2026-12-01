@@ -1,66 +1,8 @@
-"""Unified chat lifecycle core — site-neutral orchestration.
+"""Unified chat lifecycle core — site-neutral send, attachment, and recovery orchestration.
 
-The core owns the lifecycle; ALL site specifics (selectors, editor insertion,
-click mechanics, terminal signals, chat-id URL patterns) stay in the site
-adapters behind the protocol below.
-
-Lifecycle:
-    discover -> baseline -> prepared journal -> [attachments:
-    validate -> manifest persisted -> CDP upload -> THIS turn's new-card
-    evidence (uploaded_unsent)] -> type (verbatim verify) -> submitting
-    (persisted BEFORE click) -> click -> submitted -> await_acceptance
-    (native user-message identity; attachments bound sent) -> native_accepted
-    -> observing -> observed (stable + terminal + reply on disk + integrity).
-
-Attachment proofs are kept SEPARATE: a visible attachment card is not
-proof the site read the file bytes, and neither is proof the message was sent.
-Upload happens strictly BEFORE typing/clicking; a failed/refused/dropped
-upload ends not_sent (nothing was submitted). Sites without a native upload
-entry report E_ATTACHMENT_UNSUPPORTED with the site reason — never a fake
-success, never blocking other sites.
-
-Branches: not_sent (proven not submitted) / observation_unknown (may have
-been submitted; cursor kept; remote generation NEVER cancelled, tab NEVER
-closed here) / failed (site explicit failure) / interrupted.
-
-Crash recovery: recover(journal, adapter) reconciles the ORIGINAL chat by
-message identity when state >= submitting; it continues observation/collection
-and NEVER resends. Budget exhausted -> observation_unknown + cursor.
-
-Adapter protocol (compatible with the existing backend_browser consumption):
-  required (current SiteAdapterBase API):
-    adapter_class(tab, target_url=..., target_id=...)
-    await wait_ready()
-    await pre_send_baseline() -> dict
-    await send_and_confirm(prompt, request_id=..., baseline=...) -> Binding
-    make_sampler(binding, prompt=...) -> async sampler(remaining_s) -> ReplyFrame|None
-  optional fine-grained hooks (enable the explicit per-phase state machine
-  and identity-based recovery; detected via getattr):
-    chat_id_from_url(url) -> str|None        (identity triple's chatId)
-    await discover() -> dict                 ({"href","composerFound","sendFound","stopVisible",...})
-    await snapshot() -> dict                 ({"href","items":[{key,index,assistant,text,blockText}],"stopVisible",...})
-    await type_prompt(prompt) -> {"ok": bool,...}   (verbatim editor verification)
-    await click_send() -> {"clicked": bool,"reason": str}
-    await native_accept(prompt, timeout_s=..., interval_s=...) -> user_ref|None
-    terminal(snapshot) -> dict               (site terminal criteria)
-    await bind_turn(user_ref, prompt=..., request_id=..., baseline=...) -> Binding
-        (re-attach a sampler binding to an OBSERVED user message; used by the
-        fine-grained send path and by recovery — recovery never sends)
-    await upload_attachments(files, *, timeout_s=..., interval_s=..., clock=...,
-        sleeper=...) -> evidence dict
-        (site-native upload ONLY: real files to the native file input + page
-        events + this turn's new-attachment-card evidence; never types/clicks
-        send; raises AttachmentUploadError / AttachmentUnsupportedError.
-        Optional class attribute upload_capability={"supported": bool,
-        "reason": str, "max_file_size": int|None} declares the site boundary.)
-
-When the fine hooks are absent the core brackets the coarse send_and_confirm
-with the journal (submitting BEFORE the call; the returned Binding is the
-native-acceptance proof, as the existing adapters confirm the user message in
-DOM before returning). Reply acceptance reuses reply_contract.collect_reply;
-the core never reimplements streaming stability.
-
-Stdlib only. No network imports: transport/adapter are injected.
+Site specifics (DOM selectors, editor input, send click, terminal signals) stay
+behind the SiteAdapterBase protocol; ``recover()`` reconciles an existing turn
+from ``journal.json`` by identity and never resends.
 """
 from __future__ import annotations
 
@@ -148,15 +90,7 @@ class ChatLifecycle:
                   resume: bool = False, allow_queue: bool = False,
                   attachments: Optional[List[str]] = None,
                   expected_chat_id: Optional[str] = None) -> LifecycleResult:
-        """Fresh send (duplicate-guarded) or resume reconciliation.
-
-        attachments: absolute paths of user-AUTHORIZED materials. The
-        authorization decision is made upstream in the dispatch chain; this
-        entry never invents or widens the path list. Resume ignores them —
-        recovery reconciles the original turn and never re-uploads or resends.
-        expected_chat_id: continue-mode conversation pin — refuse to send when
-        the landed page is a different conversation (pre-send, nothing typed).
-        """
+        """Fresh send (duplicate-guarded) or resume reconciliation (never re-uploads/resends)."""
         try:
             if resume:
                 return await self._recover(SendJournal.load(self.journal_path, clock=self._clock),
@@ -498,15 +432,7 @@ class ChatLifecycle:
     async def _gated_retry_acceptance(self, journal: SendJournal, prompt: str,
                                       carry_err: Optional[Tuple[str, str]] = None,
                                       ) -> Tuple[Optional[Dict], Optional[Tuple[str, str]], Dict[str, Any]]:
-        """确认失败后的"有门补 click"（最多 SEND_RETRY_MAX_CLICKS 次）。仍是
-        同一次发送尝试：journal 停留在 submitted，补 click 被接受即继续原生命
-        周期；任一门不满足、门快照取不到（fail-closed）或补 click 投递未知，
-        都立即放弃并沿原失败路径落账。每轮顺序固定：先退避等待（给首次点击
-        一个生效窗口），再取新快照做五重门，门过零延迟立即点击——门判定用的
-        计数/编辑器/stop 状态必须反映点击瞬间的页面；若先取快照过门再睡退避，
-        睡醒时页面可能已变（首次点击在睡眠期间生效），补点就会打空或打错
-        （TOCTOU）。确认窗口缩到 SEND_RETRY_ACCEPTANCE_TIMEOUT_S。
-        返回 (user_ref, accept_err, send_evidence)。"""
+        """确认失败后按五重门最多补 click SEND_RETRY_MAX_CLICKS 次；返回 (user_ref, accept_err, send_evidence)。"""
         ref = self._pre_click_reference(journal)
         rounds: List[Dict[str, Any]] = []
         final_snapshot: Dict[str, Any] = {}
@@ -515,8 +441,7 @@ class ChatLifecycle:
         retry_count = 0
         decision = "retry_exhausted"
         for round_no in range(1, SEND_RETRY_MAX_CLICKS + 1):
-  # 先退避再取快照：快照必须代表"即将点击的这一刻"的页面，而不是 4 秒前的
-  # 旧状态。顺序绝不能反过来——先门后睡就是 TOCTOU。
+            # 必须先退避等待再取门快照，避免拿旧页面状态决策产生 TOCTOU 误补点
             await self._sleeper(SEND_RETRY_BACKOFF_S)
             snap = None
             try:
@@ -592,16 +517,10 @@ class ChatLifecycle:
             journal.transition("observing")
         self._log(journal, "observing bound reply (collect_reply)")
         recorder = _FrameRecorder(self.adapter.make_sampler(binding, prompt=prompt))
-  # 取消通路：cancel-request.json 由 guanjia_stop 落盘（与 managed 会话
-  # 同一协议；run 目录 = journal 上级，journal 位于 <data>/runs/<runId>/browser/）。
-  # 采样间隙发现请求 → 点击站点自身的停止按钮 → 站点中断 → 走既有 interrupted
-  # 诚实路径。适配器未实现取消（如 deepseek）或点击未命中时绝不置位——
-  # 自然完成的 run 保持 completed，绝不被误标成「已取消/部分回复」。
         cancel_path = self.journal_path.parent.parent / "cancel-request.json"
         cancel_clicked = False
 
         async def sample(remaining_s: float):
-  # collect_reply 的采样回调（纯可调用透传）：采样间隙检查取消请求。
             nonlocal cancel_clicked
             if not cancel_clicked and cancel_path.is_file():
                 if _has(self.adapter, "cancel_generation"):
@@ -609,12 +528,10 @@ class ChatLifecycle:
                         if await self.adapter.cancel_generation():
                             cancel_clicked = True
                     except Exception:
-                        pass  # 本轮点击未命中，下一轮采样再判
+                        pass
             return await recorder(remaining_s)
 
-  # 完成驱动 ≠ 无限观察：timeout_s=None 用 480s 本地观察预算（长文生成
-  # 常超 3min；这是本地观察窗口，不是任务截止，远端生成与 tab 都不受影响）。
-  # 预算耗尽 → observation_unknown，绝不调用 cancel_generation。
+        # 完成驱动使用 480s 本地观察窗；超时仅落 observation_unknown，不取消远端生成
         budget = 480.0 if self.timeout_s is None else self.timeout_s
         journal.update(observationBudget={
             "seconds": budget,
@@ -630,9 +547,7 @@ class ChatLifecycle:
                                  "observation transport failed (%s: %s); remote generation left running, no resend"
                                  % (type(exc).__name__, exc), request_id=request_id, recorder=recorder,
                                  recovered=recovered)
-  # 续聊标识落真实会话：URL 稳定化（如 Gemini /app → /app/<chatId>）
-  # 发生在发送后，用适配器的稳定化结果刷新 journal identity，使
-  # receipt.native_session_id 指向可直接续聊的具体会话。
+        # 刷新发送后稳定化的真实会话 URL，便于后续续聊
         stab = getattr(self.adapter, "stabilized_url", "")
         ident_now = journal.data.get("identity") or {}
         if stab and stab != ident_now.get("chatUrl"):
@@ -1027,13 +942,7 @@ async def recover(journal: Union[SendJournal, str, Path, Dict, None], adapter: A
                   collect: Optional[Callable] = None,
                   timeout_s: Optional[float] = 180.0, interval_s: float = 0.4,
                   stable_samples: int = 2, probe_timeout_s: float = 10.0) -> LifecycleResult:
-    """Crash recovery entry: reconcile, NEVER resend.
-
-    journal: SendJournal | journal path | journal dict | None (loads journal_path).
-    state >= submitting -> verify the ORIGINAL chat + this turn's user message
-    by identity; found -> continue observation/collection; missing or budget
-    exhausted -> observation_unknown + cursor (remote generation untouched).
-    """
+    """Reconcile an existing turn from journal state without resending."""
     path = journal_path
     if path is None:
         if isinstance(journal, SendJournal):

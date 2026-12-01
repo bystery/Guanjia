@@ -1,45 +1,7 @@
-"""Register the browser consultation executors against the common dispatch contract.
+"""Register browser consultation executors against the common dispatch contract.
 
-Orchestration is delegated to the unified site-neutral core
-(``web_browser.lifecycle.ChatLifecycle``); this module owns tab resolution,
-new/continue mode selection, evidence persistence and the DispatchReceipt
-mapping. ``recover_run(run_dir)`` is the callable recovery entry for an
-existing web run (consumed by the MCP recovery wiring).
-
-Design invariants:
-
-  ① UNKNOWN never closes the tab: only a COMPLETED (or proven-terminal
-     failed/interrupted, or proven-not-sent) run releases a TEMPORARY tab we
-     opened. observation_unknown keeps tab + targetId + task identity; the
-     remote generation is never cancelled. Cleanup is always conditional.
-  ② Persistent journal + crash recovery: ``SendJournal`` under run_dir/browser/
-     and ``ChatLifecycle.recover`` reconcile the ORIGINAL tab by message identity
-     on resume — never resend. ``duplicate_guard`` refuses a second fresh send.
-  ③ Reliable identity: the adapter's identity triple (chatId + assistantKey +
-     textSha256) is consumed from the lifecycle result and persisted to
-     evidence.json — never fabricated here.
-  ④ Verbatim prompt: passed unmodified, persisted byte-exact to prompt.txt; its
-     sha256/read-back is verified after a fresh send.
-  ⑤ Explicit status mapping: completed / incomplete / failed / interrupted are
-     each mapped distinctly (never collapsed to a generic UNKNOWN). Empty-text
-     completion is honoured via ``content_preserved`` — no text.strip() gate
-     may cancel it.
-  ⑥ Evidence on disk: ``EvidenceStore(run_dir)`` writes run_dir/browser/
-     {journal.json, prompt.txt, reply.html, reply.md, evidence.json,
-     diagnostics.log}; metadata sanitized, verbatim artifacts byte-exact.
-  ⑦ Two modes — new vs continue: no conversation reference -> a fresh
-     independent chat; an order-carried conversationId (+ optional targetId,
-     profile nativeSessionId/targetId) -> the RECORDED conversation, reusing
-     the recorded tab when still alive. Never guess which to continue.
-     Web continuation is NOT a managed CLI session: reply_only=True means
-     managed_run=None, so continueFrom/managedSession never apply here.
-  ⑧ Complete error diagnostics: no ``except: pass``. Every failure records the
-     accurate error type + failure stage + sanitized cause + the diagnostics
-     file path, without exposing sensitive page content or swallowing the cause.
-
-Boundary preserved: a web reply is only an OPINION input — final
-adoption is decided by the controller's local disk artifacts + test results.
-Registration contract: reply_only=True, two sites, default_model="product-default".
+Delegates orchestration to ``web_browser.lifecycle.ChatLifecycle``, owns tab
+resolution, evidence persistence, DispatchReceipt mapping, and ``recover_run``.
 """
 
 from __future__ import annotations
@@ -248,36 +210,18 @@ async def _consult(adapter_class, port: int, conversation_url: str, recorded_tar
                             expected_chat_id=expected_chat_id)
 
 
-# 同站排队：全新派工与恢复共用的锁参数与包装。600s 是排队上限
-# （契约值，回执文案由它生成，不复写字面量）；OS 在持锁进程退出时自动
-# 释放（msvcrt/fcntl 都是进程级），无需陈旧锁清扫。
 _SITE_LOCK_TIMEOUT_S = 600.0
-
-# 查询伴生对账（recover_run(reconcile=True)，guanjia_result/guanjia_wait
-# 触发）的短预算。MCP stdio 是单线程同步循环：一次对账拿到结果前整个工具
-# 循环被阻塞，宿主 30s 工具超时会因一次对账排队/长观察而雪崩。故对账模式
-# 把站点锁等待钳到 5s——抢不到锁即抛 E_SITE_QUEUE_TIMEOUT，调用方跳过
-# 对账、如实返回当前 unknown（绝不伪造终态），后续查询可幂等重试；观察
-# 预算钳到 15s（对照全新派工的 480s 完成驱动观察），观察耗尽后 lifecycle
-# 仍有 30s 只读回读窗口（OBSERVATION_READBACK_SECONDS，lifecycle 层常量，
-# 本层不动）。对账预算包络 = 5（锁）+ 15（观察）+ 30（回读）= 50s < 60s。
-# 全新派工（reconcile=False）完全不受影响：仍走 600s 排队 + 完成驱动观察。
+# 查询侧对账处于 MCP 同步工具循环内，需短超时防止阻塞宿主工具调用；全新派工仍用 600s/480s
 _RECONCILE_LOCK_TIMEOUT_S = 5.0
 _RECONCILE_OBSERVE_TIMEOUT_S = 15.0
 
 class _SiteLockTimeout(TimeoutError):
-    """仅指 site_lock 排队超时。consult 执行期的内置 TimeoutError
-    （asyncio.timeout 的页面/观察超时）不在本层转义，必须保持原样交给
-    _classify → E_BROWSER_TIMEOUT——否则页面超时会被误报成
-    「排队超时、未发送」的虚假回执。"""
+    """区分 site_lock 排队超时与 consult 执行期超时（后者交由 _classify 处理）。"""
 
 @contextmanager
 def _site_dispatch_lock(journal_path: Path, site: str, evidence: EvidenceStore,
                         *, phase: str, lock_timeout_s: float | None = None):
-    """同站派工互斥的单一包装（fresh "queue" / recover 共用）：锁路径、
-    超时、日志口径单一事实源。只有「锁等待超时」转成 _SiteLockTimeout；
-    持锁期间 consult 的任何异常原样穿透。lock_timeout_s=None 用全新派工的
-    600s 契约排队上限；对账模式传 _RECONCILE_LOCK_TIMEOUT_S 收短等待。"""
+    """同站派工互斥包装：仅将锁等待超时转为 _SiteLockTimeout。"""
     timeout_s = _SITE_LOCK_TIMEOUT_S if lock_timeout_s is None else lock_timeout_s
     lock_path = journal_path.parents[3] / "locks" / ("web-%s.lock" % site)
     evidence.log("site lock acquire (%s): %s" % (phase, lock_path.name))
@@ -396,9 +340,7 @@ def _persist_outcome(evidence: EvidenceStore, result, journal_path: Path) -> Non
 # ---------------------------------------------------------------------------
 
 def _close_decision(status, opened: bool, journal) -> bool:
-    """① Only release a TEMPORARY tab we opened, and only on a real terminal
-    outcome. observation_unknown (remote may still be generating) NEVER closes;
-    a tab we reconnected (resume/continue, opened=False) is never ours to close."""
+    """Only close a tab we opened once terminal or proven not sent."""
     if not opened:
         return False
     if status in (STATUS_FINISHED, STATUS_FAILED, STATUS_INTERRUPTED):
@@ -412,10 +354,7 @@ def _close_decision(status, opened: bool, journal) -> bool:
 
 
 def _reply_integrity(text: str | None, *, complete: bool, source: str = "dom") -> dict:
-    """统一回复完整性契约（结果投影白名单字段的单一出口）。
-
-    partialReply 严格布尔、streamChars 严格整数；正文完整（STATUS_FINISHED 且
-    DOM 正文/终态证据成立）才 replyComplete=True，中断/截断如实标残缺。"""
+    """构建统一的回复完整性字段。"""
     reply = text if isinstance(text, str) else ""
     if complete:
         return {"reply": reply, "replySource": source, "replyComplete": True,
@@ -428,11 +367,7 @@ def _reply_integrity(text: str | None, *, complete: bool, source: str = "dom") -
 
 
 def _receipt(result, evidence: EvidenceStore, journal_path: Path) -> DispatchReceipt:
-    """Map a LifecycleResult to a DispatchReceipt. Each terminal state is mapped
-    explicitly (⑤); the dispatch vocabulary is completed/not_sent/cancelled/
-    unknown, so failed/interrupted are distinguished by error_code + semantics
-    (failed = site terminal failure, interrupted = generation cancelled), never
-    the 'may still be running' wording used for observation_unknown."""
+    """Map a LifecycleResult to a DispatchReceipt."""
     ident = result.identity or {}
     chat_url = ident.get("chatUrl") or ""
     common = {"native_session_id": chat_url or None,
@@ -442,17 +377,11 @@ def _receipt(result, evidence: EvidenceStore, journal_path: Path) -> DispatchRec
     status = result.status
 
     if status == STATUS_FINISHED:
-  # ⑤ empty-text completion: finished already means completed with text OR
-  # content_preserved (raw_html intact + terminal evidence). No text.strip()
-  # gate here — an empty extracted text with intact HTML is a legitimate
-  # completion (pure formula/table/code replies).
+        # Empty extracted text with intact raw HTML (e.g., formula/table/code replies) is valid.
         receipt = {"accepted": True, "dispatchState": COMPLETED, "requestAccepted": True,
                    **_reply_integrity(result.reply_text, complete=True),
                    "contentPreserved": bool(result.content_preserved), **common}
-  # 网页假完成检出：站点把配额/订阅提示当"回复"返回时，消息确已送达且
-  # 站点终态成立 → completed 事实不变（不改 dispatchState，绝不重发的安全线
-  # 亦不受影响）；只标注 deliveryUncertain + deliveryUncertainty 并在 warnings
-  # 追加中文指引，交主控核对回复全文后再决定换账号/执行者重派，不当成功验收。
+        # 配额/订阅罐头回复仅标注 deliveryUncertain 提醒核对，不改写 completed 终态
         uncertainty = detect_quota_prompt_reply(result.reply_text)
         if uncertainty is not None:
             receipt["deliveryUncertain"] = True
@@ -712,39 +641,9 @@ def _run(adapter_class, url: str, prompt: str, _cwd: Path, run_dir: Path,
 
 
 def recover_run(run_dir: Path, *, timeout_s=None, reconcile=False) -> DispatchReceipt:
-    """Callable crash-recovery entry for an EXISTING web run.
+    """Recover an existing web run from browser/journal.json without resending.
 
-    Reads run_dir/browser/journal.json and reconciles the ORIGINAL conversation
-    via ChatLifecycle.recover — state >= submitting is NEVER resent:
-
-      * observed / failed / interrupted / prepared / not_sent: resolved from
-        disk with ZERO browser operations (cached reply / recorded terminal /
-        proven-not-sent);
-      * submitting / submitted / native_accepted / observing / observation_unknown:
-        reconnect the tab by the STORED port/targetId (falling back to the
-        recorded conversation URL when the tab is gone) and continue observation.
-
-    Returns the normal DispatchReceipt vocabulary (completed / unknown /
-    cancelled / not_sent) plus ``recovered=True``. No journal or a non-web run
-    raises RecoverError — an explicit error, never a fabricated receipt.
-    timeout_s=None is completion-driven (per-probe CDP budgets still apply);
-    an exhausted observation budget ends observation_unknown with the remote
-    generation untouched. After reconciliation the outcome is settled
-    atomically: receipt.json + chain-result.json both derive from
-    Orchestrator.public_result, so every public read sees one terminal.
-
-    reconcile=True marks the QUERY-SIDE companion reconciliation triggered by
-    guanjia_result/guanjia_wait: the MCP stdio loop is a single-threaded
-    synchronous cycle, so a reconcile must never block the tool answer for
-    minutes (host 30s tool timeout would collapse). In reconcile mode the
-    site-lock wait is clamped to _RECONCILE_LOCK_TIMEOUT_S (5s) — a busy lock
-    raises E_SITE_QUEUE_TIMEOUT so the caller SKIPS reconciliation and reports
-    the current unknown honestly (never a fabricated terminal; a later query
-    retries idempotently) — and the observation budget defaults to
-    _RECONCILE_OBSERVE_TIMEOUT_S (15s; an explicit timeout_s still wins).
-    Worst-case envelope ≈ 5s lock + 15s observe + 30s readback < 60s. Fresh
-    dispatch (reconcile=False) keeps the 600s queue and the completion-driven
-    (480s+30s) budget untouched.
+    ``reconcile=True`` caps site-lock/observation waits for synchronous MCP queries.
     """
     run_dir = Path(run_dir)
     journal_path = run_dir / "browser" / "journal.json"

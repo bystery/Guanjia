@@ -1,10 +1,4 @@
-"""Shared input actions for browser adapters.
-
-Native-upload domain lives here too: the accept check, the CDP file delivery
-primitives and the new-card increment evidence poll are ONE implementation
-shared by every adapter (DeepSeek direct input, Gemini menu-mounted input) —
-adapters keep only their site-specific entry steps.
-"""
+"""Shared DOM input and native attachment upload helpers for browser adapters."""
 from __future__ import annotations
 
 import asyncio
@@ -18,11 +12,7 @@ from .cdp_stream import CdpSession, CommandTimeout
 
 
 class AttachmentUploadError(RuntimeError):
-    """Upload failed BEFORE any send click (refused type / silent drop / no
-    input / too large / transport). The message was provably not submitted.
-
-    Defined here (not in lifecycle) because it is raised by the upload chain
-    in the adapters and the shared engine below; lifecycle re-exports it."""
+    """Pre-send attachment failure (refused type, dropped card, or transport error)."""
 
     error_code = "E_ATTACHMENT_FAILED"
 
@@ -34,40 +24,25 @@ class AttachmentUploadError(RuntimeError):
 
 
 def tally(keys) -> dict:
-    """Count occurrences per display key. Duplicate files MUST yield duplicate
-    expected cards (8 same-name files -> 8 cards; 1 card is not a success) —
-    no silent reduction on the expected side."""
+    """Count occurrences per key so duplicate filenames require matching card counts."""
     out: dict = {}
     for k in keys:
         out[k] = out.get(k, 0) + 1
     return out
 
 
-# 附件卡的站点渲染变体很多：旧代码只认 .gem-attachment-text + stem 全等，
-# 站点改渲染（全文件名/外层容器/缩略图 alt/长名截断）就会"已上传但 0 卡"的
-# 假阴性。广选择器只负责把候选文本收齐，判定边界统一交给 match_chip_counts。
 CHIP_TEXT_SELECTORS = (
     '.gem-attachment-text, [data-test-id*="attachment"], [data-test-id*="file"], '
     '[class*="attachment-chip"], [class*="file-chip"], [class*="file-preview"], '
     'uploader-file-preview, mat-chip')
-# 图片附件没有文本节点，站点把文件名放在 alt 上（DeepSeek 实测）。
 CHIP_IMG_SELECTOR = "img[alt]"
-# 历史消息区不是 composer 卡；把正文里的同名文本算成卡会造成假成功。
 CHIP_HISTORY_SELECTOR = "[data-virtual-list-item-key]"
-# 截断显示至少要保留这么长的前缀才算证据（更短的前缀无法唯一定位）。
 CHIP_TRUNC_MIN_PREFIX = 12
 
 
 def attachment_chip_texts_js(selectors: str = CHIP_TEXT_SELECTORS,
                              exclude_selectors: str = CHIP_HISTORY_SELECTOR) -> str:
-    """THE composer attachment-chip text collector (one implementation, every
-    adapter). 广选择器 + 图片 alt 两路收集，返回唯一 text 数组。
-
-    只做元素级去重，不做文本级去重：8 个同名文件必须是 8 条 text（文本去重
-    会让重复卡静默减量、把增量证据变成假成功）。嵌套命中的父容器被丢弃，
-    只保留叶子节点，防一张卡被容器和子节点各计一次。exclude_selectors 内的
-    节点（历史消息/回复面板）不是 composer 卡，收集时排除。
-    """
+    """Return JS that collects leaf attachment-chip texts and img alts outside excluded history."""
     return (
         "(function(){var SEL=" + json.dumps(selectors) + ";"
         "var EXC=" + json.dumps(exclude_selectors) + ";"
@@ -285,16 +260,7 @@ def file_input_info_js(selector: str) -> str:
 async def wait_card_increment(count_cards, *, baseline: dict, expected: dict,
                               timeout_s: float, interval_s: float = 0.5,
                               clock=None, sleeper=None, texts_fn=None) -> dict:
-    """THE new-card increment evidence poll, shared by every native-upload
-    adapter. Polls count_cards() until every expected key reaches
-    baseline+expected; returns the final counts. Deadline -> E_ATTACHMENT_DROPPED
-    with missing/before/after evidence: "delivered but the site never surfaced
-    the cards" is the SAME failure for a direct input (DeepSeek) and a
-    menu-mounted input (Gemini) — one failure, one code.
-
-    texts_fn (async, optional) supplies the raw chip texts at the deadline so
-    the failure carries domTexts: without them a "0 cards" report cannot be
-    told apart from a selector blind spot (the exact bug this poll must expose)."""
+    """Poll attachment card counts until baseline + expected is reached or raise E_ATTACHMENT_DROPPED."""
     if clock is None:
         clock = time.monotonic
     if sleeper is None:
@@ -344,19 +310,7 @@ def accept_allows(accept: str, name: str) -> bool:
 
 
 async def dom_click(session: CdpSession, selector_js: str, *, timeout_s: float = 10.0) -> bool:
-    """Invoke element.click() in JS. Returns true if an element was clicked.
-
-    CDP acks the Runtime.evaluate; the page effect is confirmed separately by the
-    caller via a boolean condition (CDP ack != page effect). Used when
-    Input.dispatchMouseEvent times out on certain Chrome builds; the effect is
-    the same trusted-page click, then verified by condition.
-
-    read_only MUST be False: element.click() is a state-mutating page action
-    (fires onClick handlers, opens menus, submits forms). Marking it read-only
-    would mis-log the mutation as an observation in audit trails and, on streams
-    that route read-only evals through a different code path, could silently drop
-    the side effect.
-    """
+    """Invoke element.click() via Runtime.evaluate (read_only=False because click mutates page state)."""
     result = await session.eval_js(
         f"""(function(){{var b={selector_js};if(!b||typeof b.click!=='function')return false;b.click();return true}})()""",
         timeout_s=timeout_s, read_only=False)
@@ -365,13 +319,7 @@ async def dom_click(session: CdpSession, selector_js: str, *, timeout_s: float =
 
 async def set_input_files(session: CdpSession, files: list[str], *,
                           selector: str = 'input[type="file"]', timeout_s: float = 15.0) -> dict:
-    """Hand REAL local files to the page's native file input via CDP
-    DOM.setFileInputFiles (no type disguise, no content rewrite).
-
-    Returns {"ok","nodeId","reason"}. The CDP ack is NOT page effect: the
-    caller must separately verify this turn's NEW attachment cards before
-    sending anything.
-    """
+    """Attach local files to the native file input via CDP DOM.setFileInputFiles."""
     doc = await session.send_cdp_wait("DOM.getDocument", {"depth": 0}, timeout_s=timeout_s)
     root = (doc.get("root") or {}).get("nodeId")
     if not root:
@@ -408,20 +356,7 @@ async def dispatch_file_events(session: CdpSession, *, selector: str = 'input[ty
 
 
 async def cdp_click(session: CdpSession, selector_js: str, *, timeout_s: float = 8.0) -> bool:
-    """Mouse-click via Input events; NEVER double-click on ack loss.
-
-    Gemini's Angular menu uses real mouse events; Input.dispatchMouseEvent is preferred
-    for menu interactions (hover does not close the menu).
-
-    On CommandTimeout mid-sequence (typically on the mouseReleased ack) the
-    mousePressed event may already have been delivered to the page. Falling back
-    to dom_click(element.click()) would fire a SECOND click on the same element —
-    for a menu toggle that opens-then-closes, for a send button it could send
-    twice. Contract: return False (delivery unknown); the caller verifies the
-    side effect via a follow-up condition and only then retries with an explicit
-    cdp_click. Exactly ONE mouse effect happens per cdp_click call — no silent
-    double-click.
-    """
+    """Mouse-click via CDP Input events; returns False on timeout without fallback double-click."""
     rect = await session.eval_js(
         f"""(function(){{var b={selector_js};if(!b)return 'null';"""
         f"""var r=b.getBoundingClientRect();return JSON.stringify({{x:r.x+r.width/2,y:r.y+r.height/2}})}})()""",
@@ -444,7 +379,5 @@ async def cdp_click(session: CdpSession, selector_js: str, *, timeout_s: float =
                                     timeout_s=timeout_s)
         return True
     except CommandTimeout:
-  # Delivery unknown — mousePressed may already have taken effect. Do NOT
-  # fall back to dom_click (that would double-click). The caller verifies
-  # the side effect via a follow-up condition before any explicit retry.
+        # mousePressed may already have fired; caller must inspect page state rather than retrying via dom_click
         return False

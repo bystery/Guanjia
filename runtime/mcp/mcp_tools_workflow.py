@@ -27,18 +27,7 @@ from butler_lib.tool_errors import ToolError as _ToolError
 from .mcp_context import McpContext, check_session_access, require
 
 def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
-    """workflow plan 预处理（纯函数，可离线测试）：
-    - 逐任务 cwd/allowedPaths 路径解析与改写：task.cwd 相对路径以
-      顶层 cwd_raw 解析，与 dispatch 的 allowedPaths 同口径；
-    - 允许根校验（配置了才启用）：候选与允许根都经 _within（内部 realpath）——
-      junction/symlink 按真实目标判定，解析失败一律拒绝；
-    - 校验通过后把每个 task.cwd 与 allowedPaths 改写为解析后的绝对真实路径再
-      落盘（校验路径=执行路径：plan 若落相对路径，runner build_task_order 以
-      runner 进程 cwd 为基准 join，校验与执行可能不是同一目录）；
-    - 顶层 cwd 注入 plan（解析后的真实路径）——工具参数 cwd 是权威缺省工作目录，
-      runner 的 build_task_order 按 task.cwd → plan.cwd → default_cwd 逐级取用；
-      plan 必须注入 cwd，否则任务未自带 cwd 会全部 E_MISSING_CWD。
-    返回 {"ok": True, "plan": plan} 或 {"ok": False, "error", "detail"}。"""
+    """校验允许根并将 plan.cwd、各 task.cwd 与 allowedPaths 归一化为真实绝对路径。"""
     top_real = _realpath(cwd_raw)
     if top_real is None:
         return {"ok": False, "error": "E_CWD_OUTSIDE_ALLOWED_ROOTS",
@@ -111,16 +100,7 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
 
 
 def _validate_resume_plan_paths(plan: dict, roots: list) -> str | None:
-    """resume 前对 orchestrator-state.json 里 plan 的路径再校验（纯函数，可离线
-    测试）。为什么：state 文件在允许根内的普通目录里、可被手工篡改，
-    submit 时的允许根校验不能当作 resume 时的信任凭证——服务器是信任边界，续跑前
-    必须按真实路径（_within 内部走 _realpath，junction/symlink 按真实目标判定）
-    重新核对：
-    - plan.cwd 必须真实存在且在允许根内（缺失不回退推断——缺失本身即状态不可信）；
-    - 每个 task.cwd（有则校验，缺省回退 plan.cwd，与 runner build_task_order 取用
-      顺序一致）、task.allowedPaths 逐项校验（相对路径以生效 cwd 解析）。
-    返回 None=全部可信；否则返回具体哪条路径出根/不可解析的 detail（fail-closed，
-    调用方拒绝续跑且绝不 spawn）。"""
+    """resume 前重新核对落盘 plan 中的 cwd 与 allowedPaths 是否为合法真实路径（防状态篡改）。"""
     plan_cwd = str(plan.get("cwd") or "").strip()
     if not plan_cwd:
         return "plan.cwd 缺失（不回退推断，状态不可信）"
@@ -163,15 +143,7 @@ def _workflow_cwd_guard(ctx: McpContext, cwd_raw: str) -> tuple[list, dict | Non
 
 
 def _tool_workflow(ctx: McpContext, args: dict) -> dict:
-    """多任务工作流（异步立即返回）：校验允许根（真实路径）→ plan 落盘
-    cwd/.butler-workflow-<ts>-<uuid6>/plan.json → 分离启动
-    butler_lib.workflow_runner（runner 内构造 butler_lib.orchestrator.
-    Orchestrator 串行 run()；executor 每任务组订单调 execution.execute——权限门/
-    费用门/契约闸/重复派工闸全部继承）→ 立即返回 workflowId，并把定位指针原子
-    合并进 cwd 的 workflow 索引（新窗口续跑入口用）。编排状态 =
-    <stateDir>/orchestrator-state.json（状态源唯一），用 guanjia_status(cwd=
-    <stateDir>, detail="full") 轮询；结果摘要落 <stateDir>/workflow-summary.json（异常也落，
-    防卡 running）。"""
+    """提交多任务工作流（落盘 plan、启动 detached workflow_runner 并返回 workflowId）。"""
     plan = args.get("plan")
     cwd_raw = str(require(args, "cwd"))
     if not isinstance(plan, dict):
@@ -285,12 +257,7 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
 
 
 def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
-    """新窗口续跑最薄入口（复用现有编排器，不建第二套账本）：从 cwd 的
-    workflow 定位索引定位 stateDir（workflowId 缺省取最新一条），校验
-    <stateDir>/orchestrator-state.json 存在且含 plan 后，分离启动
-    butler_lib.workflow_runner --resume（同款 DETACHED+BREAKAWAY）。证据门控
-    （receipt 补账/冻结判定/在途不重派）由 orchestrator.resume() 现有逻辑继承——
-    本工具只做定位与校验，无索引/无状态文件一律如实拒绝，绝不伪造续跑成功。"""
+    """从项目 workflow 索引恢复已有工作流并启动 workflow_runner --resume。"""
     cwd_raw = str(require(args, "cwd"))
     roots, roots_error = _workflow_cwd_guard(ctx, cwd_raw)
     if roots_error is not None:

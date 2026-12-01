@@ -1,28 +1,8 @@
-"""Gemini chat adapter — site DOM specifics behind the CORE lifecycle protocol.
+"""Gemini chat adapter implementing the site-neutral lifecycle protocol.
 
-Site specifics kept here (never flattened into the core): Quill editor
-(.ql-editor.textarea), user-query / .markdown-main-panel DOM, stop-button
-terminal signal and the /app URL stabilization policy.
-
-Identity: Gemini exposes no verified stable native message
-key. The assistant identity is therefore a RELIABLE SUBSTITUTE, never a DOM
-index masquerading as a stable id: a native key attribute is used when the
-probe finds one, otherwise a turn-scoped derived key anchored to THIS turn's
-accepted user message (workflow.turn_scoped_key). What actually binds a reply
-to this turn is the association proof, re-verified every sample, and it is
-reported explicitly on every frame:
-  - user-query matched by FULL prompt text (anchor-full / full / full-stripped
-    after removing the site's 「你说」role label) -> verified;
-  - anchor + prefix + length only (truncated display) -> unverified
-    (fail-closed: collect_reply never accepts it, waits for re-identification);
-  - prefix-only candidates -> no binding at all (identity is never guessed).
-The four-level identity hierarchy (anchor-full -> full -> anchor -> refuse)
-is the send/receive association contract; the FULL prompt is always embedded
-untruncated as the identity evidence.
-
-Fine-grained hooks (snapshot/type_prompt/click_send/bind_turn/discover/
-terminal) enable the CORE per-phase state machine and
-identity-based crash recovery; bind_turn re-attaches observation, never sends.
+Owns Quill editor input, ``user-query`` / ``model-response`` DOM probing,
+four-level turn association, stop-button terminal detection, and ``/app`` URL
+stabilization.
 """
 from __future__ import annotations
 
@@ -47,29 +27,15 @@ class GeminiAdapter(SiteAdapterBase):
     the identity hierarchy below is Gemini-specific."""
 
     site_id = "gemini"
-  # composer 的「上传和工具」菜单里挂载 images-files-uploader，其动态
-  # input[type=file] 的活体 accept 白名单覆盖常见文本/文档类型（.txt/.md/.py/
-  # .json/.yaml/.pdf/.docx 等）且 multiple=True——文本类材料走原生上传
-  # （菜单→动态 input→DOM.setFileInputFiles→附件卡）。内联是回退通路
-  # （站点菜单变体未挂载时）。
     upload_capability = {
         "supported": True,
         "reason": "",
-  # 原生上传：经由上传菜单的动态 input（挂载时机由站点控制，见
-  # can_upload_natively 探测）。类型与数量约束以页面活体 accept 清单为准，
-  # 不在此复写数值；拒收/丢弃由附件卡增量证据如实判定。
         "native_upload": True,
         "cancellable": True,
-  # 回退替代传输：文本类授权材料全文随本轮 prompt 内联送达（同一已
-  # 验证的 Quill textContent+InputEvent 通路，逐字回读校验照常拦截截断）。
-  # 96KB/8 文件是粘贴通路的插件预算（读回可靠性约束），不是站点限制。
         "inline_text": True,
-        "inline_text_max_total_bytes": 96 * 1024,
+        "inline_text_max_total_bytes": 96 * 1024,  # 粘贴回读可靠性上限
     }
     FILE_INPUT_SELECTOR = 'images-files-uploader input[type="file"]'
-  # 站点双渲染：新版本每个回复是 <model-response>，旧版本只有内部
-  # .markdown-main-panel。逐个外层取内层正文（没有再退回外层），既不重复
-  # 计数，也避免把外层 UI 噪声当成回复正文。
     PANEL_OUTER_SELECTOR = "model-response"
     PANEL_INNER_SELECTOR = ".markdown-main-panel"
   # 消息区（用户回显/回复正文）和侧栏/历史区不是 composer 附件卡，广选择器
@@ -471,20 +437,7 @@ class GeminiAdapter(SiteAdapterBase):
         self.log("[send] send button clicked")
         prompt_fp = short_hash(prompt)
         pre_panels = (baseline or {}).get("panelCount", 0)
-  # Receipt requires ALL of: panel count grew, a user-query containing the
-  # FULL prompt exists, editor cleared. A same-prompt historical message +
-  # cleared editor alone must not confirm a failed send. Reverse search:
-  # the newest matching user-query is THIS turn's message; its index is
-  # recorded as the send-time anchor (@i=) for the sampler (the 30-char
-  # prefix there is only a locating aid, never the sole identity basis).
-  # 确认不对 prompt 设长度门槛：站点渲染变体（user-query 文本带「你说」前缀/
-  # 重复渲染）会使短 prompt 的确认必然失败，而消息实际已送达。
-  # 短 prompt 的防历史误匹配由三重护栏覆盖：panelGrew 证明本轮确有新
-  # turn + 倒序搜索取最新匹配 + 编辑器已清空。
-  # 层级说明：本谓词管 send-confirm；用户回显「归属」的同类症状由
-  # identity.user_message_matches 的标签剥离独立处理——两层各自成立，
-  # 互不替代。
-  # 注意：本注释块位于 f-string 之外——JS 字符串里的 `#` 行是语法错误。
+        # 确认发送需同时满足：panel 增加、倒序最新 user-query 含完整 prompt（无长度门槛以免误拒短 prompt）、编辑器清空
         confirm_js = f"""(function(){{var PROMPT={json.dumps(prompt)};
             function norm(s){{return (s||'').replace(/\\s+/g,' ').trim();}}
             var PN=norm(PROMPT);
@@ -499,15 +452,8 @@ class GeminiAdapter(SiteAdapterBase):
             return JSON.stringify({{recv:(found&&editorEmpty&&panelGrew), found:found, editorEmpty:editorEmpty,
                 panelGrew:panelGrew, panels:panels.length, prePanels:{pre_panels}, uqCount:uq.length, uqIdx:uqIdx, url:location.href}});
         }})()"""
-  # clock comes from this module so tests can fast-forward the budget.
+        # clock comes from this module so tests can fast-forward the budget.
         confirmed = await confirm_send_receipt(self.s, confirm_js, clock=time.monotonic)
-  # OBSERVED user association: the user-query whose FULL text contains our
-  # prompt (we control the prompt) and the model-response panel bound by
-  # DOM position after it. user_message_id records count + send-time anchor
-  # index + prompt fingerprint so two long prompts sharing a prefix never
-  # cross-bind. Gemini has no verified stable native message key: the
-  # reply identity is the turn-scoped substitute + per-sample association
-  # proof (see module docstring), never a DOM index as a stable id.
         user_message_id = (f"gemi-uq#{confirmed.get('uqCount','-')}"
                            f"@i={confirmed.get('uqIdx','-')}@fp={prompt_fp}")
         binding = Binding(
@@ -520,38 +466,14 @@ class GeminiAdapter(SiteAdapterBase):
         self.log(f"[send] confirmed user_message_id={user_message_id} panels={confirmed.get('panels')}")
         return binding
 
-  # ---- sample the bound reply + terminal evidence ----
     def make_sampler(self, binding: Binding, *, prompt: str):
         prompt_fp = short_hash(prompt)
         adapter = self
-  # Send-time anchor index recorded in user_message_id ("@i=<idx>").
-  # -1 = no anchor (e.g. bind_turn without a full-text match) -> full-text
-  # evidence only.
         anchor_m = re.search(r"@i=(\d+)", binding.user_message_id)
         anchor_idx = int(anchor_m.group(1)) if anchor_m else -1
 
         async def sample(remaining_s: float) -> ReplyFrame | None:
-  # Identity hierarchy (the prefix is a locating aid, never the sole
-  # identity basis; two long prompts sharing a prefix must not cross-bind):
-  #   1. anchor-full: the send-time recorded index still contains the
-  #      FULL prompt — position observed at send + full-text evidence;
-  #   2. full: reverse FULL-text search (latest match = current round
-  #      when the anchor is stale, e.g. DOM shifted);
-  #   3. anchor: recorded index + prefix + length sanity — covers
-  #      streaming re-render that truncates the displayed user-query
-  #      text; a node at least as long as the full prompt that does NOT
-  #      contain it is a different message;
-  #   4. otherwise absent: prefix-only candidates (even a single one)
-  #      are NOT accepted as identity; ambiguous prefixes never guess.
-  # The FULL prompt is embedded untruncated — same criterion as the
-  # send confirmation; the actual sent prompt is never altered. Echo
-  # matching normalizes whitespace on BOTH sides (CORE user-attribution
-  # rule: the DOM echo may be trimmed/re-wrapped during streaming).
-  # Reply binding: the first assistant response node (_panels_query) in DOM
-  # order AFTER our user-query (never "last panel", which may be a historical
-  # or another turn's reply). reply_id carries the bound panel index AND
-  # the parent user_message_id so identical prompts across rounds get
-  # distinct reply_ids (no prior_reply_id collision).
+            # Identity hierarchy: anchor-full -> full -> anchor (weak/unverified) -> reject; binds first panel after user-query.
             prompt_prefix = prompt[:30] if len(prompt) >= 30 else prompt
             prompt_suffix = prompt[-30:] if len(prompt) >= 30 else prompt
             probe = f"""(function(){{var FULL={json.dumps(prompt)};var PREFIX={json.dumps(prompt_prefix)};var SUFFIX={json.dumps(prompt_suffix)};var ANCHOR={anchor_idx};
@@ -642,22 +564,14 @@ class GeminiAdapter(SiteAdapterBase):
                 return foreign
   # FAIL-CLOSED association: only
   # FULL-text evidence (anchor-full / full) proves this turn's binding.
-  # The anchor tier (send-time index + prefix + length, truncated
-  # display) is a WEAK match: the frame is still reported for cursor /
-  # diagnostics, but association="unverified" makes collect_reply reset
-  # stability and never accept it — wait for re-identification, and if
-  # the association cannot be re-established, end incomplete. A
-  # historical/non-empty reply is NEVER used to fill this turn.
+            # Truncated anchor matches stay unverified until re-identified
             association = "verified" if d.get("matchKind") in (
                 "anchor-full", "full", "full-stripped",
                 "full-compact", "anchor-bounds") else "unverified"
             bound_panel_idx = d.get("boundPanelIdx", -1)
             reply_id = f"gemi-reply@panel#{bound_panel_idx}@u={binding.user_message_id}@fp={prompt_fp}"
             raw_text = d.get("rawText", "")
-  # frame.text is the EXTRACTED text: raw textContent concatenates
-  # MathML render + TeX source + fallback spans (triple-form text),
-  # which is unreadable. raw_html keeps the original for audit;
-  # collect_reply's signature uses the extracted text consistently.
+            # raw textContent concatenates MathML + TeX + fallback spans; extract cleaned HTML instead
             cleaned_html = _clean_gemini_panel_html(d.get("html", ""))
             extraction = extract_reply(cleaned_html)
             text = extraction.text
@@ -667,34 +581,19 @@ class GeminiAdapter(SiteAdapterBase):
             if bool(d.get("stopPresent")):
                 adapter._stop_seen_present = True
             elif raw_text and adapter._stop_seen_present:
-  # stop button seen present then absent with a non-empty reply = done.
                 status = "completed"
                 evidence = completion_proof(
                     reply_id, "stop_button_seen_present_then_absent_with_nonempty_reply",
                     observed_pre_terminal=True)
                 content_preserved = extraction.content_preserved
             elif raw_text:
-  # Fast reply that completed before any sample saw the stop button:
-  # mark completed with observed_pre_terminal=False (weaker audit
-  # evidence — generation start was not observed). History cannot slip
-  # in as this turn's reply: the probe binds ONLY a panel positioned
-  # AFTER this turn's user-query (topological causality), collect_reply
-  # still requires stable_samples>=2 identical stable samples, and a
-  # native panel key frozen in binding.prior_assistant_keys is rejected
-  # as history. (frame.parent_user_id equality is tautological here —
-  # bound_frame stamps it from this same binding — and prior_reply_ids
-  # are "gemi-panel#i@pre" ids that never collide with gemi-reply ids,
-  # so neither of those collect_reply checks is Gemini's operative
-  # anti-history gate.)
+                # Fast reply completed before stop button was observed; history is still blocked by post-user-query binding & prior_assistant_keys
                 adapter._first_sample_already_terminal = True
                 status = "completed"
                 evidence = completion_proof(
                     reply_id, "nonempty_reply_with_no_stop_button_observed",
                     observed_pre_terminal=False)
                 content_preserved = extraction.content_preserved
-  # Assistant identity: native key attribute when the DOM exposes one;
-  # otherwise the turn-scoped derived substitute (stable within this
-  # turn, anchored to the accepted user message — never a DOM index).
             assistant_key = d.get("panelKey") or turn_scoped_key("gemi", binding.user_message_id)
             return bound_frame(binding, reply_id, text=text, raw_html=d.get("html", ""),
                                status=status, evidence=evidence,
@@ -703,12 +602,7 @@ class GeminiAdapter(SiteAdapterBase):
         return sample
 
     def _url_frame(self, binding: Binding, cur_url, prompt_fp: str) -> ReplyFrame | None:
-        """Gemini URL policy. The ONLY change accepted as one-time stabilization
-        is /app -> /app/<same-base>. A switch to a different conversation (or a
-        second change after stabilization) returns a non-terminal foreign frame:
-        the binding keeps its original conversation_id (never silently rebind),
-        so collect_reply resets stability and ends 'incomplete' rather than
-        accepting a foreign reply. Returns None when sampling may continue."""
+        """Allow one-time /app -> /app/<chatId> stabilization; return a foreign frame on any other URL change."""
         if not cur_url or cur_url == binding.conversation_id:
             return None
         base = binding.conversation_id.rstrip('/')
@@ -729,16 +623,7 @@ class GeminiAdapter(SiteAdapterBase):
 
 
 def _clean_gemini_panel_html(html: str) -> str:
-    """Strip Gemini UI chrome from a reply panel HTML for extraction.
-
-    Remove ONLY UI chrome: <button> subtrees (copy/regenerate/share) and svgs
-    whose class TOKENS mark them as icon/toolbar/menu/action chrome. Content
-    svgs (charts/diagrams, e.g. class 'interaction-plot') and .katex math must
-    stay — deleting them would make extract_reply report content_preserved=False
-    even though the content is present in the raw HTML. Everything else
-    (paragraphs, code, tables, math, content diagrams) is preserved for
-    extract_reply to handle.
-    """
+    """Strip Gemini UI chrome buttons and icon SVGs while preserving content SVGs and .katex math."""
     out = re.sub(r'<button\b[^>]*>.*?</button>', '', html, flags=re.DOTALL)
 
     def _is_chrome_svg(match):

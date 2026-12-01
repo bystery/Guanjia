@@ -1,22 +1,4 @@
-"""Evidence store — run_dir/browser/ artifacts + sanitization.
-
-Six artifacts per run (no folder sprawl):
-
-    journal.json     send-intent state machine (written by SendJournal)
-    prompt.txt       verbatim prompt (byte-exact, newline="" — sha256 stable)
-    reply.html       raw reply DOM (verbatim)
-    reply.md         extracted reply text (verbatim)
-    evidence.json    conversation URL / targetId / send-accept-complete times /
-                     terminal criteria / identity triple (sanitized metadata)
-    diagnostics.log  append-only sanitized diagnostics
-
-Sanitization policy: Token/Cookie/credentials are NEVER written to
-diagnostics.log or evidence.json (key-value redaction, Bearer/sk- keys, URL
-query secrets). prompt.txt / reply.md / reply.html are the VERBATIM user
-content artifacts — they are stored byte-exact in the local controlled run
-directory and are not altered (altering them would break the sha256 integrity
-contract). Stdlib only; no network.
-"""
+"""Evidence store for run_dir/browser artifacts with secret/token redaction on metadata."""
 from __future__ import annotations
 
 import re

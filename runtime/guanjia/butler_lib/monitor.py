@@ -1,34 +1,8 @@
 # -*- coding: utf-8 -*-
-"""butler_lib.monitor — 完成通知监视可信度闭环。
+"""butler_lib.monitor — runs/<runId>/ 监视预期与停滞/看门狗事件证据读写。
 
-问题：guanjia_dispatch 回执附带 completionMonitor（watch_run.ps1），但服务端
-不知道宿主是否真的建立了监视；watchdog 兜底提醒只出现在 watch_run.ps1 的
-stdout 上，主对话不在线时无人消费。
-
-闭环设计（状态源 = runs/<runId>/ 下的三个证据文件，不建第二套状态）：
-- monitor-expected.json：dispatch 落盘的"预期监视"记录
-  {runId, requestId, expectedAt, watchdogSeconds, windowEndsAt, status}。
-  状态机 expected → confirmed →（窗口过期仍未确认时对外呈现）stale：
-  - expected：dispatch 已写、监视确认入口未命中；
-  - confirmed：主对话跑起 watch_run.ps1 后经 guanjia_monitor confirm 落盘；
-  - stale：expected 且 now > windowEndsAt（只读呈现时计算，不改写原文件，
-    confirm 仍可后补——后补本身就是"监视还活着"的证据）。
-- watchdog-event.json：watch_run.ps1 watchdog 触发（默认 7200s 无动静）时落盘
-  {runId, requestId, firedAt, watchdogSeconds, acked}；guanjia_events 扫描
-  未 ack 的 watchdog 事件纳入 pending 提醒，兜底不依赖 stdout 恰好被看到；
-  guanjia_monitor ack-watchdog 消费。
-- stalled-event.json：watch_hidden.py 活性线程发现原生心跳静默超窗且未落
-  终态时落盘 {schema, type: "guanjia.stalled", runId, requestId, firedAt,
-  acked, **evidence}；单次提醒纪律——同一静默段只落一次（未 ack 不覆盖，
-  保留首次 firedAt），真实进展后已 ack 的旧事件可被新静默段覆盖；
-  guanjia_events 扫描未 ack 事件纳入 pending 提醒，guanjia_monitor
-  ack-watchdog 与 watchdog 事件一并消费。stalled 只是提醒不是失败，
-  不改判状态机、不触发取消/重派；ps1 的 watchdog（默认 7200s）仍是最终兜底。
-
-纪律：除 write_expected / confirm / ack_watchdog / mark_watchdog /
-mark_stalled 五个显式写入入口外全部只读；所有写走 storage.write_json
-（.tmp + os.replace 原子）；本模块不探活进程、不做任何失败改判——监视
-可信度只报告事实，观察失联≠失败由 recovery.observe_lost 承担。
+本模块只维护 monitor-expected / watchdog-event / stalled-event 三个证据文件，
+不探测进程存活也不改判任务终态。
 """
 from __future__ import annotations
 
@@ -203,14 +177,7 @@ def read_stalled(run_dir: Path) -> dict | None:
     return _read(Path(run_dir) / STALLED_FILENAME)
 
 def monitor_state(run_dir: Path, now: float | None = None) -> dict | None:
-    """监视状态只读呈现（状态机 expected → confirmed；expected 过窗 → stale）。
-    - 无 monitor-expected.json（非异步派工 run / 旧 run）→ None；
-    - status=confirmed → confirmed（watchdog/stalled 触发都不改判 confirmed
-      ——watchdog 恰是监视进程活着的证据，stalled 只是活性提醒不是失败，
-      ack 与否单独呈现在 watchdog/stalled 字段）;
-    - status=expected 且 now > windowEndsAt → stale（窗口过期仍未确认）；
-      windowEndsAt 解析失败 → 维持 expected（不凭猜测报 stale）。
-    返回 dict 含 status/watchdog/stalled 子对象（无事件 → None）。"""
+    """只读计算监视状态（expected / confirmed / stale）并附 watchdog/stalled 事件。"""
     record = read_expected(run_dir)
     if record is None:
         return None
@@ -238,13 +205,7 @@ def monitor_state(run_dir: Path, now: float | None = None) -> dict | None:
     return out
 
 def pending_entry(run_dir: Path, run_id: str, now: float | None = None) -> dict | None:
-    """单 run 的待提醒条目（无人盯/watchdog/stalled 未消费），无待提醒 → None。
-    提醒口径（四者任一即 pending）：
-    - monitor 状态 expected（有人该盯但从未确认）；
-    - monitor 状态 stale（预期窗口过期仍未确认，可信度存疑）；
-    - watchdog 事件存在且未 ack（20 分钟无动静的兜底提醒未消费）；
-    - stalled 事件存在且未 ack（原生心跳静默的活性提醒未消费）。
-    confirmed 且 watchdog/stalled 均已 ack → None（闭环完成）。"""
+    """返回单 run 未确认或未 ack 的待提醒条目；全部闭环返回 None。"""
     state = monitor_state(run_dir, now)
     watchdog = read_watchdog(run_dir)
     stalled = read_stalled(run_dir)
@@ -269,11 +230,7 @@ def pending_entry(run_dir: Path, run_id: str, now: float | None = None) -> dict 
     }
 
 def scan_pending(runs_root: Path, run_ids, limit: int = 20, now: float | None = None) -> list:
-    """对一组 runId 扫描待提醒条目（guanjia_events 用，保持入参顺序）。
-
-    已有 chain-result.json 的 run 视为已定态：终止后不再报 pendingMonitor
-    （否则每次 events 都提醒"没人盯"，用户只能反复 ack 噪音）。只跳过，
-    绝不删除任何监视证据文件。"""
+    """扫描待提醒条目（已有 chain-result.json 的已定态 run 自动跳过，不删除证据）。"""
     root = Path(runs_root)
     out = []
     for run_id in dict.fromkeys(run_ids):

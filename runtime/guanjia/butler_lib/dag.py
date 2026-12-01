@@ -1,11 +1,5 @@
 # -*- coding: utf-8 -*-
-"""butler_lib.dag — 纯函数 DAG 引擎（计划任务依赖校验与调度排序）。
-
-注意：计划变更必须换 plan_revision；本模块不落盘。
-只做内存内校验与排序：任务节点、依赖边、环拒绝、缺失依赖拒绝、
-拓扑就绪队列、批次(stage) barrier。stage 仅用于批次 barrier 排序与汇报，
-不做额外语义。不做 IO；import plan 为显式参数。
-"""
+"""butler_lib.dag — 纯函数 DAG 校验与拓扑调度引擎（不落盘）。"""
 from __future__ import annotations
 
 import re
@@ -194,18 +188,7 @@ class Dag:
 # ---------- 自然语言阶段结构 → 现有 tasks/deps/stage 形态 ----------
 
 def normalize_plan(plan: dict) -> dict:
-    """把自然语言多阶段结构归一化为现有 tasks/deps/stage 字段形态（纯函数，不落盘）。
-
-    用户/宿主只需给出目标 + 阶段结构，无需手写每个任务的 DAG：
-    - plan 含非空 stages 数组时展开为 tasks：第 i 个 stage 的任务 stage=i；
-      每个任务的 deps 自动连到该 stage ``depends`` 所指阶段的全部任务
-      （depends 缺省=上一阶段；显式 [] = 独立无依赖）。depends 项可为阶段
-      name 或下标。任务自带 deps 时尊重之（不再自动连线）。
-    - 已是 tasks 形态时仅补齐缺省 deps=[]/stage=0（与编排器 _stage_of 缺省
-      一致），保证 Dag 校验可通过。
-    返回新 plan（不改动调用方原 dict）；非法 stages 结构抛 ValueError。
-    展开后的依赖仍由 Dag.errors()/ready() 做真实校验与调度（环/缺失/逆序拒绝）。
-    """
+    """将 stages 多阶段结构或简略 tasks 归一化为完整的 tasks/deps/stage 形态。"""
     plan = dict(plan or {})
     stages = plan.get("stages")
     if isinstance(stages, list) and stages:

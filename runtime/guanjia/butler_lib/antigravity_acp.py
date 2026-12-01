@@ -421,10 +421,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             if client.denied_permissions:
                 receipt.update(error_code="E_NATIVE_PERMISSION_DENIED",
                                deniedPermissions=list(client.denied_permissions))
-  # 三事实分离：end_turn 是执行完成的事实，dispatchState 保持 completed
-  # （unknown 会把 accepted=False+completed 的轮次误判成"终态未确认"，
-  # 卡死续聊链）；空回复的根因（如 accept-edits 档自动拒绝权限请求后
-  # CLI 不带文本收轮）由 deniedPermissions 证据与 error_code 如实承载。
+        # end_turn 仅表示执行完成（保持 completed 不卡死续聊链）；权限拒答原因由 error_code 承载
         verification = _verification(receipt, model, cwd)
         receipt["verification"] = verification
         receipt["projectVerified"] = verification["project"] == "match"
@@ -439,16 +436,9 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         state(receipt["dispatchState"])
 
     try:
-      # 会话建立并发闸：多路并发派工同时进入 spawn→initialize→session/new 握手
-      # 会集体撞 E_SESSION_SETUP_TIMEOUT；跨进程 2 槽位把
-      # 同时建会话的进程数压到上限、其余排队递补。只包建立阶段（秒级），绝不包
-      # prompt 执行。闸等待超时转 AcpWaitTimeout(method="session-gate")——裸
-      # TimeoutError 是 OSError 子类，不转会被下方 except 误标成本地等待类错误，
-      # 且 dispatchState 仍是 not_sent，正好落入 E_SESSION_SETUP_TIMEOUT 语义。
+        # 仅对会话建立握手做 2 槽并发限制；将 TimeoutError 转为 AcpWaitTimeout 以便归入 setup 超时
         try:
-          # 闸目录放 data_dir()/locks（不放 runs_root——inflight 扫描与 GC
-          # 的保留名单只认 runs 根下的已知非 run 目录，锁文件混进去是跨模块污染）。
-          # GUANJIA_DATA_DIR 由 launch_mcp/_runner_extra_env 统一注入，跨进程同根。
+            # 闸锁放 data_dir()/locks 而非 runs_root，避免干扰 runs 目录扫描
             gate = _acquire_setup_slot(
                 Path(_data_dir()) / "locks",
                 timeout_s=DEFAULT_GATE_TIMEOUT_S)
@@ -475,8 +465,6 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             if phase:
                 receipt["timeoutPhase"] = phase
             if receipt["dispatchState"] == NOT_SENT:
-  # 发送前（initialize/session-new/resume/set-model 等）超时：本轮未发送，
-  # 远端不会产生本轮执行，正确动作是重新派工而不是“继续查询同一 runId”。
                 receipt["error_code"] = E_SESSION_SETUP_TIMEOUT
                 receipt["error"] = (f"会话建立阶段超时（{redact(str(exc))}）；本轮未发送，"
                                     "远端不会执行，可重新派工。")
@@ -487,30 +475,21 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             receipt.update(quota_fields(exc.data, before_send=receipt["dispatchState"] == NOT_SENT,
                                         native_active=native_active))
             if receipt["dispatchState"] == NOT_SENT and _auth_refused(exc):
-              # 服务端在会话建立期拒绝本账号凭据（本机凭据文件与摘要可能完好）：
-              # 不标 error_code 时 rotation 的账号拒绝名单（_ACCOUNT_REFUSALS）
-              # 接不住，坏账号会吃满整轮而不会换号重试。
                 receipt["error_code"] = E_ACCOUNT_AUTH_REQUIRED
         if sent_cancel and receipt["dispatchState"] == UNKNOWN:
             receipt.setdefault("error_code", "E_NATIVE_CANCEL_UNCONFIRMED")
         state(receipt["dispatchState"])
     finally:
-      # release 与 close 各自隔离——release 若抛 OSError 不能跳过
-      # client.close()，否则刚拉起的 ACP 子进程泄漏成孤儿。
+        # 隔离 release 与 close，避免释放锁抛错导致 ACP 子进程泄漏
         try:
             if gate is not None:
-                gate.release()  # 建立中途异常/取消早退：闸必释放（持锁进程退出 OS 兜底，幂等双保险）
+                gate.release()
         finally:
             if client:
                 client.close()
     if sent_cancel:
         receipt.update(cancelForwarded=True, cancelReason=cancel_reason)
-  # 配额假完成检出（与 backend_browser._receipt 的 completed 分支同构）：
-  # end_turn 已是送达+执行完成的事实——accepted/dispatchState 一律不改；仅当
-  # completed 回执的 reply 是配额/订阅罐头提示时，标注 deliveryUncertain +
-  # deliveryUncertainty 并在 warnings 追加中文指引，交主控核对 reply 全文后
-  # 处置，不当成功验收。放在唯一出口（try/except 之后）：completed 后回读
-  # 失败等异常路径不漏检；verification warnings（上方整体覆盖写）之后追加不丢失。
+    # 若 completed 回复疑似配额/订阅罐头提示，仅追加 deliveryUncertain 与警告，不改终态
     if receipt.get("dispatchState") == COMPLETED:
         uncertainty = detect_quota_prompt_reply(receipt.get("reply"))
         if uncertainty is not None:

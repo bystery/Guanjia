@@ -1,11 +1,5 @@
 # -*- coding: utf-8 -*-
-"""run 活性与预期产物的只读观测单一权威。
-
-guanjia_result/wait 的 observation 块与完成监视的活性检查（watch_hidden）
-都从本模块派生，不建第二套状态机。观察失联≠失败：本模块只报告证据
-（心跳新鲜度/产物落盘），绝不改判终态——终态权威仍在派生链
-（derive_public_result / _result_status）。
-"""
+"""run 活性、排队心跳、在飞判定与预期产物的只读观测模块（不改判终态）。"""
 from __future__ import annotations
 
 import os
@@ -22,31 +16,15 @@ from .dispatch_contract import (
 from .path_security import scoped_file
 from .recovery import RUNNER_PID_FILENAME
 
-# 宽限窗按可观察证据的密度定档：native-turn 逐事件落盘、心跳密集，
-# 窗口可收紧；仅有 runner 日志可观察时日志稀疏，窗口须放宽。改动这两个
-# 阈值会直接改变 observation_unknown 的判定面，不得随手调整。
+# 观察宽限与提示阈值：勿与终态裁决混淆
 NATIVE_GRACE_SECONDS = 12
 LOG_GRACE_SECONDS = 70
-# 活性提醒阈值：只触发提醒/引导核实，不参与任何终态或状态改判。原生 CLI 的
-# 轮次上限与心跳密度差别很大（CLI 长思考常 >5 分钟无帧），单一阈值必然误报
-# 或漏报，故按后端定档；STALL_SECONDS 只是未知后端的缺省值。
-# 环境变量 GUANJIA_STALL_SECONDS 全局覆盖（去抖/压测用）。
 STALL_SECONDS = 180
-# headline 诚实措辞阈值：静默超过它就不再只说"可能仍在执行"。
-# 与状态判定宽限（12/70）和提醒阈值是三件事，不得混用。
 SILENCE_WORDING_SECONDS = 60
-# 监视侧轮询间隔约定值：活性提醒无需秒级精度，高频扫盘徒增成本。
 CHECK_INTERVAL_SECONDS = 20
 
-# 原生已 completed/cancelled 的收尾阶段不算失联——只收在途态。
 _STALL_STATES = ("running", "unknown", "cancel_requested")
 
-# ---------------------------------------------------------------------------
-# 统一派工队列的排队态识别（只读）：run 目录内 queue-state.json 心跳由
-# dispatch_queue.run_queued 每 2s 落盘（{"state":"queued","position","updatedAt"}）。
-# 新鲜（<10 分钟）→ runnerState=queued；过期/缺失/损坏 → 按既有逻辑判
-# （runner 日志/失联），绝不把过期排队当作仍在排队。
-# ---------------------------------------------------------------------------
 QUEUE_HEARTBEAT_FILENAME = "queue-state.json"
 QUEUE_HEARTBEAT_FRESH_SECONDS = 600.0
 
@@ -253,15 +231,7 @@ IN_FLIGHT_STALE_HOURS = 24
 
 def in_flight_verdict(run_dir: Path, order: dict | None = None,
                       receipt: dict | None = None, *, now: float | None = None) -> dict:
-    """在飞判定单一权威（查询视图与计数共用），reason 供呈现核对。
-
-    reason 语义：facts_failed=回执已由 facts 定态为
-    failed/not_sent；dead_runner=runner.pid 确认已死；aged=目录静默超 24h；
-    stale=chain-result 或终态复读（旧账已定）。在飞 → reason 省略。
-    grade 为在飞证据分级（status 无 cwd 时据此区分两类记录）：slot=有
-    活进程/在途回执的真正占槽；pending=仅有订单与新鲜 mtime、缺少执行
-    证据的待确认历史记录；settled=已定态/僵尸，不占槽。
-    """
+    """判定 run 是否仍在飞；返回 {inFlight, reason, grade(slot|pending|settled)}。"""
     run_dir = Path(run_dir)
     now = time.time() if now is None else now
     if (run_dir / "chain-result.json").is_file():

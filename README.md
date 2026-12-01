@@ -1,6 +1,6 @@
 # Guanjia（管家）v1.1 — 本地多执行者派工调度插件
 
-[English](README.en.md) · [安全说明](SECURITY.md)
+[安全说明](SECURITY.md)
 
 把编码、排查、调研类任务从主对话派发给本机已登录的官方 CLI 脚手架或网页 AI；
 主对话只见 `runId` 与最终结果，不背中间过程的上下文。
@@ -37,7 +37,7 @@ Cursor / Antigravity 等支持 stdio MCP 的宿主）。主代理通过 `guanjia
 1. 克隆或下载本仓库源码，按宿主的 MCP 设置配置下方启动命令。
 2. 打开管家面板 `http://127.0.0.1:18765/`（对话激活插件即可打开；也可在
    仓库根目录执行 `python -X utf8 bin/launch_mcp.py --panel` 脱机启动，端口可用
-   `GUANJIA_PICKER_PORT` 覆盖），登录账号、勾选各脚手架的模型顺序。
+   `GUANJIA_PICKER_PORT` 覆盖），登录各脚手架账号即可；安装路径、允许目录、默认模型与执行者放行均会自动就绪，模型顺序可在面板按需调整。
 3. 对话里直接交办任务；派发回执带完成监视命令，挂后台即可在完成时唤醒主对话。
 4. 配好后无需再选模型/脚手架/账号；`deepseek_web` / `gemini_web` 为网页咨询直连旁路。
 

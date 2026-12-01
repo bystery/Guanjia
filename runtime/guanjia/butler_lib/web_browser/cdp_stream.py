@@ -242,20 +242,7 @@ class CdpSession:
     async def stream_until_stable(self, expression, *, interval_ms=200, stable_count=3,
                                   cooldown_s=2.5, timeout_s=180, probe_timeout_s=15,
                                   clock=time.monotonic, sleeper=asyncio.sleep):
-        """Stream a read-only probe until stable, then re-confirm after a cooldown.
-
-        Polling discipline: conditional polling (100-200ms)
-        until ``stable_count`` consecutive
-        identical readings, THEN wait ``cooldown_s`` (a thinking model's 1-2s
-        reasoning pause causes FALSE stability) and re-probe; only an unchanged
-        re-read confirms. A probe returning None (unreadable / CommandTimeout)
-        RESETS stability — "读不到" != "没变化", otherwise a false stable truncates
-        the reply. Per-eval deadline is probe_timeout_s=15s (Chromium main thread busy
-        during streaming, retries=0 fast-fail); total fallback budget timeout_s=180s
-        (Gemini extended thinking can take 30s+ to first token). No fixed blind
-        sleep: ``sleeper`` is only the polling interval / cooldown. clock/sleeper are
-        injectable for deterministic offline tests. Returns (stable: bool, value).
-        """
+        """Poll read-only ``expression`` until ``stable_count`` equal readings survive ``cooldown_s`` (None resets)."""
         if stable_count < 1 or interval_ms <= 0 or timeout_s <= 0 or cooldown_s < 0 or probe_timeout_s <= 0:
             raise ConditionContractError("positive budgets/interval and stable_count>=1 required")
         deadline = clock() + timeout_s

@@ -1,57 +1,9 @@
 # -*- coding: utf-8 -*-
-"""butler_lib.orchestrator — 编排器（Task Unit 状态机 + 失败阻塞传播）。
+"""butler_lib.orchestrator — 多阶段 DAG 任务编排器与状态机管理。
 
-依赖 butler_lib.dag.Dag（契约：errors/is_valid/ready/stages/blocked_by/task/all_ids）。
-
-核心规则：
-- original_request（原话逐字）写入状态文件后不再改动，含 resume。
-- Task Unit 状态机：pending → ready → dispatched → submitted → verified / failed / blocked。
-- submitted=True 但 verified=False 记 failed（submitted/verified 分离，不冒称完成）。
-- 失败后 blocked_by(failed) 全标 blocked；本阶段剩余照跑，后续阶段不再启动（barrier fail-closed）。
-- 状态文件是唯一当前状态入口；写前 .tmp + os.replace 原子替换。
-- 状态文件另存 "plan_fingerprint"：对 plan["tasks"] 的稳定 JSON 规范化
-  （json.dumps(tasks, ensure_ascii=False, sort_keys=True, separators=(",", ":"))）
-  取 sha256 十六进制摘要。plan 内容变而 plan_revision 未 bump 时指纹必变，
-  resume 据此检出（与 plan_revision 任一不匹配都报 E_PLAN_REVISION_MISMATCH）。
-- resume() 语义 = 恢复未完成工作：对状态文件里所有 status=dispatched 的任务
-  （"回执不明"）做**证据门控处置**——构造函数
-  可选传入 runs_root 启用安全门：
-  ① runs/<runId>/chain-result.json 在案且可解析且含 accepted → 按**业务验收
-  事实**补账终态（accepted=True→verified；False→failed）。why：chain.accepted
-  才是综合业务验收（accept_order）+弹窗门后的**最终业务结论**，是唯一终态
-  补账依据；receipt.accepted 只反映 GUI 驱动执行结果——典型场景 GUI 成功
-  创建文件（receipt accepted=True）但业务验收 file_contains 判不满足
-  （chain accepted=False），最终任务必须 failed，故不按 receipt 补账；
-  ② 仅 receipt 在案（chain 缺失）→ needs_review：不补账、不重置、不重派，
-  保持 dispatched 待人工核查（runner 未必结束/最终业务验收结果缺失）；
-  ③ chain 在案但损坏或无 accepted → needs_review（文件存在不能单独证明旧
-  执行安全停止，无法确认时保持 unknown，禁止自动重派/重置）；
-  ④ 无 receipt/chain → 看任务 cwd 产物目录 mtime 是否冻结（recovery.
-  directory_frozen，复用 guard_frozen 判定）：已冻结=不能证明执行者已停 →
-  needs_escalation（目录静止≠执行者已停，不自动重置）；未冻结=有
-  在途执行者 → 保持 dispatched，summary["in_flight"] 列出这些任务，调用方
-  不得再动。任何路径（含 runs_root 未传）都不存在自动 reset：runs_root
-  未传时证据不可查，一律 fail-closed（needs_escalation/keep）。补账/needs_review/
-  needs_escalation 均记 history；再逐阶段不动点恢复——每趟把该
-  阶段内 failed/blocked 且全部传递依赖已 verified 的任务重置为 pending
-  （attempts+1，原 error 存入 history 数组），派发 verified 后再重扫，直至无新
-  重置（每个任务每次 resume 至多重置一次），然后走正常 run 循环（含 barrier
-  fail-closed）。
-- summary() 只读，不改动任何状态。
-- executor 由调用方注入，executor=None 时 run() 返回 E_NO_EXECUTOR。
-- 阶段内并行（可选，默认关闭）：run(parallel=True) / resume(parallel=True) 时
-  阶段内并行、阶段间 barrier。单 writer 纪律：所有状态变更（含 dispatched
-  标记与 _save）只在主线程做，工作线程只跑注入的 executor 并返回结果 dict。
-  注入的 executor 必须线程安全：不得共享可变状态（GUI 驱动各任务用独立
-  executor 实例，不共享）；orchestrator 保证派发期间不修改 state，executor
-  只读 ctx/task。
-- 执行者与账号由统一队列分配，子任务失败时由队列处理故障转移。
-- runId 透传：executor 返回值可带 "run_id"；orchestrator 把它记录在
-  任务状态（成功 → task["run_id"]；失败 → history 追加含 run_id 的
-  dispatch_failed 轨迹），保证"原 runId 关联"在状态文件 history 中可见。
-- 升级语义（needs_escalation 内联，不 import recovery.py 以避免循环
-  依赖）：summary 对 attempts>=2 仍 failed 的任务附 "escalate": True
-  （summary["escalate"] 为相应 id 列表）；blocked/failed 语义不变。
+状态路径：pending -> ready -> dispatched -> submitted -> verified / failed / blocked。
+失败触发同阶段继续、后续阶段 barrier 阻断；resume 按 chain-result.json 证据补账或 fail-closed。
+并行模式下遵循单 writer：工作线程仅执行注入的 executor，主线程统一写状态。
 """
 from __future__ import annotations
 
@@ -124,13 +76,7 @@ class Orchestrator:
 
     @staticmethod
     def plan_fingerprint(tasks) -> str:
-        """对 plan["tasks"] 计算内容指纹。
-
-        算法（契约，docstring 固化）：先做稳定 JSON 规范化——
-        json.dumps(tasks, ensure_ascii=False, sort_keys=True, separators=(",", ":"))，
-        再取 sha256 的十六进制摘要。任何任务字段（id/goal/stage/deps 等）
-        的变化都会改变指纹，与 plan_revision 数字无关。
-        """
+        """计算 plan["tasks"] 规范化 JSON 的 SHA-256 指纹。"""
         canon = json.dumps(tasks, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
@@ -186,26 +132,7 @@ class Orchestrator:
         return self._run_loop(state, max_stages, parallel=parallel)
 
     def resume(self, parallel: bool = False) -> dict:
-        """恢复未完成工作：一律以磁盘状态为准。
-
-        - 无状态文件 → E_NO_STATE。
-        - plan_revision 数字或 plan_fingerprint（对 plan["tasks"] 的
-          sha256 稳定 JSON 摘要，见 plan_fingerprint() docstring）任一与
-          状态文件不符 → E_PLAN_REVISION_MISMATCH（指纹缺失也算不匹配，fail-closed）。
-        - 随后进入 run 循环：先对 dispatched 任务做**证据门控处置**（见模块
-          docstring 与 _dispatched_disposition()）：chain-result 在案且含
-          accepted → 按业务验收事实补账终态（不重派；唯一补账依据）；仅 receipt
-          在案 / chain 在案但损坏或无 accepted → needs_review（不补账、不重置、
-          不重派，保持 dispatched 待人工核查）；无 receipt/chain 且
-          目录冻结 → needs_escalation（不自动重置——目录静止≠执行者已停）；
-          无证据且目录未冻结 → 保持 dispatched，返回 summary 附
-          "in_flight"（有在途执行者，调用方不得再动）。
-          任何路径（含 runs_root 未传）都不存在自动 reset（证据不可查 →
-          fail-closed 待人工裁决）。
-        - 再逐阶段不动点恢复 failed/blocked 任务（见 _run_loop / _recover_stage）。
-        parallel=True 时恢复循环产物（重置为 pending 的任务）同样进入阶段内
-        并行派发（见 run() docstring 与模块 docstring）。
-        """
+        """校验 plan_revision 与 plan_fingerprint 后处置 dispatched 任务并逐阶段不动点恢复。"""
         state = self._load()
         if state is None:
             return {"error": "E_NO_STATE"}
@@ -303,11 +230,7 @@ class Orchestrator:
 
     def _apply_result(self, st: dict, tid: str, ok: bool, err: str, artifacts: list,
                       run_id: str, done: set, failed: set) -> None:
-        """把单次 executor 结果落到任务终态（串行 _run_loop 与并行 _dispatch_batch
-        共用，只在主线程单 writer 调用）。submitted/verified 分离已由 _call_executor
-        判定，这里只写终态 + dispatch_failed 轨迹（带 runId）+ done/failed 集合。
-        串行/并行两条派发路径共用同一段终态落账（单一事实源，防逐字复制漂移）。
-        失败阻塞传播时机由调用方决定（串行即时 / 并行收齐本批后统一），故不在此做。"""
+        """将单次 executor 结果落入任务状态与 history（仅主线程调用，不含 blocked 传播）。"""
         if ok:
             st["status"] = "verified"
             st["artifacts"] = artifacts
@@ -326,10 +249,7 @@ class Orchestrator:
             )
 
     def _propagate_blocked(self, tasks: dict, failed: set) -> None:
-        """失败阻塞传播（barrier fail-closed 共用）：blocked_by(failed) 的传递后继中
-        仍 pending/ready 的全标 blocked。串行派发即时、并行收齐本批后、resume 补账
-        failed 后三处调用，语义一致——抽此一处防漂移。failed 为空集时 blocked_by
-        返回空集，本方法自然 no-op。"""
+        """将 failed 集合的传递后继 pending/ready 任务标为 blocked。"""
         for bid in self.dag.blocked_by(failed):
             bt = tasks.get(bid)
             if bt and bt["status"] in ("pending", "ready"):
@@ -350,14 +270,7 @@ class Orchestrator:
 
     def _recover_stage(self, stage_no: int, state: dict, done: set, recovered: set,
                        no_recover: set | None = None) -> None:
-        """恢复语义（单趟扫描）：把 stage_no 内 failed/blocked 且全部传递依赖
-        已 verified 的任务重置为 pending——attempts+1，原 error 连同当时
-        attempts 存入 history 数组，error 字段清空，随后由正常 run 循环重新
-        派发。blocked 的解锁条件即其全部传递依赖 verified。
-        recovered：本次 resume 已重置过的任务 id 集合——每个任务至多重置一次，
-        防止"重置→派发→再失败→再重置"的无限重试。由 _run_loop 迭代调用直至
-        不动点（同阶段 A failed→B blocked 时，A verified 后下一轮即解锁 B）。
-        no_recover：证据门控补账为 failed 的任务（回执在案），本轮 resume 不重试。"""
+        """单趟重置 stage_no 内可恢复（传递依赖均已 verified）的 failed/blocked 任务为 pending。"""
         tasks = state["tasks"]
         no_recover = no_recover or set()
         for tid in self.dag.all_ids():
@@ -392,31 +305,7 @@ class Orchestrator:
             {"reason": reason, "attempts": t.get("attempts", 0), "at": _now(), **extra})
 
     def _reset_dispatched_zombies(self, state: dict) -> dict:
-        """崩溃残留处置（**证据门控**，不盲目重置）。
-
-        status=dispatched 的任务是"回执不明"（两次 _save 之间崩溃会永久停留
-        在此状态），但盲目重置会在旧 GUI/异步派工执行者仍在跑时造成重复执行。
-        对每个 dispatched 任务调 _dispatched_disposition() 逐个判定：
-        - settle_done / settle_failed：chain-result 在案且含 accepted → 按
-          **业务验收事实**补账（非重置），按 chain.accepted 改写终态，history 记
-          resume_settle_receipt_*（why：chain.accepted 才是最终业务结论，
-          receipt.accepted 仅驱动回执，不作终态依据）；
-        - needs_review：仅 receipt 在案（chain 缺失）或 chain 在案但
-          损坏/无 accepted → 终态不可确认且不能证明旧执行安全停止 → **不补账、
-          不重置、不重派**，保持 dispatched，history 记 resume_needs_review，
-          id 上浮 summary["needs_review"] 待人工核查；
-        - needs_escalation：无 receipt/chain 且目录已冻结 → **不自动重置**（目录
-          静止≠执行者已停，GUI 可长时间不写产物）；保持 dispatched，
-          id 上浮 summary["needs_escalation"] 待人工裁决；
-        - keep：无回执且目录未冻结 → 保持 dispatched（有在途执行者，不动），
-          id 进返回值 in_flight，由 resume() 上浮到 summary["in_flight"]。
-        任何路径（含 runs_root 未传）都不存在自动 reset（证据不可查 →
-        fail-closed 待人工裁决）。
-        补账为 failed 的任务本轮 resume 不再自动重试（终态=业务验收事实，不是
-        重置），其后继按失败语义传播 blocked；再重试由下一次显式 resume 决定。
-        summary() 保持只读，不调用本方法。
-        返回 {"reset","settled","in_flight","needs_escalation","needs_review",
-        "settled_failed"}。"""
+        """按 _dispatched_disposition 证据门控处置崩溃残留的 dispatched 任务（不自动重置）。"""
         out = {"reset": 0, "settled": 0, "in_flight": [], "needs_escalation": [],
                "needs_review": [], "settled_failed": []}
         tasks = state["tasks"]
@@ -485,31 +374,7 @@ class Orchestrator:
         return rid
 
     def _dispatched_disposition(self, task: dict, state_dir: Path) -> dict:
-        """对单个 dispatched 任务做证据门控判定（纯判定不改状态）。
-
-        task：plan task 与状态记录的合并视图（含 cwd/run_id/history/status 等）；
-        state_dir：状态目录（当前仅用于 detail 说明；产物目录以 task["cwd"] 为准）。
-        返回 {"action","run_id","error","detail"}，action ∈：
-        - "settle_done"/"settle_failed"：runs_root 已启用且 task 最近 run_id 的
-          runs/<runId>/chain-result.json 在案且可解析且含 accepted 字段 → 按
-          **业务验收事实**补账（accepted=True→verified；False→failed）。这是补账，
-          不是重置。why：chain.accepted 才是综合业务验收（accept_order）
-          +弹窗门后的**最终业务结论**；receipt.accepted 只反映 GUI 驱动执行结果——
-          典型场景 GUI 成功创建文件（receipt accepted=True）但业务验收
-          file_contains 判不满足（chain accepted=False），最终任务必须 failed，
-          故 chain 是唯一终态补账依据，不按 receipt 补账。
-        - "needs_review"：证据不足以确认终态且不能证明旧执行安全停止
-          → 不补账、不重置、不重派，保持 dispatched 待人工核查（fail-closed：
-          无法确认时保持 unknown，禁止自动重派）。两种触发：
-          ① 仅 receipt 在案（chain-result 缺失）——runner 未必结束/最终业务验收
-          结果缺失，仅驱动回执不能定终态；
-          ② chain-result 在案但损坏或无 accepted 字段——最终业务结论不可读。
-        - "needs_escalation"：无 receipt/chain 且产物目录已冻结 → 目录静止**不能
-          单独证明执行者已停**（GUI 思考/长任务期间可长时间不写产物），fail-closed
-          升级人工裁决，不自动重置。
-        - "keep"：无 receipt/chain 且产物目录未冻结（≥5 分钟内有新产物）→ 有在途
-          执行者，保持 dispatched，不重派（防重复执行，fail-closed）。
-        无 run_id（轨迹里找不到）→ 按无 receipt/chain 处理。recovery 延迟 import。"""
+        """判定单个 dispatched 任务的恢复动作（settle_done/settle_failed/needs_review/needs_escalation/keep）。"""
         rid = self._latest_run_id(task)
         if self.runs_root is not None and rid:
   # chain-result（业务验收最终结论）先于 receipt 判定，且是
@@ -618,16 +483,7 @@ class Orchestrator:
         return self._summary_from_state(state)
 
     def _dispatch_batch(self, cand: list, state: dict, done: set, failed: set) -> bool:
-        """阶段内并行派发一批同阶段候选（单 writer）。
-
-        纪律（模块 docstring 固化）：
-        - 主线程先一次性把本批全部任务置 dispatched 并 _save（防崩溃后无账可查）；
-        - 工作线程只跑 executor 并返回结果 dict，不触碰状态；
-        - as_completed 逐个回收结果（只存内存），本批全部收齐后由主线程统一
-          更新状态、做 blocked 传播并 _save 一次——失败 barrier 语义与串行一致。
-        - wall_ms = 主线程 dispatched 时刻 → 回收后统一落账时刻的墙钟耗时。
-        返回本批是否有失败。
-        """
+        """阶段内并行派发一批同阶段任务：主线程先记 dispatched，回收结果后统一写回并传播 blocked。"""
         tasks = state["tasks"]
         t0: dict = {}
         for tid in cand:

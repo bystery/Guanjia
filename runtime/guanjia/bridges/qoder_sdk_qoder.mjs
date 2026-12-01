@@ -1,21 +1,4 @@
-// qoder_sdk_qoder.mjs — international Qoder product adapter over the shared SDK core.
-//
-// Product identity (intl Qoder desktop): no standalone CLI is installed.
-// The real CLI/worker is the bundled worker runtime
-//   resources/app.asar.unpacked/node_modules/@qoder-ai/qoder-agent-sdk/dist/_worker/qoder-worker-runtime.obf.mjs
-// The adapter launches the SDK worker with Node.js.
-// [node, runtimePath, ...sdkArgs] and cliPath has the shape "nodeExe|runtimeMjs"
-// (default: bundled node + GUANJIA_Q_RUNTIME).
-// Auth: isolated profile directory under native-accounts.
-// CLI config root: ~/.qoder (untouched). Openapi base: openapi.qoder.sh;
-// SDK language env: en.
-//
-// Execution/session/protocol logic is the single shared copy in qoder_sdk_core.mjs:
-// NDJSON control protocol, request_id-matched handshakes, fetch_job_token callbacks,
-// result-sequence turn waiting, system/init gating, redacted raw I/O evidence log.
-// No task-level deadline: long silence only marks state 'unresponsive' (monitoring,
-// never auto-kill); a turn settles on native result / stopTurn / kill / child exit.
-// stopTurn kills the whole child tree and returns pid_gone/writes_stopped evidence.
+// qoder_sdk_qoder.mjs — International Qoder desktop worker adapter over QoderSDKCore.
 
 import { spawn } from 'child_process';
 import { existsSync } from 'fs';
@@ -30,18 +13,11 @@ const PROFILE = {
   sdkVersion: '1.1.79',
   apiBase: 'https://openapi.qoder.sh',
   language: 'en',
-  // spawn 期用 Auto 过 CLI 启动模型校验，sendTurn 前经 set_model 切到目标模型：
-  // 免费槽位（hmodel 等）只在目录同步完成后可见，spawn 期校验必拒（见 core
-  // _spawnModelId 注释）。Auto 在 qoder 任何身份目录里都存在（默认模型槽位）。
+  // Spawn with 'Auto' so CLI startup validation passes before free slots (e.g. hmodel) sync via get_models
   safeSpawnModel: 'Auto',
 };
 
-// App 桌面身份 env：worker 的模型目录同步与 --model 启动校验按客户端身份取模型集。
-// CLI 默认身份（BUSINESS_PRODUCT=cli/SCENE=assistant）目录只有商业模型；app 身份与
-// GUI daemon 同源取数（实测 18 行，含免费槽位 hmodel：priceFactor=0、isFree=true、
-// tags=["free"]），`--model hmodel` 才能通过 "Invalid model" 校验真实派发。四个值与
-// GUI 桌面进程给 worker 注入的 env 逐字一致（app.asar 实测：clientType=10、
-// businessProduct/sessionType/scene 均 "app"）。
+// Match GUI worker identity env so free-tier model slots pass startup validation
 const APP_IDENTITY_ENV = {
   QODER_BUSINESS_PRODUCT: 'app',
   QODER_SCENE: 'app',

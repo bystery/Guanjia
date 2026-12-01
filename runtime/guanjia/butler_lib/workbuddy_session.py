@@ -97,11 +97,7 @@ def _message_text(message: dict) -> str:
 
 
 class _StreamReply:
-    """按 message id 去重累计 assistant 文本。同一 message 的 thinking/tool_use/text
-    分成多帧到达且文本块是整段（非 delta），因此同 id 后到的文本覆盖该 id、首见
-    顺序即对话顺序。stream_event 的 delta.text 先落当前段落的匿名槽；只有同段
-    （同一 generation）assistant 正文到达才以正文覆盖该槽。后段被中断、只产出
-    匿名 delta 时，不得因前段出现过 assistant 帧而把这些增量当重复丢弃。"""
+    """按 message id 去重累计 assistant 文本，并用 generation 隔离匿名 stream delta。"""
 
     def __init__(self):
         self._order: list[str] = []
@@ -326,13 +322,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             statuses = (config_fact["status"], perm_status)
             merged = "mismatch" if "mismatch" in statuses else "unverified" if "unverified" in statuses else "match"
             config_fact = {"status": merged, "detail": config_fact["detail"] + "；" + perm_note}
-      # 取消终态识别（原生停止回执）：
-      # - result subtype 明确表达取消（Cancelled/canceled/interrupted 等，大小写
-      #   不敏感），且 init 会话身份与项目一致；
-      # - 或 interrupt 被执行者受理（control_response success）后返回的非 success
-      #   终态 result——受理后的终态就是停止回执，不会是正常完成（success result
-      #   仍按 completed 处理，不猜成取消）。
-      # 拿不到上述证据（窗口内无 result / 无受理回执）→ 保持 unknown，不猜。
+        # 取消终态仅认明确取消类 subtype，或 interrupt 被受理后返回的非 success 终态
         result_session = result.get("session_id")
         session_ok = bool(native and same_project and result_session in (None, native))
         stop_receipt = bool(cancel_at and cancel_ack and result.get("subtype")

@@ -1,12 +1,4 @@
-"""codex app-server（``codex app-server --listen stdio://``）单进程单轮 JSONL 客户端。
-
-协议层（帧收发、握手、服务端请求应答、通知状态机）与 guanjia 回执组装都在本模块；
-账号隔离环境由 ``env_for`` 构造，凭据只存在于账号自己的 CODEX_HOME，绝不回落宿主
-``~/.codex``。三条不变量：
-- 任何坏帧、提前退出、超时都转成回执 dict，绝不向调用方抛异常；
-- 退场先关 stdin 等真实退出码（≤1s），超时才 terminate，stderr 另线程排空防互锁；
-- threadId 在每个结果上原样返回，续聊（continueFrom）靠它恢复会话。
-"""
+"""codex app-server（``codex app-server --listen stdio://``）单进程单轮 JSONL 客户端。"""
 from __future__ import annotations
 
 import json
@@ -736,10 +728,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
 
 
 def probe_static(exe, home) -> dict:
-    """只读探测：initialize → initialized 通知 → account/read(refreshToken=false)
-    → account/rateLimits/read。未登录时 rateLimits 会按协议拒绝（-32600 auth
-    required），如实保留 reason。透出字段 workspaceRouting /
-    rateLimitReachedType / ordinaryUsageAllowed（缺失保留 None，不编造）。"""
+    """只读探测 initialize -> account/read -> account/rateLimits/read，返回诊断字段。"""
     started = time.monotonic()
 
     def done(**fields):

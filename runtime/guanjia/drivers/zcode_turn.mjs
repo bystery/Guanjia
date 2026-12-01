@@ -1,20 +1,5 @@
-// zcode_turn.mjs — ZCode CLI 单轮驱动（薄封装，零协议重造）。
-// 权限档：permissionMode='yolo' 仅允许在 cfg.dataBaseDir 指定的隔离数据根上运行，
-// 非用户实例；预检 fail-closed，拒发即 E_PREFLIGHT_FAILED，绝不读 ~/.zcode/v2。
-// 适配器原文复用 bridges/zcode_app_server.mjs（zcode.cjs app-server --stdio，经
-// ZCode.exe ELECTRON_RUN_AS_NODE；支持 dataBaseDir 隔离数据根 + provider env 解析，
-// 原文未改；实际以运行时探针为准）。
-// 约束：隔离数据根自持 provider_config/config/credentials/onboarding-record 四文件
-// 与独立 .credential-secret（由 Python 侧确保）；app-server 不暴露 cost_usd（报 unknown）；
-// 发送一次不重发；收尾 stdin.end() 优雅退出，不 taskkill 任何进程；超时只走
-// 原生 session/stop RPC。
-// 用法：node zcode_turn.mjs <cfg.json>
-// cfg = {cwd,prompt,model,providerId,dataBaseDir,reasoningLevel,turnTimeoutMs,
-//        resumeSessionId?,cancelRequestFile?}
-// 托管续聊：resumeSessionId 非空 → start() 走 session/resume（同原生会话跨进程续聊；
-// 协议证据=zcode.cjs 内建 schema {sessionId,workspace?}，会话库持久在 ZCODE_DATA_BASE_DIR
-// 下，隔离数据根即续聊载体）。停止：cancelRequestFile 指向的文件出现即转发原生
-// session/stop（stopTurn），并记录转发/确认证据；停止后终态由原生回执判定，不推测。
+// zcode_turn.mjs — ZCode CLI 单轮驱动：node zcode_turn.mjs <cfg.json>
+// 经 ZCodeAppServerAdapter 运行于 cfg.dataBaseDir 隔离数据根；支持 resumeSessionId 与 cancelRequestFile。
 import { ZCodeAppServerAdapter } from '../bridges/zcode_app_server.mjs';
 import { matchesProfileIdentity } from './zcode_quota.mjs';
 import { startPlanHost } from './zcode_start_plan.mjs';
