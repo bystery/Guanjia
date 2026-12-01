@@ -17,7 +17,7 @@ for _entry in (ROOT / "runtime" / "guanjia", ROOT):
     if str(_entry) not in sys.path:
         sys.path.insert(0, str(_entry))
 
-from butler_lib import db, dispatch_queue, panel_assets, queue_store, workbuddy_session  # noqa: E402
+from butler_lib import accounts, db, dispatch_queue, panel_assets, queue_store, workbuddy_session  # noqa: E402
 from butler_lib.picker_http import LocalPicker  # noqa: E402
 
 BACKEND = "workbuddy"
@@ -39,15 +39,11 @@ class PanelContractTests(unittest.TestCase):
             os.environ[key] = value
         self.addCleanup(self._restore_env)
 
-        pool = {
-            BACKEND: [
-                {"account": name, "enabled": name != "a4", "nativeProfile": name}
-                for name in ACCOUNTS
-            ]
-        }
-        (data / "account-pools.json").write_text(json.dumps(pool, ensure_ascii=False), encoding="utf-8")
         for name in ACCOUNTS:
             (data / "native-accounts" / BACKEND / name).mkdir(parents=True)
+            accounts.save_account(
+                BACKEND, [], name, {"enabled": name != "a4", "nativeProfile": name}, add=True
+            )
 
         dispatch_queue.set_config({"scaffolds": {BACKEND: {"maxAccountInFlight": 1}}})
         dispatch_queue.record_outcome(BACKEND, "a2", category="rate_limited")
@@ -115,14 +111,12 @@ class PanelContractTests(unittest.TestCase):
             for _ in range(3):
                 refusal = workbuddy_session.confirm_session_status(expired, backend, "a3")
             self.assertEqual(refusal["sessionExpiryStreak"], 3)
-        old_key = queue_store.workbuddy_session_failure_key("cn", "a3")
-        db.set_kv(old_key, 3)
 
         self._post(picker, "queue-reset-account", {"backend": BACKEND, "account": "a3"})
+        self.assertIsNone(db.get_kv(queue_store.workbuddy_session_failure_key(BACKEND, "a3")))
         next_refusal = workbuddy_session.confirm_session_status(expired, BACKEND, "a3")
         self.assertEqual(next_refusal["sessionExpiryStreak"], 1)
         self.assertEqual(next_refusal["error_code"], "E_BACKEND_TRANSIENT")
-        self.assertIsNone(db.get_kv(old_key))
         ai_refusal = workbuddy_session.confirm_session_status(expired, "workbuddy_ai", "a3")
         self.assertEqual(ai_refusal["sessionExpiryStreak"], 4)
         snap = self._post(picker, "queue-snapshot", {})

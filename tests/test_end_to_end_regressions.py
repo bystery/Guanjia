@@ -24,8 +24,7 @@ for _entry in (str(_RUNTIME / "guanjia"), str(_REPO_ROOT)):
 
 # 宿主进程注入的运行时根可能指向其他安装副本：导入期先摘掉，保证各层解析到
 # 本工作副本（各用例的临时数据根仍在 setUp 内设置）。
-for _env_key in ("GUANJIA_RUNTIME_ROOT", "ZCODE_PLUGIN_ROOT"):
-    os.environ.pop(_env_key, None)
+os.environ.pop("GUANJIA_RUNTIME_ROOT", None)
 
 from runtime.mcp import mcp_server  # noqa: E402
 from runtime.mcp import mcp_tools_dispatch  # noqa: E402
@@ -34,8 +33,7 @@ from butler_lib import (browser_profile, db, dispatch_contract as contract,  # n
                         executor_policy, runs_gc, runs_store, session_gc)
 from butler_lib.backends import REGISTRY, get_backend  # noqa: E402
 
-_ENV_KEYS = ("GUANJIA_DATA_DIR", "GUANJIA_RUNS_ROOT", "GUANJIA_RUNTIME_ROOT",
-             "ZCODE_PLUGIN_ROOT", "GUANJIA_QODER_DATA_DIR")
+_ENV_KEYS = ("GUANJIA_DATA_DIR", "GUANJIA_RUNS_ROOT", "GUANJIA_RUNTIME_ROOT")
 
 
 class _Harness(unittest.TestCase):
@@ -46,8 +44,7 @@ class _Harness(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.addCleanup(self._tmp.cleanup)
         self._saved_env = {key: os.environ.get(key) for key in _ENV_KEYS}
-        for key in ("GUANJIA_RUNTIME_ROOT", "ZCODE_PLUGIN_ROOT", "GUANJIA_QODER_DATA_DIR"):
-            os.environ.pop(key, None)
+        os.environ.pop("GUANJIA_RUNTIME_ROOT", None)
         os.environ["GUANJIA_DATA_DIR"] = str(self.tmp / "data")
         os.environ["GUANJIA_RUNS_ROOT"] = str(self.tmp / "runs")
         (self.tmp / "data").mkdir()

@@ -111,10 +111,9 @@ runtime/mcp/            MCP 工具实现与模块化工控面板（panel/）
 从源码运行需要本机 Python 3.12+ 和 Node.js 18+。`.mcp.json` 与 `hooks/hooks.json`
 供 Qoder 插件宿主读取。
 
-Qoder 插件和独立 MCP 默认使用 `~/.guanjia`。如果该目录不存在或为空，而
-`~/.qoder-cn/guanjia` 有数据，则继续读取旧目录。可用 `GUANJIA_DATA_DIR`
-显式选择数据目录。SQLite 会导入所选目录的旧版 JSON 配置。运行目录默认是
-数据目录下的 `runs`，可用 `GUANJIA_RUNS_ROOT` 单独指定。
+Qoder 插件和独立 MCP 默认使用 `~/.guanjia`。可用 `GUANJIA_DATA_DIR` 显式选择数据目录。
+运行目录默认是数据目录下的 `runs`，可用 `GUANJIA_RUNS_ROOT` 单独指定；队列、账号池、
+会话与轮次状态统一持久化在数据目录的 `guanjia.db`。
 
 ## 常见排障与日志
 
@@ -123,10 +122,10 @@ Qoder 插件和独立 MCP 默认使用 `~/.guanjia`。如果该目录不存在�
 - **模型不可用**。确认执行者已安装、账号已登录，在面板刷新目录并选择可用模型。
 - **工作目录被拒绝**。检查数据目录的 `mcp-allowed-roots.json` 和
   `GUANJIA_ALLOWED_ROOTS`。启动入口统一优先读取文件中的非空路径列表。
-- **任务未完成或产物未通过**。按 `runId` 查询 `~/.guanjia/runs/<runId>/`。
-  `order.json` 是任务及验收要求，`dispatch-runner.log` 是派工进程日志，
-  `receipt.json` 是执行者回执，`chain-result.json` 是综合结果，
-  `acceptance-diagnostics.json` 记录验收失败条件，`browser/` 保存网页派工的证据和诊断。
+- **任务未完成或产物未通过**。优先通过 `guanjia_result` 查看回执，或检查
+  `~/.guanjia/guanjia.db` 与 `~/.guanjia/runs/<runId>/` 下的执行日志与证据
+  （`dispatch-runner.log`、`native-turn.json`、`acceptance-diagnostics.json`、
+  以及网页派工的 `browser/`）。
 
 ## 从源码开发与运行测试
 

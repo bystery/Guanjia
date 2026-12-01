@@ -22,8 +22,7 @@ NATIVE_ROOT = "native-accounts"
 
 _REF = re.compile(r"[a-f0-9]{32}")
 _BACKEND = re.compile(r"[a-z][a-z0-9_]*")
-_RUN_FILES = ("order.json", "receipt.json", "native-turn.json",
-              "chain-result.json", "selected-account.json")
+_RUN_PROGRESS_NAME = "native-turn.json"
 _EXAMPLES_LIMIT = 20
 
 # run/回执里可能承载账号归属的字段名（只认 32 位十六进制值，free text 不参与）。
@@ -174,18 +173,6 @@ def _reference_index(data_dir: Path) -> _References:
                         refs.add(backend, ref, "run 证据")
         except Exception as exc:
             refs.failures.append(f"guanjia.db: {exc}")
-    try:
-        pools = fs_safety.read_json_dict(data_dir / "account-pools.json", strict=True)
-    except (OSError, ValueError) as exc:
-        refs.failures.append("account-pools.json: %s" % exc)
-        pools = None
-    if pools is not None:
-        if not isinstance(pools, dict):
-            refs.failures.append("account-pools.json 不是 JSON 对象")
-        else:
-            for backend, entries in pools.items():
-                if isinstance(backend, str) and _BACKEND.fullmatch(backend):
-                    _collect(entries, backend, refs, "账号池")
     enrollments = data_dir / "login-enrollments"
     if enrollments.is_dir() and not _is_link(enrollments):
         try:
@@ -211,7 +198,6 @@ def _reference_index(data_dir: Path) -> _References:
                 refs.add(backend, ref, "登录登记")
             if record is not None:
                 _collect(record, backend, refs, "登录登记")
-    _collect_file(data_dir / "selected-account.json", None, refs, "selected-account")
     runs = _runs_root(data_dir)
     if runs.is_dir():
         try:
@@ -222,8 +208,7 @@ def _reference_index(data_dir: Path) -> _References:
         for child in children:
             if not child.is_dir() or child.name in RESERVED_RUNS_NAMES or _is_link(child):
                 continue
-            for name in _RUN_FILES:
-                _collect_file(child / name, None, refs, "run 证据")
+            _collect_file(child / _RUN_PROGRESS_NAME, None, refs, "run 证据")
     return refs
 
 

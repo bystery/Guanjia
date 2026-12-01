@@ -38,7 +38,6 @@ class _Candidate:
     profile: str | None = None
 
 
-_read_json = fs_safety.read_json_dict
 _is_link = fs_safety.is_link_or_junction
 _newest_mtime = fs_safety.newest_mtime
 _os_reason = fs_safety.os_reason
@@ -281,7 +280,7 @@ class _References:
 
 
 def _load_pools_for_gc(conn, data_dir: Path) -> dict:
-    pools = _read_json(data_dir / "account-pools.json") if (data_dir / "account-pools.json").is_file() else {}
+    pools = {}
     if conn is not None:
         for row in conn.execute("SELECT backend, meta_json FROM account_pools").fetchall():
             pools.setdefault(row["backend"], []).append(json.loads(row["meta_json"]))

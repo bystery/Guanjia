@@ -32,8 +32,6 @@ def host_identity() -> dict:
     configured = os.environ.get("GUANJIA_HOST", "").strip()
     if configured and configured != "auto":
         return {"host": configured, "hostSource": "launcher"}
-    if os.environ.get("ZCODE_PLUGIN_ROOT", "").strip():
-        return {"host": "zcode", "hostSource": "legacy_launcher"}
     if _reported_host:
         return {"host": _reported_host, "hostSource": "mcp_client"}
     return {"host": "standalone", "hostSource": "unknown"}
@@ -47,13 +45,7 @@ def data_dir() -> Path:
     configured = os.environ.get("GUANJIA_DATA_DIR", "").strip()
     if configured:
         return Path(configured).expanduser().resolve()
-    legacy = Path.home() / ".qoder-cn" / "guanjia"
-    neutral = Path.home() / ".guanjia"
-    if neutral.is_dir() and any(neutral.iterdir()):
-        return neutral
-    if legacy.is_dir() and any(legacy.iterdir()):
-        return legacy
-    return neutral
+    return Path.home() / ".guanjia"
 
 
 def runs_root() -> Path:

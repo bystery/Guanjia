@@ -27,7 +27,6 @@ from .process_identity import create_time, is_alive
 from .storage import now_iso, write_json
 
 SCHEMA = store.SCHEMA
-RUN_HEARTBEAT_FILENAME = "queue-state.json"
 
 DIRECT_WEB_BACKENDS = frozenset({"deepseek_web", "gemini_web"})
 POLL_INTERVAL_S = 2.0

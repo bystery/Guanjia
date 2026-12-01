@@ -154,11 +154,10 @@ def reset_account_state(conn, backend: str, account: str) -> None:
     conn.execute(
         "DELETE FROM main.account_states WHERE backend = ? AND account = ?", (backend, account)
     )
-    old_region = {"workbuddy": "cn", "workbuddy_ai": "global"}.get(backend)
-    if old_region:
+    if backend in ("workbuddy", "workbuddy_ai"):
         conn.execute(
-            "DELETE FROM kv_settings WHERE key IN (?, ?)",
-            (workbuddy_session_failure_key(backend, account), workbuddy_session_failure_key(old_region, account)),
+            "DELETE FROM kv_settings WHERE key = ?",
+            (workbuddy_session_failure_key(backend, account),),
         )
 
 

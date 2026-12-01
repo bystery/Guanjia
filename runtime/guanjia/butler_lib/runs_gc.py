@@ -21,7 +21,7 @@ from .storage import file_lock, iso_epoch, now_iso
 
 GC_STATE_KEY = "gc.runs"
 GC_STATE_SCHEMA = "butler-runs-gc/1"
-GC_SCOPE_VERSION = 7  # 迁移至 guanjia.db 单一事实源，范围变更重置 dryRunCount 灰度
+GC_SCOPE_VERSION = 1
 GC_MIN_INTERVAL_SECONDS = 3600
 TEMP_WORKDIR_MAX_AGE_SECONDS = 2 * 3600
 UNKNOWN_ORPHAN_MAX_AGE_SECONDS = 24 * 3600
@@ -239,7 +239,7 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
                 out["kept"] += 1
             else:
                 candidates.append((run_id, row, run_dir, verdict))
-        cwds = _workspace_cwds(db_rows.values(), children)
+        cwds = _workspace_cwds(db_rows.values())
 
     _gc_events(norm_root, cutoff, out, dry_run)
     candidates.sort(key=lambda item: item[3]["ageEpoch"])
@@ -481,15 +481,10 @@ def _workflow_owner_cwds(path: Path) -> list:
     return []
 
 
-def _workspace_cwds(db_rows, children) -> list:
+def _workspace_cwds(db_rows) -> list:
     """从 SQLite runs 表提取去重且仍存在的项目 cwd。"""
     cwds = {}
     raw_paths = [row["cwd"] for row in db_rows if row["cwd"]]
-    for child in children:
-        if child.is_dir() and child.name not in RESERVED_NAMES and (child / "order.json").is_file():
-            raw = read_json_dict(child / "order.json").get("cwd")
-            if isinstance(raw, str):
-                raw_paths.append(raw)
     for raw in raw_paths:
         if not isinstance(raw, str) or not raw.strip() or not os.path.isabs(raw):
             continue

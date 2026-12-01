@@ -21,8 +21,7 @@ for _entry in (str(_RUNTIME / "guanjia"), str(_REPO_ROOT)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
 
-_ENV_KEYS = ("GUANJIA_DATA_DIR", "GUANJIA_RUNS_ROOT", "GUANJIA_RUNTIME_ROOT",
-             "ZCODE_PLUGIN_ROOT", "GUANJIA_QODER_DATA_DIR")
+_ENV_KEYS = ("GUANJIA_DATA_DIR", "GUANJIA_RUNS_ROOT", "GUANJIA_RUNTIME_ROOT")
 
 _VISIBLE_TOOLS = {
     "guanjia_status", "guanjia_dispatch", "guanjia_result", "guanjia_wait",
@@ -42,27 +41,23 @@ class McpAndWorkflowTests(unittest.TestCase):
         cls._saved_env = {key: os.environ.get(key) for key in _ENV_KEYS}
         # 宿主注入的运行时根可能指向安装副本；离线测试必须先摘掉，让 mcp_server
         # 从本工作副本的 __file__ 上溯自举（repo_fallback）。
-        for key in ("GUANJIA_RUNTIME_ROOT", "ZCODE_PLUGIN_ROOT", "GUANJIA_QODER_DATA_DIR"):
-            os.environ.pop(key, None)
+        os.environ.pop("GUANJIA_RUNTIME_ROOT", None)
         cls._tmp = tempfile.TemporaryDirectory(prefix="guanjia-mcp-test-")
         cls._base = Path(cls._tmp.name)
         os.environ["GUANJIA_DATA_DIR"] = str(cls._base)
         os.environ["GUANJIA_RUNS_ROOT"] = str(cls._base / "runs")
 
-        # 队列 admit 在无可用账号时拒绝（E_QUEUE_ZERO_ACCOUNTS）。临时数据根内
-        # 造一个最小 native 账号，仅用于跑通回执形状，不读取任何真实凭据。
-        (cls._base / "account-pools.json").write_text(
-            json.dumps({"zcode": [{"account": "offline", "nativeProfile": "offline"}]},
-                       ensure_ascii=False),
-            encoding="utf-8")
-        (cls._base / "native-accounts" / "zcode" / "offline").mkdir(parents=True, exist_ok=True)
-
         global mcp_server, mcp_tools_dispatch, mcp_tools_query
         global workflow_runner, dispatch_queue
+        from butler_lib import accounts, dispatch_queue, workflow_runner
         from runtime.mcp import mcp_server
         from runtime.mcp import mcp_tools_dispatch
         from runtime.mcp import mcp_tools_query
-        from butler_lib import dispatch_queue, workflow_runner
+
+        # 队列 admit 在无可用账号时拒绝（E_QUEUE_ZERO_ACCOUNTS）。临时数据根内
+        # 造一个最小 native 账号，仅用于跑通回执形状，不读取任何真实凭据。
+        (cls._base / "native-accounts" / "zcode" / "offline").mkdir(parents=True, exist_ok=True)
+        accounts.save_account("zcode", [], "offline", {"nativeProfile": "offline"}, add=True)
 
     @classmethod
     def tearDownClass(cls):
