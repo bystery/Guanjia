@@ -2,43 +2,32 @@
 """Executor configuration, account and browser readiness."""
 from __future__ import annotations
 
-import json
+import time
 from pathlib import Path
 
 from . import accounts, catalog, executor_policy
 from . import dispatch_contract as contract
 from .backends import REGISTRY, account_pool
-from .runtime_config import runs_root
-from .storage import read_journal
 
 
-def _queue_serviceable(backend: str, pool: list, adapter, *, policy: dict | None = None) -> bool:
+def _queue_serviceable(backend: str, pool: list, adapter, models: tuple, queue_snapshot: dict) -> bool:
     if adapter.reply_only:
         return bool(pool)
-    from butler_lib import dispatch_queue
-    import time
-
-    snap = dispatch_queue.snapshot()
     now = time.time()
-    rows = {
-        (row.get("backend"), row.get("account")): row
-        for row in snap.get("rows", [])
-    }
-    models = catalog.dispatch_models(backend, policy or {}, cache_only=True) if policy else ()
-    for entry in pool:
-        if entry.get("enabled") is False or not accounts.credential_ok(backend, entry):
+    for row in queue_snapshot["rows"]:
+        if row["backend"] != backend or not row["admissible"]:
             continue
-        row = rows.get((backend, str(entry["account"]))) or {}
-        if row.get("status") in ("SKIPPED_12H", "DISABLED"):
-            continue
-        skipped_models = row.get("modelSkippedUntil") or {}
-        if models and all(float(skipped_models.get(contract.normalize_model_id(m), 0) or 0) > now for m in models):
-            continue
-        return True
+        skipped = row["modelSkippedUntil"]
+        if any(float(skipped.get(contract.normalize_model_id(model), 0)) <= now for model in models):
+            return True
     return False
 
 
-def backend_status(backend: str) -> dict:
+def backend_status(backend: str, *, queue_snapshot: dict | None = None) -> dict:
+    if queue_snapshot is None:
+        from . import dispatch_queue
+
+        queue_snapshot = dispatch_queue.snapshot()
     adapter = REGISTRY[backend]
     availability = adapter.availability()
     try:
@@ -51,11 +40,9 @@ def backend_status(backend: str) -> dict:
         policy = executor_policy.read(backend)
     except (OSError, ValueError):
         policy = {"enabled": False}
-    model = (
-        adapter.default_model
-        if adapter.reply_only
-        else next(iter(catalog.dispatch_models(backend, policy, cache_only=True)), None)
-    )
+    models = ((adapter.default_model,) if adapter.reply_only
+              else catalog.dispatch_models(backend, policy, cache_only=True))
+    model = next(iter(models), None)
     return {
         "wired": True,
         "installed": availability.get("available", False),
@@ -66,14 +53,13 @@ def backend_status(backend: str) -> dict:
             if adapter.reply_only
             else bool(model) and not executor_policy.denies(policy, model)
         )
-        and _queue_serviceable(backend, pool, adapter, policy=policy),
+        and _queue_serviceable(backend, pool, adapter, models, queue_snapshot),
         "managedSession": REGISTRY[backend].managed_run is not None,
         "replyOnlyExecutor": REGISTRY[backend].reply_only,
         "accountSelection": REGISTRY[backend].managed_account_selection,
-        "steerSupported": bool(getattr(REGISTRY[backend], "steer_supported", False)),
         "managedEfforts": REGISTRY[backend].managed_efforts,
         "accountPoolError": pool_error,
-        "accounts": accounts.status_summary(backend, pool),
+        "accounts": accounts.status_summary(backend, pool, queue_snapshot=queue_snapshot),
     }
 
 

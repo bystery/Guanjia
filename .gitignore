@@ -7,7 +7,7 @@ __pycache__/
 runs/
 workcopies/
 
-# Optional local Node.js and CPython runtimes.
+# Unpackaged local runtime directories.
 runtime/node/
 runtime/python/
 

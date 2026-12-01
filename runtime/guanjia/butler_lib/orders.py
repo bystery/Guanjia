@@ -382,13 +382,7 @@ def validate_options(options: dict, backend: str) -> str | None:
                 return "E_WEB_DEFAULT_ONLY"
             return "E_EXECUTOR_DISABLED" if policy.get("enabled") is False else None
         requested = options.get("model") or policy.get("defaultModel")
-        if requested:
-            return executor_policy.denies(policy, adapter.parse_model(requested)[0])
-        if policy.get("enabled") is False:
-            return "E_EXECUTOR_DISABLED"
-        if policy.get("allowedModels") == []:
-            return "E_MODEL_NOT_ALLOWED"
-        return None
+        return executor_policy.denies(policy, adapter.parse_model(requested)[0] if requested else None)
     except (OSError, ValueError):
         return "E_EXECUTOR_POLICY_INVALID"
 

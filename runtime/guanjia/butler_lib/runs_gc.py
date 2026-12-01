@@ -46,7 +46,6 @@ _RUN_EVIDENCE_NAMES = frozenset({
     "selected-account.json", "acceptance-diagnostics.json",
     CANCEL_REQUEST_FILENAME,
 })
-_RUN_EVIDENCE_PREFIXES = ("steer-",)
 _BROWSER_KEEP_NAMES = frozenset({"evidence.json", "journal.json", "reply.md"})
 _WORKFLOW_DIR_PREFIX = ".butler-workflow-"
 HOUSEKEEPING_MIN_INTERVAL_SECONDS = 86400
@@ -392,7 +391,7 @@ def _example_bucket(report: dict, payload: dict) -> None:
 
 
 def _is_evidence_name(name: str) -> bool:
-    return name in _RUN_EVIDENCE_NAMES or name.startswith(_RUN_EVIDENCE_PREFIXES)
+    return name in _RUN_EVIDENCE_NAMES
 
 
 def _run_temp_targets(run_dir: Path):

@@ -10,7 +10,6 @@ from pathlib import Path
 from butler_lib.backends import REGISTRY
 from butler_lib import readiness as executor_readiness
 from butler_lib import (
-    catalog,
     dispatch_queue,
     observation,
     orchestrator,
@@ -119,10 +118,12 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path) -> dict:
                     "recorded_at": datetime.fromtimestamp(row["created_at"]).astimezone().isoformat(),
                     "goalSummary": goal_summary(row["goal"])} for row in rows
                    if ctx.record_visible(runs_store.order_of(row), scope)]
+    queue_snapshot = dispatch_queue.snapshot()
     backends = []
     for name in sorted(REGISTRY):
         denial = session_access.denial(name)
-        row = {"name": name, **executor_readiness.backend_status(name), "sessionPermitted": denial is None}
+        status = executor_readiness.backend_status(name, queue_snapshot=queue_snapshot)
+        row = {"name": name, **status, "sessionPermitted": denial is None}
         row["readiness"] = executor_readiness.backend_readiness(name, row, session_denial=denial)
         if row.get("replyOnlyExecutor"):
             rd = row["readiness"]
@@ -137,11 +138,7 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path) -> dict:
     ready_rows = [r for r in backends if r["readiness"]["state"] == "ready"]
     pending_rows = [r for r in backends if r["readiness"]["state"] in ("blocked", "unverified")]
     session_allowed = session_access.read_allowed()
-    default_selection = catalog.read_selection() or {}
-    default_backend = str(default_selection.get("backend") or "") or None
-    default_row = next((r for r in pending_rows if r["name"] == default_backend), None) if default_backend else None
-    action_row = default_row or (pending_rows[0] if pending_rows else None)
-    next_action = action_row["readiness"]["userAction"] if action_row else None
+    next_action = pending_rows[0]["readiness"]["userAction"] if pending_rows else None
     if isinstance(session_allowed, list) and not session_allowed:
         summary = {
             "usable": False,
@@ -152,7 +149,7 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path) -> dict:
         headline = f"{len(ready_rows)} 个执行者可直接派工"
         if pending_rows:
             headline += f"，{len(pending_rows)} 个待处理"
-        summary = {"usable": True, "headline": headline, "defaultExecutor": default_backend, "nextAction": next_action}
+        summary = {"usable": True, "headline": headline, "nextAction": next_action}
     else:
         summary = {
             "usable": False,
@@ -171,7 +168,6 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path) -> dict:
         "cwd": cwd_raw or None,
         **({"scope": "runs_root", "runsRoot": str(runs_root)} if cwd is None else {}),
         "dataDir": str(runtime_config.data_dir()),
-        "defaultSelection": default_selection,
         "sessionAllowed": session_allowed,
         **runtime_config.host_identity(),
         "runtime_source": ctx.runtime_source,

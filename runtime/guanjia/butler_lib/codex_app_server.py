@@ -185,7 +185,6 @@ class _TurnState:
         self.transient_error = None
         self.done = False
         self.cancel_requested = False
-        self.steer_count = 0
         self.model_readback: str | None = None
         self.effort_readback: str | None = None
         self.cwd_readback: str | None = None
@@ -444,29 +443,6 @@ def sandbox_for(access: str) -> str:
     return _SANDBOX.get(str(access or "").strip().casefold(), "workspace-write")
 
 
-def _steer_receipt(run_dir: Path, seq: int, forwarded: bool, thread_id: str | None) -> None:
-    receipt = {"seq": seq, "forwarded": forwarded, "nativeSessionId": thread_id,
-               "injectedAs": "turn_steer",
-               "forwardedAt": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())}
-    try:
-        write_json(Path(run_dir) / f"steer-receipt-{seq}.json", receipt)
-        from . import managed_cli  # 局部导入避免模块加载环（同 workbuddy_session）
-        managed_cli.append_steer(Path(run_dir).parent, Path(run_dir).name,
-                                 {"seq": seq, "steerId": f"steer-{seq}", "phase": "forwarded",
-                                  "nativeSessionId": thread_id, "injectedAs": "turn_steer"})
-    except (OSError, ValueError):
-        pass
-
-
-def _steer_requested(run_dir: Path, seq: int) -> dict | None:
-    """读下一个在途纠偏请求（steer-request-<seq>.json）；缺失/损坏/序号不符 → None。"""
-    try:
-        value = json.loads((Path(run_dir) / f"steer-request-{seq}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return value if isinstance(value, dict) and value.get("seq") == seq else None
-
-
 class _Abort(Exception):
     """内建早退通道：携带已定稿的回执跳出事件循环，统一走 finally 收口（保 exit_code）。"""
 
@@ -480,7 +456,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                timeout_s: int | None = None, thread_id: str | None = None,
                cancel_file=None) -> dict:
     """完整单轮生命周期：spawn → initialize → thread/start|resume → turn/start →
-    事件循环（取消/纠偏/流式累积）→ 原生收尾 → 统一回执。timeout_s=None 完成驱动：
+    事件循环（取消/流式累积）→ 原生收尾 → 统一回执。timeout_s=None 完成驱动：
     进程退出或原生终态才算完成事件，不设任务截止。"""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -504,7 +480,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
             effective["permissionMode"] = state.sandbox_readback
         out = {**fields, "native_session_id": state.thread_id, "usage": state.usage or {},
                "elapsed_ms": int((time.monotonic() - started) * 1000),
-               "steerCount": state.steer_count, "cancelForwarded": sent_cancel}
+               "cancelForwarded": sent_cancel}
         if state.rate_limits:
             out["rateLimits"] = state.rate_limits
             exhausted_resets = [
@@ -635,7 +611,6 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
 
     def _drive_native_turn() -> dict:
         nonlocal sent_cancel
-        steer_seq = 0
         while not state.done:
             if deadline is not None and time.monotonic() > deadline:
                 raise WaitTimeout(f"local wait unconfirmed after {timeout_s}s：{LOCAL_WAIT_MESSAGE}")
@@ -668,20 +643,6 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                                       error=redact(_error_message(state.turn_error)
                                                    or f"停止请求已转发，原生终态为 {state.turn_status or 'unknown'}"),
                                       **_turn_reply(state, False)))
-            request = _steer_requested(run_dir, steer_seq + 1)
-            if request is not None:
-                steer_seq += 1
-                instruction = str(request.get("instruction") or "").strip()
-                if instruction and state.turn_id:
-                    session.write({"jsonrpc": "2.0", "method": "turn/steer",
-                                   "params": {"threadId": state.thread_id,
-                                              "expectedTurnId": state.turn_id,
-                                              "input": [{"type": "text", "text": instruction}]}})
-                    state.steer_count += 1
-                    _steer_receipt(run_dir, steer_seq, True, state.thread_id)
-                else:
-                    _steer_receipt(run_dir, steer_seq, False, state.thread_id)
-                continue
             session.handle(session.poll(deadline), state)
         return _terminal_receipt()
 

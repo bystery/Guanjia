@@ -108,8 +108,9 @@ runtime/guanjia/        butler_lib 脚手架就绪态、派工与 SQLite 状态
 runtime/mcp/            MCP 工具实现与模块化工控面板（panel/）
 ```
 
-从源码运行需要本机 Python 3.12+ 和 Node.js 18+。`.mcp.json` 与 `hooks/hooks.json`
-供 Qoder 插件宿主读取。
+Qoder 插件和独立 MCP 均依赖本机 Python 3.12+ 和 Node.js 18+。
+Qoder 插件宿主通过 `.mcp.json` 和 `hooks/hooks.json` 从 PATH 启动 Python。
+Node.js 由管家探测，也可在面板设置路径或使用 `GUANJIA_NODE`。
 
 Qoder 插件和独立 MCP 默认使用 `~/.guanjia`。可用 `GUANJIA_DATA_DIR` 显式选择数据目录。
 运行目录默认是数据目录下的 `runs`，可用 `GUANJIA_RUNS_ROOT` 单独指定；队列、账号池、

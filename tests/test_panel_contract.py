@@ -163,9 +163,7 @@ class PanelContractTests(unittest.TestCase):
         self.assertNotIn("/* __GUANJIA_PANEL_JS__ */", rendered)
 
         js_file = ROOT / "runtime" / "mcp" / "panel" / "panel.js"
-        bundled = ROOT / "runtime" / "node" / "node.exe"
-        node = str(bundled) if bundled.is_file() else "node"
-        proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, f"node --check 失败:\n{proc.stdout}\n{proc.stderr}")
 
 

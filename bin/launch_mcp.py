@@ -15,12 +15,6 @@ def prepare_environment(runtime: Path, data_dir: Path) -> None:
         GUANJIA_DATA_DIR=str(data_dir),
         GUANJIA_PLUGIN_VERSION=manifest["version"],
     )
-    bundled_node = runtime / "node" / ("node.exe" if os.name == "nt" else "node")
-    if bundled_node.is_file():
-        os.environ["GUANJIA_BUNDLED_NODE"] = str(bundled_node)
-    bundled_python = runtime / "python" / ("python.exe" if os.name == "nt" else "python3")
-    if bundled_python.is_file():
-        os.environ["GUANJIA_BUNDLED_PYTHON"] = str(bundled_python)
     if not os.environ.get("GUANJIA_RUNS_ROOT", "").strip():
         os.environ["GUANJIA_RUNS_ROOT"] = str(data_dir / "runs")
 

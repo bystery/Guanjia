@@ -29,7 +29,6 @@ from .mcp_tools_account import (
     _tool_picker,
     _tool_picker_action,
     _tool_probe,
-    _tool_set_selection,
     picker_actions,
 )
 from .mcp_tools_dispatch import _tool_dispatch, _tool_stop
@@ -213,11 +212,6 @@ TOOLS = [
         "inputSchema": _schema({"backend": {"type": "string", "enum": sorted(REGISTRY)}, "refresh": {"type": "boolean"}, "cacheOnly": {"type": "boolean"}}, ["backend"]),
     },
     {
-        "name": "guanjia_set_selection",
-        "description": "保存全局默认执行者与模型。",
-        "inputSchema": _schema({"backend": {"type": "string", "enum": sorted(REGISTRY)}, "model": {"type": "string"}}, ["backend", "model"]),
-    },
-    {
         "name": "guanjia_executor_settings",
         "description": "读取或更新执行者设置与账号状态。",
         "inputSchema": _schema({"backend": {"type": "string", "enum": sorted(REGISTRY)}}, ["backend"]),
@@ -250,7 +244,6 @@ _TOOL_HANDLERS = {
     "guanjia_model_picker": partial(_tool_picker, _context),
     "guanjia_picker_action": partial(_tool_picker_action, _context),
     "guanjia_models": _tool_models,
-    "guanjia_set_selection": _tool_set_selection,
     "guanjia_executor_settings": _tool_executor_settings,
     "guanjia_probe": _tool_probe,
 }

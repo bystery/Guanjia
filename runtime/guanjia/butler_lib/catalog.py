@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Model catalog cache and global default model selection backed by SQLite."""
+"""Model catalog cache backed by SQLite."""
 from __future__ import annotations
 
 import hashlib
@@ -10,19 +10,6 @@ from time import time
 from . import db, executor_policy
 from .backends import account_pool, get_backend
 from .backend_runtime import ModelDiscovery
-
-
-def read_selection() -> dict:
-    value = db.get_kv("catalog.selection")
-    if (
-        isinstance(value, dict)
-        and isinstance(value.get("backend"), str)
-        and isinstance(value.get("model"), str)
-        and value["model"].strip()
-    ):
-        model, effort = get_backend(value["backend"]).parse_model(value["model"])
-        return {"backend": value["backend"], "model": model, **({"effort": effort} if effort else {})}
-    return {}
 
 
 def read(backend: str) -> dict:
@@ -266,12 +253,6 @@ def dispatch_models(
     if adapter.reply_only:
         return (adapter.default_model,)
     directory = snapshot(backend, cache_only=cache_only, fresh_required=not cache_only)
-    selected = read_selection()
-    selected_model = (
-        selected.get("model", "").casefold()
-        if selected.get("backend") == backend and isinstance(selected.get("model"), str)
-        else None
-    )
     candidates = []
     for row in directory["models"]:
         if row.get("selectable") is not True:
@@ -281,34 +262,9 @@ def dispatch_models(
             if offer.get("selectable") is True and (account is None or offer.get("account") == account)
         ]
         if offers or (account is None and not row.get("offers")):
-            is_selected = selected_model is not None and row["id"].casefold() == selected_model
             is_default = any(offer.get("isDefault") is True for offer in offers)
-            candidates.append((is_selected, is_default, row["id"]))
+            candidates.append((not is_default, row["id"]))
     if candidates:
-        candidates.sort(key=lambda candidate: (not candidate[0], not candidate[1]))
-        return tuple(model for _, _, model in candidates)
+        candidates.sort(key=lambda candidate: candidate[0])
+        return tuple(model for _, model in candidates)
     return (adapter.default_model,) if adapter.default_model else ()
-
-
-def save_selection(backend: str, model: str) -> dict:
-    canonical, _ = get_backend(backend).parse_model(model)
-    if executor_policy.denies(executor_policy.read(backend), canonical):
-        raise ValueError("该执行者或模型已被禁用")
-    current = snapshot(backend, fresh_required=True)
-    for row in current["models"]:
-        if row["id"] == canonical and row.get("selectable") is not False:
-            selection = set_selection(backend, model)
-            return {**current, "selection": selection}
-    raise ValueError("模型不在当前目录中、当前不可选")
-
-
-def set_selection(backend: str, model: str | None) -> dict:
-    if model:
-        selection = {"backend": backend, "model": model}
-        db.set_kv("catalog.selection", selection)
-        return selection
-    current = read_selection()
-    if current.get("backend") == backend:
-        db.set_kv("catalog.selection", {})
-        return {}
-    return current

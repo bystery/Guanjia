@@ -42,7 +42,7 @@
     const localKey = isLocal ? window.__GUANJIA_PANEL_KEY__ : "";
     const pending = new Map();
     let nextId = 0, generation = 0;
-    let rows = [], selection = {}, settings = {}, currentPolicy = null;
+    let rows = [], settings = {}, currentPolicy = null;
     let chosenModels = [], modelOptions = new Map();
     let pendingSave = null, saveTimer = null, saveChain = Promise.resolve();
     let accountRows = [], loginJob = null, initialized = false, curFilter = "all";
@@ -171,7 +171,6 @@
       if (initialized) return;
       if (!Array.isArray(result?.backends)) throw new Error("未收到管家配置。" + reopenHint);
       initialized = true;
-      selection = result.selection || {};
       for (const row of result.executors || []) names[row.id] = row.label || row.id;
       host.textContent = names[result.host] || result.host || "本机";
       host.title = "当前宿主";
@@ -183,20 +182,15 @@
         catch (error) { status.textContent = error.message; }
       }
       backend.disabled = false;
-      backend.value = loginJob?.backend || selection.backend || (result.backends.includes(result.host) ? result.host : "")
+      backend.value = loginJob?.backend || (result.backends.includes(result.host) ? result.host : "")
         || result.executors?.find(row => row.installed)?.id || result.backends[0] || "";
       showExecutors(result);
       for (const entry of result.readiness || []) if (entry.state === "ready") probed.add(entry.id);
       renderReadiness(result.readiness || []);
       setPage("accounts");
       renderSidebar();
-      if (result.queue && Number.isFinite(Number(result.queue.maxConcurrency))) {
-        queueMax = result.queue.maxConcurrency;
-        paintQueue();
-      } else if (result.queueUnavailable && !status.textContent) {
-        status.textContent = result.queueUnavailable;
-      }
-      void refreshQueue();
+      adoptQueueSnapshot(result.queue, true);
+      paintQueue();
       if (loginJob) {
         loginControls.hidden = false;
         loginTitle.textContent = names[loginJob.backend] || loginJob.backend;
@@ -390,8 +384,7 @@
       executorAccess.closest(".settings-row").hidden = !modes.length;
       executorAccess.replaceChildren(...modes.map(mode => new Option(mode.label, mode.id)));
       executorAccess.value = preferences.access || "full";
-      const isGlobalDefault = selection.backend === backend.value;
-      const first = preferences.orderedModels ? preferences.defaultModel : isGlobalDefault ? selection.model : preferences.defaultModel;
+      const first = preferences.defaultModel;
       const allowed = preferences.allowedModels;
       const initial = first && (!Array.isArray(allowed) || allowed.includes(first)) ? [first] : [];
       chosenModels = [...new Set([...initial, ...(allowed || [])])];
@@ -521,6 +514,7 @@
         const reason = row.reason || "失败冷却";
         return { label: `跳过中（剩余 ${fmtHm(remainS())} · ${reason}）`, tone: "warn", clear: true, kind: "skip", reason, untilMs: row.untilMs };
       }
+      if (row.admissible === false) return { label: row.reason, tone: "off" };
       if (status === "BUSY_PAUSE") {
         return { label: `短暂冷却 ${fmtClock(remainS())}`, tone: "warn", clear: true, kind: "breath", untilMs: row.untilMs };
       }
@@ -905,28 +899,32 @@
 
     // 队列总览：snapshot() 是唯一事实源；写入在飞时只丢弃过期 config 回写
     let queueDeadlineTimer;
+    function adoptQueueSnapshot(snap, updateConfig) {
+      if (!Array.isArray(snap?.rows)) throw new Error("队列快照无效");
+      queueSnap = snap;
+      const next = new Map();
+      for (const row of snap.rows) {
+        if (row && row.account) next.set(`${row.backend}/${row.account}`, row);
+      }
+      queueAccounts = next;
+      if (updateConfig) adoptConfig(snap);
+      clearTimeout(queueDeadlineTimer);
+      const now = Date.now();
+      const deadlines = snap.rows.flatMap(row => [
+        row.untilMs, ...Object.values(row.modelSkippedUntil || {}).map(value => value * 1000),
+      ]).filter(value => value > now);
+      if (deadlines.length) {
+        queueDeadlineTimer = setTimeout(() => {
+          if (!document.hidden) void refreshQueue();
+        }, Math.min(Math.min(...deadlines) - now + 50, 2_147_483_647));
+      }
+    }
+
     async function refreshQueue() {
       const seq = queueConfigSeq, busy = queueWriteBusy;
       try {
         const snap = await call("queue-snapshot", "", {});
-        if (!Array.isArray(snap?.rows)) throw new Error("队列快照无效");
-        queueSnap = snap;
-        const next = new Map();
-        for (const row of snap.rows) {
-          if (row && row.account) next.set(`${row.backend}/${row.account}`, row);
-        }
-        queueAccounts = next;
-        if (!busy && seq === queueConfigSeq) adoptConfig(snap);
-        clearTimeout(queueDeadlineTimer);
-        const now = Date.now();
-        const deadlines = snap.rows.flatMap(row => [
-          row.untilMs, ...Object.values(row.modelSkippedUntil || {}).map(value => value * 1000),
-        ]).filter(value => value > now);
-        if (deadlines.length) {
-          queueDeadlineTimer = setTimeout(() => {
-            if (!document.hidden) void refreshQueue();
-          }, Math.min(Math.min(...deadlines) - now + 50, 2_147_483_647));
-        }
+        adoptQueueSnapshot(snap, !busy && seq === queueConfigSeq);
       } catch (error) {
         console.error("读取队列快照失败", error);
       }
@@ -948,7 +946,7 @@
       }
     }, 1000);
 
-    // 执行者侧栏（默认执行者星标已彻底移除）
+    // 执行者侧栏
     const webCards = $("#web-cards"), cliCards = $("#cli-cards");
     let bBusy = false, selectedBackend = "", probed = new Set(), bPaths = new Map();
     function renderSidebar() {

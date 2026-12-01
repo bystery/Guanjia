@@ -215,10 +215,10 @@ def _headline(status: str, summary: dict, chain: dict | None, obs: dict | None =
     if status == "ok":
         return report or f"{backend} 已完成任务，结果见本回执（reply/产物路径）。"
     if status == "cancelled":
-        if summary.get("error") == recovery.E_CANCEL_UNCONFIRMED:
-            return f"{backend} 的停止请求已生效，但执行进程未写回执：按取消定态处理（已产出内容保留）。"
         return f"{backend} 的任务已取消。"
     if status == "observation_unknown":
+        if summary.get("error") == recovery.E_CANCEL_UNCONFIRMED:
+            return f"已请求停止 {backend}，但派工进程退出前未写回执，无法确认原生任务是否已停止。请继续核对同一 runId。"
         age = (obs or {}).get("nativeTurnAgeSeconds")
         if isinstance(age, (int, float)) and age > observation.SILENCE_WORDING_SECONDS:
             text = f"{backend} 已 {age} 秒无原生进展，可能已中断"

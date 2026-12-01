@@ -11,7 +11,6 @@ from datetime import datetime
 
 
 RESERVED_RUNS_NAMES = ("managed-sessions", "notifications", "session-gate")  # runs 根下的非 run 目录（单一事实源：inflight 扫描/reap/GC 三处共用；session-gate 是会话建立槽位锁目录）
-JOURNAL_NAME = "dispatch-journal.jsonl"
 STATE_FILENAME = "orchestrator-state.json"
 
 def now_iso() -> str:
@@ -107,26 +106,6 @@ def file_lock(path: Path):
     写入，持锁进程退出即由 OS 释放，阻塞等待不会死等。"""
     with site_lock(path, timeout_s=float("inf")):
         yield
-
-def journal_path(runs_root: Path) -> Path:
-    return Path(runs_root) / JOURNAL_NAME
-
-def read_journal(runs_root: Path) -> list:
-    path = journal_path(runs_root)
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return []
-    entries = []
-    for line in lines:
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(entry, dict):
-            entries.append(entry)
-    return entries
-
 
 NATIVE_REPLY_FILENAME = "native-reply.txt"
 

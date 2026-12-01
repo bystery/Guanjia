@@ -25,15 +25,12 @@ def configure(backend: str, args: dict, *, session_scope: str | None = None) -> 
                                 or any(not isinstance(item, str) or not item for item in allowed)):
         raise ToolError("E_BAD_EXECUTOR_SETTINGS", "允许模型必须是模型 ID 列表")
     ranked = args.get("rankedModels", False)
-    use_as_default = args.get("useAsDefault")
-    if type(ranked) is not bool or (use_as_default is not None and type(use_as_default) is not bool):
-        raise ToolError("E_BAD_EXECUTOR_SETTINGS", "模型顺序或默认脚手架格式无效")
+    if type(ranked) is not bool:
+        raise ToolError("E_BAD_EXECUTOR_SETTINGS", "rankedModels 必须是布尔值")
     if ranked:
         if allowed is None or len(allowed) != len(set(allowed)):
             raise ToolError("E_BAD_EXECUTOR_SETTINGS", "请提供无重复的模型顺序")
         changes.update(defaultModel=allowed[0] if allowed else None, orderedModels=True)
-    if use_as_default and (not ranked or not allowed or changes.get("enabled") is False):
-        raise ToolError("E_BAD_EXECUTOR_SETTINGS", "默认脚手架至少需要一个启用的模型")
     default = changes.get("defaultModel")
     if default is not None and (not isinstance(default, str) or not default.strip()):
         raise ToolError("E_BAD_EXECUTOR_SETTINGS", "默认模型必须是原生 ID")
@@ -97,10 +94,6 @@ def configure(backend: str, args: dict, *, session_scope: str | None = None) -> 
                                                  local_changes if preference_scope == "session" else None)
         row = executor_policy.update(backend, changes) if changes else executor_policy.read(backend)
         session_policy = session_access.account_policy(session_scope, backend)
-        if ranked and use_as_default is not None:
-            selection = catalog.set_selection(backend, row["defaultModel"] if use_as_default else None)
-        else:
-            selection = catalog.read_selection()
     except (OSError, ValueError, TypeError) as exc:
         raise ToolError("E_BAD_EXECUTOR_SETTINGS", str(exc)) from exc
     if adapter.reply_only:
@@ -127,7 +120,7 @@ def configure(backend: str, args: dict, *, session_scope: str | None = None) -> 
                                    else "observed" if state in ("observed", "authenticated")
                                    else item["loginStatus"])
     effective_row = {**row, "access": executor_policy.execution_access(row)}
-    return {"backend": backend, "settings": {**effective_row, **session_policy}, "globalSettings": effective_row, "selection": selection,
+    return {"backend": backend, "settings": {**effective_row, **session_policy}, "globalSettings": effective_row,
             "sessionAccountPolicy": session_policy, "model": model,
             "installed": adapter.installed(), "dependenciesReady": adapter.availability()["available"],
             "accountSelection": adapter.managed_account_selection,

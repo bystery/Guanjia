@@ -7,7 +7,6 @@ from pathlib import Path
 
 from . import db, dispatch_contract, runs_store
 from .backend_runtime import same_path
-from .storage import now_iso
 
 _ID = re.compile(r"w-butler-[a-f0-9]{32}")
 
@@ -145,10 +144,3 @@ def pending_for_project(root: Path, cwd: Path, owner: str | None) -> list:
     with db.connect() as conn:
         rows = conn.execute("SELECT run_id FROM runs WHERE cwd=? ORDER BY created_at", (str(cwd.resolve()),)).fetchall()
     return pending_notifications(root, [row[0] for row in rows], owner)
-
-
-def append_steer(root: Path, run_id: str, entry: dict) -> dict:
-    payload = {**entry, "runId": run_id, "at": now_iso()}
-    with db.transaction() as conn:
-        runs_store.add_event(conn, run_id, "steer", payload)
-    return payload

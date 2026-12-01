@@ -15,17 +15,11 @@ from pathlib import Path
 from . import workbuddy_account, workbuddy_context, workbuddy_login, workbuddy_session
 from .dispatch_contract import NOT_SENT, QUOTA_EXHAUSTED, not_sent_refusal
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, model_config_fact
-from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, NODE, NO_WINDOW, ROOT, redact,
+from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, NODE, NO_WINDOW, redact,
                               attach_facts, cmdline_transport_error,
                               merge_attachments, timeout_logs, timeout_receipt, write_io_logs)
 from .install_paths import InstallPath, windows_product_path
 
-# 优先内置 Node 与显式配置，避免隐式依赖宿主安装的 Node 版本。
-_BUNDLED_NODE = ROOT.parent / "node" / ("node.exe" if os.name == "nt" else "node")
-WB_NODE = InstallPath("GUANJIA_WB_NODE",
-                      os.environ.get("GUANJIA_BUNDLED_NODE")
-                      or (str(_BUNDLED_NODE) if _BUNDLED_NODE.is_file() else NODE.default),
-                      commands=("node",))
 _WB_CLI_REL = "resources/app.asar.unpacked/cli/bin/codebuddy"
 WB_CLI = windows_product_path("GUANJIA_WB_CLI", "WorkBuddy", _WB_CLI_REL)
 WB_AI_CLI = windows_product_path("GUANJIA_WB_AI_CLI", "WorkBuddy AI", _WB_CLI_REL)
@@ -71,9 +65,8 @@ def dispatch_workbuddy_cli(prompt: str, cwd: Path, config_dir: Path, model: str,
     full_env = _credential_env()
     full_env.update(env)
 
-    node = WB_NODE.value()
     mode, permission_args = workbuddy_session.permission_arguments(access)
-    args = [node if Path(node).is_file() else NODE.require(), cli.require(),
+    args = [NODE.require(), cli.require(),
             "-p", prompt, *permission_args, "--output-format", "json", "--model", model]
     if effort != "product_default":
         args.extend(("--effort", effort))
@@ -432,8 +425,7 @@ def _managed_run(config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
                             requested_model=profile["model"])
     if denial := _context_denial(cli, region, profile, profile["accountEntry"]):
         return attach_facts(denial, requested_model=profile["model"])
-    node = WB_NODE.value()
-    command = [node if Path(node).is_file() else NODE.require(), cli.require()]
+    command = [NODE.require(), cli.require()]
     env = dict(_credential_env(), CODEBUDDY_FORCE_LITE_WB_BUNDLE="1", CODEBUDDY_IS_SANDBOX="1",
                CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS="1")
     receipt = workbuddy_session.run(command, env, prompt, cwd, run_dir, profile, timeout_s)
@@ -449,7 +441,6 @@ def _backend(name: str, region: str, account: str, config: str | None, cli: Inst
                    automatic_order=order, default_account=account,
                    account_defaults=(("configSrc", config),) if config else (), install_paths=(NODE, cli),
                    managed_run=partial(_managed_run, config, cli, backend=name, region=region), managed_account_selection=True,
-                   steer_supported=True,  # stream-json 双向 stdin：轮次中可注入 user 消息纠偏
                    stall_seconds=120, native_accounts_only=True,
                    quota=partial(workbuddy_account.quota, region),
                    browser_login=workbuddy_login.browser_login(region, cli),

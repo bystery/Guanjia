@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime" / "guanjia"))
 
-from butler_lib import catalog, db, managed_cli, runtime_config
+from butler_lib import db, managed_cli, runtime_config
 
 
 def _already_configured(conn) -> bool:
@@ -21,15 +21,10 @@ def _already_configured(conn) -> bool:
 
 
 def _onboarding() -> str:
-    with db.connect() as conn:
-        if _already_configured(conn):
-            return ""
-    if catalog.read_selection():
-        return ""
-    url = runtime_config.panel_url()
     with db.transaction() as conn:
         if _already_configured(conn):
             return ""
+        url = runtime_config.panel_url()
         db.write_kv(conn, "onboarding.offered", {"offered": True})
     return (
         "请先照常回答用户当前消息。回复末尾只附一次："

@@ -36,8 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ASSETS_ROOT = ROOT if (ROOT / "drivers").is_dir() else ROOT / "runtime" / "guanjia"
 DRIVERS_DIR = ASSETS_ROOT / "drivers"
 BRIDGES_DIR = ASSETS_ROOT / "bridges"
-NODE = InstallPath("GUANJIA_NODE", os.environ.get("GUANJIA_BUNDLED_NODE")
-                   or command_on_path("node") or "node",
+NODE = InstallPath("GUANJIA_NODE", command_on_path("node") or "node",
                    windows_install_candidates("nodejs", "node.exe"), ("node",))
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 _TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_-]{10,}[.=A-Za-z0-9_-]*")
@@ -159,7 +158,6 @@ class Backend:
     managed_efforts: tuple[str, ...] = ()
   # 运行中纠偏：原生通道存在才为 True（如 stream-json 双向 stdin 可
   # 中途注入 user 消息）。缺省 False=如实上报不支持，绝不以 stop→resume 冒充。
-    steer_supported: bool = False
     quota: Callable[[dict], dict] | None = None
     quota_model_scoped: bool = False
     browser_login: BrowserLogin | None = None

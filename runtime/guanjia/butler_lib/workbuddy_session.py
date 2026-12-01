@@ -91,40 +91,6 @@ def _cancel_terminal(subtype) -> bool:
     return isinstance(subtype, str) and subtype.strip().lower() in CANCEL_SUBTYPES
 
 
-def steer_message(seq: int, instruction: str, session_id: str | None) -> dict:
-    """纠偏注入帧：stream-json 双向协议里轮次中补发一条 user 消息（不 interrupt、
-    不新开 run——同一原生会话轮次继续）。"""
-    return {"type": "user", "message": {"role": "user", "content": instruction},
-            "parent_tool_use_id": None, "session_id": session_id or ""}
-
-
-def next_steer_request(run_dir: Path, last_seq: int) -> dict | None:
-    """读下一个在途纠偏请求（steer-request-<last+1>.json）；缺失/损坏/序号不符
-    → None（如实返回，不重放旧请求）。"""
-    path = run_dir / f"steer-request-{last_seq + 1}.json"
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if isinstance(value, dict) and value.get("seq") == last_seq + 1:
-        return value
-    return None
-
-
-def record_steer_forwarded(run_dir: Path, seq: int, native: str | None) -> dict:
-    """纠偏已注入原生 stdin 的回执：写 steer-receipt-<seq>.json 并追加
-    steer-journal.jsonl phase=forwarded 条目（与提交方共用同一账本）。"""
-    receipt = {"seq": seq, "forwarded": True, "nativeSessionId": native,
-               "injectedAs": "user_message", "runId": run_dir.name,
-               "forwardedAt": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())}
-    write_json(run_dir / f"steer-receipt-{seq}.json", receipt)
-    from . import managed_cli  # 局部导入避免模块加载环
-    managed_cli.append_steer(run_dir.parent, run_dir.name, {
-        "seq": seq, "steerId": f"steer-{seq}", "phase": "forwarded",
-        "nativeSessionId": native, "injectedAs": "user_message"})
-    return receipt
-
-
 def _read_frames(stream, frames) -> None:
     try:
         for line in stream:
@@ -239,7 +205,6 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     started = time.monotonic()
     last_report = 0
     seen_model = None
-    steer_seq = 0
     local_stop = None
     stream = _StreamReply()
     tool_used = False
@@ -251,7 +216,6 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             "cancelForwarded": cancel_at is not None, "cancelAcknowledged": bool(cancel_ack),
             "cancelResultSubtype": cancel_result_subtype,
             "projectPath": init.get("cwd"),
-            "steerCount": steer_seq,
             "updatedAt": time.time()})
 
     def send(message):
@@ -274,7 +238,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             pass
 
     def _drive_messages() -> None:
-        nonlocal init, result, native, active, seen_model, last_report, steer_seq, error
+        nonlocal init, result, native, active, seen_model, last_report, error
         nonlocal cancel_at, cancel_ack, cancel_ack_subtype, cancel_result_subtype, tool_used
   # None=完成驱动：只由 result 终态事件/进程退出/用户停止收尾，不设任务截止。
         while timeout_s is None or time.monotonic() - started < timeout_s:
@@ -283,13 +247,6 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                 cancel_at = now
                 send({"type": "control_request", "request_id": INTERRUPT_REQUEST_ID,
                       "request": {"subtype": "interrupt"}})
-            if active and not cancel_at:  # 轮次中原生纠偏注入
-                steer_req = next_steer_request(run_dir, steer_seq)
-                if steer_req and isinstance(steer_req.get("instruction"), str) \
-                        and steer_req["instruction"].strip():
-                    steer_seq = int(steer_req["seq"])
-                    send(steer_message(steer_seq, steer_req["instruction"], native))
-                    record_steer_forwarded(run_dir, steer_seq, native)
             if cancel_at and now - cancel_at > CANCEL_RESULT_TIMEOUT_S:
                 error = "E_NATIVE_CANCEL_UNVERIFIED"
                 break
@@ -421,7 +378,6 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                 "cancelAcknowledged": bool(cancel_ack),
                 "cancelAckSubtype": cancel_ack_subtype,
                 "cancelResultSubtype": cancel_result_subtype,
-                "steerCount": steer_seq,
                 "localStopEvidence": local_stop if cancel_at else None,
                 "managedCredentialFingerprint": fingerprint,
                 "error_code": (None if accepted else "E_CANCELLED" if cancelled else

@@ -90,10 +90,6 @@ def _credential_ok(backend: str, entry: dict) -> bool:
     return credential_ok(backend, entry)
 
 
-def _configured_models(backend: str) -> tuple:
-    return executor_policy.configured_models(executor_policy.read(backend))
-
-
 def _admission(backend, account_entry: dict, astate: dict, now: float) -> str | None:
     """Return None if eligible to take work, otherwise a concise denial string."""
     backend = _require_backend(backend)
@@ -105,6 +101,12 @@ def _admission(backend, account_entry: dict, astate: dict, now: float) -> str | 
     denial = session_access.denial(backend)
     if denial is not None:
         return f"该执行者已在管家面板全局关闭（{denial}）"
+    policy = executor_policy.read(backend)
+    policy_denial = executor_policy.denies(policy, policy.get("defaultModel"))
+    if policy_denial == "E_EXECUTOR_DISABLED":
+        return "执行者策略已停用"
+    if policy_denial == "E_MODEL_NOT_ALLOWED":
+        return "执行者策略没有允许的模型" if not policy.get("allowedModels") else "执行者策略禁止默认模型"
     try:
         if not get_backend(backend).installed():
             return "脚手架未安装"
@@ -114,7 +116,7 @@ def _admission(backend, account_entry: dict, astate: dict, now: float) -> str | 
         return "凭据缺失（未登录或隔离档案不存在）"
     if store.as_float(astate.get("skippedUntil")) > now:
         return f"账号处于 12 小时跳过中（{astate.get('skipReason') or '跳过'}）"
-    ordered = _configured_models(backend)
+    ordered = executor_policy.configured_models(policy)
     if ordered:
         skips = astate.get("modelSkippedUntil") or {}
         if not any(store.as_float(skips.get(contract.normalize_model_id(model))) <= now for model in ordered):
@@ -129,7 +131,8 @@ def tier1_refusal(backend, account_entry, astate, now=None) -> str | None:
 
 def _pool_availability(conn, *, now: float | None = None, backend_filter: str | None = None) -> dict:
     now = time.time() if now is None else now
-    enabled = serviceable = busy = denied = skipped = 0
+    enabled = serviceable = busy = denied = 0
+    refusals = set()
     busy_earliest = None
     backends = [backend_filter] if backend_filter else _cli_backends()
     for backend in backends:
@@ -140,9 +143,8 @@ def _pool_availability(conn, *, now: float | None = None, backend_filter: str | 
             enabled += 1
             astate = store.account_state(conn, backend, entry["account"])
             store.normalize_state(astate, now)
-            if _admission(backend, entry, astate, now) is not None:
-                if store.status_of(astate, now) == STATUS_SKIPPED_12H:
-                    skipped += 1
+            if refusal := _admission(backend, entry, astate, now):
+                refusals.add(refusal)
                 continue
             until = store.as_float(astate.get("busyUntil"))
             if until > now:
@@ -154,7 +156,7 @@ def _pool_availability(conn, *, now: float | None = None, backend_filter: str | 
         "enabled": enabled,
         "serviceable": serviceable,
         "busyAccounts": busy,
-        "skippedAccounts": skipped,
+        "refusals": sorted(refusals),
         "deniedAccounts": denied,
         "busyEarliest": busy_earliest,
     }
@@ -168,7 +170,7 @@ def _availability_reason(avail: dict) -> tuple[bool, str | None]:
             else "没有任何启用的 CLI 账号（请打开管家设置面板完成账号登录）"
         )
     if avail["serviceable"] == 0 and avail["busyEarliest"] is None:
-        return False, "启用的 CLI 账号全部处于 12 小时跳过/停用状态（可在面板重置账号）"
+        return False, "；".join(avail["refusals"])
     if avail["serviceable"] == 0:
         return False, f"全部 CLI 账号均在短喘息中，预计 {_format_epoch(avail['busyEarliest'])} 恢复"
     return True, None
@@ -592,6 +594,7 @@ def _snapshot(conn) -> dict:
                 "account": account,
                 "enabled": enabled,
                 "status": status,
+                "admissible": refusal is None,
                 "queueCount": queue_count,
                 "inFlight": in_flight,
                 "maxAccountInFlight": x,
@@ -675,15 +678,7 @@ def admit_in_transaction(conn, run_id: str, *, pinned_backend=None, pinned_accou
             }
     avail = _pool_availability(conn, now=now, backend_filter=pinned_b)
     if avail["serviceable"] == 0 and avail["busyEarliest"] is None:
-        detail = (
-            f"管家面板全局配置未启用任何执行者，请打开 {panel_url()} 勾选"
-            if avail["enabled"] == 0 and avail["deniedAccounts"]
-            else "没有任何启用的 CLI 账号"
-            if avail["enabled"] == 0
-            else "启用的账号全部处于 12 小时跳过/停用状态"
-            if avail["skippedAccounts"]
-            else "启用的账号全部停用或未完成登录（凭据缺失）"
-        )
+        _, detail = _availability_reason(avail)
         return {
             "accepted": False,
             "error_code": "E_QUEUE_ZERO_ACCOUNTS",

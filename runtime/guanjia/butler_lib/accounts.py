@@ -148,19 +148,17 @@ def format_time(moment: float | None) -> str | None:
     return datetime.fromtimestamp(moment).astimezone().isoformat(timespec="seconds") if moment else None
 
 
-def status_summary(backend: str, pool: list) -> list:
-    from . import dispatch_queue
-    canonical = backend
-    try:
-        rows = {(row.get("backend"), row.get("account")): row
-                for row in dispatch_queue.snapshot().get("rows", [])}
-    except (OSError, ValueError):
-        rows = {}
+def status_summary(backend: str, pool: list, *, queue_snapshot: dict | None = None) -> list:
+    if queue_snapshot is None:
+        from . import dispatch_queue
+
+        queue_snapshot = dispatch_queue.snapshot()
+    rows = {row["account"]: row for row in queue_snapshot["rows"] if row["backend"] == backend}
     now = time.time()
     out = []
     for entry in pool:
         name = str(entry["account"])
-        queue_row = rows.get((canonical, name)) or {}
+        queue_row = rows.get(name) or {}
         status = str(queue_row.get("status") or "ACTIVE")
         until = float(queue_row.get("untilMs") or 0) / 1000.0
         until_iso = format_time(until) if until > now else None

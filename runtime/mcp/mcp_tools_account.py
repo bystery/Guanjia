@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MCP tools: account, model selection, probe, and configuration panel."""
+"""MCP tools: account, model catalog, probe, and configuration panel."""
 from __future__ import annotations
 
 import os
@@ -34,7 +34,6 @@ _BROWSER_READY_POLL_SECONDS = 0.25
 PICKER_ACTION_NAMES = (
     "init",
     "models",
-    "select",
     "probe",
     "session-access",
     "account",
@@ -84,7 +83,6 @@ def _capability_block(backend: str) -> dict:
     cap = _upload_capability(backend) or {}
     return {
         "managedSession": adapter.managed_run is not None,
-        "steerSupported": bool(getattr(adapter, "steer_supported", False)),
         "replyOnlyExecutor": bool(adapter.reply_only),
         "attachments": (
             {
@@ -100,14 +98,16 @@ def _capability_block(backend: str) -> dict:
     }
 
 
-def _readiness_entry(key: str) -> dict:
+def _readiness_entry(key: str, queue_snapshot: dict) -> dict:
     denial = session_access.denial(key)
-    return {"id": key, **executor_readiness.backend_readiness(key, executor_readiness.backend_status(key), session_denial=denial)}
+    status = executor_readiness.backend_status(key, queue_snapshot=queue_snapshot)
+    return {"id": key, **executor_readiness.backend_readiness(key, status, session_denial=denial)}
 
 
 def _readiness_entries() -> list:
+    queue_snapshot = dispatch_queue.snapshot()
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return list(pool.map(_readiness_entry, sorted(REGISTRY)))
+        return list(pool.map(lambda key: _readiness_entry(key, queue_snapshot), sorted(REGISTRY)))
 
 
 def _save_session_access(args: dict) -> dict:
@@ -188,17 +188,6 @@ def _tool_models(args: dict) -> dict:
     return {**catalog.snapshot(backend, refresh=refresh, cache_only=cache_only), **_capability_block(backend)}
 
 
-def _tool_set_selection(args: dict) -> dict:
-    backend = _catalog_backend(args)
-    model = require(args, "model")
-    if not isinstance(model, str) or not model.strip():
-        raise _ToolError("E_BAD_MODEL", "必须提供原生模型 ID")
-    try:
-        return catalog.save_selection(backend, model)
-    except ValueError as exc:
-        raise _ToolError("E_MODEL_UNAVAILABLE", str(exc)) from exc
-
-
 def _executor_row(key: str) -> dict:
     adapter = get_backend(key)
     return {
@@ -215,21 +204,21 @@ def _executor_row(key: str) -> dict:
 def _picker_state(scope: str | None = None, backend: str | None = None) -> dict:
     keys = backend_scope()
     targets = keys if backend is None else backend_scope(backend)
+    queue_snapshot = dispatch_queue.snapshot()
     with ThreadPoolExecutor(max_workers=16) as pool:
-        readiness_futures = [pool.submit(_readiness_entry, key) for key in targets]
+        readiness_futures = [pool.submit(_readiness_entry, key, queue_snapshot) for key in targets]
         executor_futures = [pool.submit(_executor_row, key) for key in targets]
         readiness = [f.result() for f in readiness_futures]
         executors = [f.result() for f in executor_futures]
     state = {
         "readiness": readiness,
-        "selection": catalog.read_selection(),
         "backends": keys,
         **runtime_config.host_identity(),
         "executors": executors,
         "sessionScope": scope,
         "sessionAllowed": session_access.read_allowed(),
-        "textTools": {"list": "guanjia_models", "set": "guanjia_set_selection", "probe": "guanjia_probe"},
-        "queue": dispatch_queue.snapshot(),
+        "textTools": {"list": "guanjia_models", "probe": "guanjia_probe"},
+        "queue": queue_snapshot,
     }
     return state
 
@@ -324,7 +313,6 @@ def picker_actions(ctx: McpContext, scope: str | None) -> dict:
     return {
         "init": lambda values: _picker_state(scope, values.get("backend")),
         "models": lambda values: _picker_call(_tool_models, values),
-        "select": lambda values: _picker_call(_tool_set_selection, values),
         "settings": lambda values: _picker_settings(scope, values),
         "probe": lambda values: _picker_call(_tool_probe, values),
         "manual-path": lambda values: setup_probe.manual_paths(values.get("overrides", {})),

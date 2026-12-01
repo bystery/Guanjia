@@ -108,14 +108,15 @@ def configured_models(policy: dict) -> tuple[str, ...]:
     return (default,) if allowed is None and default else ()
 
 
-def denies(row: dict, model: str) -> str | None:
+def denies(row: dict, model: str | None = None) -> str | None:
     if row.get("enabled") is False:
         return "E_EXECUTOR_DISABLED"
     allow = row.get("allowedModels")
-    if allow is not None and (
-        not isinstance(allow, list)
-        or normalize_model_id(model) not in {normalize_model_id(m) for m in allow}
-    ):
+    if allow is None:
+        return None
+    if not isinstance(allow, list) or not allow:
+        return "E_MODEL_NOT_ALLOWED"
+    if model is not None and normalize_model_id(model) not in {normalize_model_id(m) for m in allow}:
         return "E_MODEL_NOT_ALLOWED"
     return None
 

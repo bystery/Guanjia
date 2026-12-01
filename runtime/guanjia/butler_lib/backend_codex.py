@@ -282,7 +282,6 @@ BACKENDS = {
         managed_run=_managed_run,
         managed_account_selection=True,
         managed_efforts=_EFFORTS,
-        steer_supported=True,
         native_accounts_only=True,
         catalog_policy=CatalogPolicy(offer_evidence="native_app_server"),
         quota=_quota,
