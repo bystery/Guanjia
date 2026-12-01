@@ -147,10 +147,8 @@ class Backend:
     required_paths: tuple[str, ...]
     default_model: str | None
     permission_mode: str
-    automatic_order: int | None = None
     default_account: str = "default"
     account_defaults: tuple[tuple[str, str], ...] = ()
-    quota_window_hours: float = 24
     stall_seconds: int = 180
     install_paths: tuple[InstallPath, ...] = ()
     managed_run: Run | None = None
@@ -159,7 +157,6 @@ class Backend:
   # 运行中纠偏：原生通道存在才为 True（如 stream-json 双向 stdin 可
   # 中途注入 user 消息）。缺省 False=如实上报不支持，绝不以 stop→resume 冒充。
     quota: Callable[[dict], dict] | None = None
-    quota_model_scoped: bool = False
     browser_login: BrowserLogin | None = None
     native_accounts_only: bool = False
     browser_login_choices: tuple[tuple[str, str, BrowserLogin], ...] = ()
@@ -284,13 +281,14 @@ def cmdline_transport_error(args) -> dict | None:
     非 Windows 或长度安全返回 None。优先改用支持 stdin/文件输入的执行者。"""
     if os.name != "nt":
         return None
-    approx = sum(len(str(a)) for a in args) + len(args) * 3 + 16
-    if approx <= WIN_CMDLINE_LIMIT:
+    command_line = subprocess.list2cmdline(args)
+    length = len(command_line.encode("utf-16-le", errors="surrogatepass")) // 2 + 1
+    if length <= WIN_CMDLINE_LIMIT:
         return None
     return {"accepted": False, "dispatchState": NOT_SENT,
             "error_code": "E_PROMPT_TRANSPORT_LIMIT",
-            "error": (f"Prompt 经命令行 -p 传递超出 Windows 命令行上限（约 {approx} > "
-                      f"{WIN_CMDLINE_LIMIT} 字符）；未发送、未裁剪。请改用支持 stdin/文件输入的"
+            "error": (f"Prompt 经命令行 -p 传递超出 Windows 命令行上限（{length} > "
+                      f"{WIN_CMDLINE_LIMIT} 个 UTF-16 代码单元，含终止符）；未发送、未裁剪。请改用支持 stdin/文件输入的"
                       "执行者，或在本轮目标中精简后重试。")}
 
 def merge_attachments(prompt: str, attachments) -> tuple[str, dict | None]:

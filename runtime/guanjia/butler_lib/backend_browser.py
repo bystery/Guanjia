@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import traceback
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -134,7 +135,7 @@ def _classify(exc: Exception) -> str:
 
 def _write_diag(evidence: EvidenceStore, stage: str, exc: Exception) -> str:
     """Append the FULL sanitized cause to diagnostics.log; return its path."""
-    evidence.log("stage=%s error=%s: %s" % (stage, type(exc).__name__, exc))
+    evidence.log(f"stage={stage}\n{''.join(traceback.format_exception(exc)).rstrip()}")
     return str(evidence.path("diagnostics.log"))
 
 
@@ -681,7 +682,7 @@ def recover_run(run_dir: Path, *, timeout_s=None, reconcile=False) -> DispatchRe
     if "backend" not in receipt and site:
         receipt["backend"] = site + "_web"
   # The recovered outcome lands atomically in SQLite — never write divergent JSON terminals.
-    _settle_recovered(run_dir, receipt, evidence)
+    _settle_recovered(run_dir, receipt)
     return receipt
 
 
@@ -755,35 +756,24 @@ def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
         _cleanup_temp_tab(port, tab_info, final_status, journal_path, evidence)
 
 
-def _settle_recovered(run_dir: Path, receipt: DispatchReceipt, evidence: EvidenceStore) -> None:
+def _settle_recovered(run_dir: Path, receipt: DispatchReceipt) -> None:
     """Atomic settlement in SQLite after recovery."""
+    from .run_results import derive_public_result
     run_id = run_dir.name
     row = runs_store.get(run_id)
     if row is None:
         return
     chain = runs_store.result_of(row) or {}
     order = runs_store.order_of(row) or chain.get("order") or {"runId": run_id}
-    public = None
-    try:
-        from .run_results import derive_public_result
-        public = derive_public_result(receipt, chain, order)
-    except Exception as exc:
-        evidence.log("derive_public_result unavailable (%s: %s); chain mirrors recovered receipt"
-                     % (type(exc).__name__, exc))
+    # The previous accepted flag described the old observation. Keep its artifact evidence.
+    chain.pop("accepted", None)
+    public = derive_public_result(receipt, chain, order)
     updated = {**chain, "schema": chain.get("schema") or "butler-entry-execution/1",
                "runId": run_id, "receipt": receipt,
                "reply": receipt.get("reply", chain.get("reply")),
                "native_session_id": receipt.get("native_session_id") or chain.get("native_session_id"),
-               "recovered": True, "order": order}
-    if isinstance(public, dict):
-        updated["accepted"] = bool(public.get("accepted"))
-        updated["publicResult"] = public
-        if public.get("status"):
-            updated["status"] = public["status"]
-        updated.pop("publicResultPending", None)
-    else:
-        updated["accepted"] = bool(receipt.get("accepted"))
-        updated["publicResultPending"] = True
+               "recovered": True, "order": order, "accepted": public["accepted"],
+               "publicResult": public, "status": public["status"]}
     updated["error"] = None if updated["accepted"] else (receipt.get("error_code") or chain.get("error"))
     updated["one_line_report"] = ("网页恢复对账：dispatchState=%s（重连原标签页核实，未重发）"
                                   % receipt.get("dispatchState"))

@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from . import acceptance, orders, parent_chain, runs_store
+from . import acceptance, orders, parent_chain, run_results, runs_store
 from . import dispatch_contract as contract
 from .dispatch_runner import orchestrate_order
 from .storage import now_iso
@@ -43,7 +43,6 @@ def execute(order: dict, timeout_s: int | None = None) -> dict:
     before = acceptance.snapshot_expected(order)
     started = time.time()
     receipt = orchestrate_order(order, run_dir, prompt, timeout_s=timeout_s)
-    state = contract.dispatch_state(receipt)
     declared = acceptance.has_declared_acceptance(order)
     if declared:
         acc = acceptance.accept_order(order, run_dir, before, receipt=receipt)
@@ -55,7 +54,10 @@ def execute(order: dict, timeout_s: int | None = None) -> dict:
     else:
         acc = {"pass": False, "submitted": False, "artifacts": [], "pass_basis": "not_accepted"}
 
-    accepted = bool(acc["pass"]) and state in (contract.COMPLETED, contract.UNKNOWN)
+    view = run_results.derive_public_result(
+        receipt, {"acceptance": acc, "reply": receipt.get("reply"), "accepted": acc["pass"]}, order
+    )
+    accepted, state = view["accepted"], view["dispatchState"]
     uncertain = contract.delivery_uncertain(receipt)
     error = None
     if not accepted:

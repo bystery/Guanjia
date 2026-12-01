@@ -144,6 +144,10 @@ def _workflow_cwd_guard(ctx: McpContext, cwd_raw: str) -> tuple[list, dict | Non
     return roots, None
 
 
+def _check_task_access(task: dict) -> None:
+    check_session_access(task.get("backend") or task.get("pinnedBackend"))
+
+
 def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     """提交多任务工作流（落盘 plan、启动 detached workflow_runner 并返回 workflowId）。"""
     plan = args.get("plan")
@@ -191,7 +195,7 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     dep_warnings = workflow_dependency_warnings(plan)
     scope = ctx.session_scope(args)
     for task in plan["tasks"]:
-        check_session_access(task.get("backend") or task.get("pinnedBackend"))
+        _check_task_access(task)
     plan.pop("sessionScope", None)
     plan.pop("ownerSessionId", None)
     plan["sessionScope"] = scope or ctx.connection_scope
@@ -327,15 +331,14 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
         if not isinstance(task, dict):
             return {"accepted": False, "error": "E_BACKEND_ARCHIVED_OR_UNKNOWN",
                     "detail": "plan.tasks 条目必须是 object", "isError": True}
-        raw_backend = task.get("backend")
-        if isinstance(raw_backend, str) and raw_backend.strip() \
-                and backend_name(raw_backend) is None:
+        raw_backend = task.get("backend") or task.get("pinnedBackend")
+        if raw_backend is not None and backend_name(raw_backend) is None:
           # 显式 backend 不在当前支持列表：历史计划照旧如实拒绝（不猜测改派）。
           # 无 backend 的队列任务合法，续跑出槽时由队列分配执行者。
             return {"accepted": False, "error": "E_BACKEND_ARCHIVED_OR_UNKNOWN",
                     "detail": "task[%s] 的执行者不在当前支持列表: %s"
                               % (task.get("id"), raw_backend), "isError": True}
-        check_session_access(task.get("backend"))
+        _check_task_access(task)
   # 索引里的 summaryFile 不作写入路径——索引可被允许根内
   # 的会话篡改，照写等于任意路径建目录+覆写文件。summary 一律落在 stateDir 之下
   # （write_summary 本就只写这一个文件），索引字段仅作展示回显。

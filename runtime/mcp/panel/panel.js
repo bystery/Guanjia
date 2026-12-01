@@ -85,7 +85,7 @@
     function request(method, params, timeout = 25000) {
       const id = ++nextId;
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => { pending.delete(id); reject(new Error("宿主响应超时")); }, timeout);
+        const timer = timeout === null ? null : setTimeout(() => { pending.delete(id); reject(new Error("宿主响应超时")); }, timeout);
         pending.set(id, message => { clearTimeout(timer); if (message.error) reject(new Error(message.error.message || "宿主请求失败")); else resolve(message.result); });
         window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
       });
@@ -96,10 +96,12 @@
     }
     let embeddedKey = "";
     async function call(action, name, args = {}) {
+      // 探测按账号分批执行，各次探测由后端负责超时。
+      const timeout = action === "init" || action === "models" ? null : action === "login" ? 8000 : 25000;
       if (isLocal) {
         if (!localKey) throw new Error("面板链接不完整。" + reopenHint);
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), action === "models" ? 45000 : (action === "init" || action === "login") ? 8000 : 25000);
+        const timer = timeout === null ? null : setTimeout(() => controller.abort(), timeout);
         try {
           const response = await fetch("/api", {
             method: "POST",
@@ -114,7 +116,7 @@
       const result = await request("tools/call", name && !(embeddedKey && action === "settings")
         ? { name, arguments: args }
         : { name: "guanjia_picker_action", arguments: { key: embeddedKey, action, args } },
-        action === "models" ? 45000 : args.operation === "copy-link" ? 8000 : undefined);
+        args.operation === "copy-link" ? 8000 : timeout);
       const data = payload(result);
       if (result.isError) throw new Error(data.detail || data.error || "面板请求失败");
       return data;

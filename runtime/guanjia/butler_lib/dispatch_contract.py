@@ -113,12 +113,6 @@ WATCHDOG_TIMEOUT_CODES = frozenset({
     "E_WATCHDOG_IDLE_TIMEOUT", "E_WATCHDOG_MAX_TIMEOUT",
     "E_RUNNER_IDLE_TIMEOUT", "E_RUNNER_TIMEOUT",
 })
-# 原生会话身份未核实错误码集合（不再只认单个字面量）。
-NATIVE_UNVERIFIED_CODES = frozenset({
-    "E_NATIVE_RESULT_UNVERIFIED", "E_NATIVE_IDENTITY_UNVERIFIED",
-    "E_NATIVE_SESSION_MISMATCH",
-})
-
 
 def not_sent_refusal(code: str, **extra) -> DispatchReceipt:
     """前置拒绝的标准回执：未发出、无执行、原因在 error_code。各 backend 预检

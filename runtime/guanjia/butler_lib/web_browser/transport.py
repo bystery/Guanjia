@@ -1,4 +1,4 @@
-"""Loopback CDP transport using the Node runtime shipped with the plugin."""
+"""Loopback CDP transport using the configured Node runtime."""
 
 import asyncio
 import json
@@ -80,6 +80,13 @@ def close_tab(port: int, target_id: str) -> None:
 class _NodeSocket:
     def __init__(self, process):
         self._process = process
+        self.stderr_tail = bytearray()
+        self._stderr_reader = asyncio.create_task(self._drain_stderr())
+
+    async def _drain_stderr(self):
+        while chunk := await self._process.stderr.read(4096):
+            self.stderr_tail.extend(chunk)
+            del self.stderr_tail[:-8192]
 
     async def send(self, message):
         self._process.stdin.write(message.encode("utf-8") + b"\n")
@@ -100,7 +107,10 @@ class _NodeSocket:
                 self._process.kill()
             except ProcessLookupError:
                 pass
-        await self._process.communicate()
+        # The session has stopped its stdout reader. Keep the existing stderr reader
+        # as the sole consumer while we drain stdout and wait for the bridge to exit.
+        await asyncio.gather(self._process.stdout.read(), self._stderr_reader)
+        await self._process.wait()
 
 
 async def _connect(ws_url: str, *, max_size: int, node: str):
@@ -109,32 +119,17 @@ async def _connect(ws_url: str, *, max_size: int, node: str):
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, limit=2 * max_size + 16, creationflags=NO_WINDOW,
     )
-    stderr_chunks: list[bytes] = []
-
-    async def _drain_stderr():
-        if proc.stderr is None:
-            return
-        while True:
-            chunk = await proc.stderr.read(4096)
-            if not chunk:
-                break
-            stderr_chunks.append(chunk)
-            if sum(len(c) for c in stderr_chunks) > 8192:
-                stderr_chunks.pop(0)
-
-    drain_task = asyncio.create_task(_drain_stderr())
     socket = _NodeSocket(proc)
     try:
         if await proc.stdout.readline() == b"ready\n":
             return socket
-        await asyncio.sleep(0.05)
-        err_detail = b"".join(stderr_chunks).decode("utf-8", "replace").strip()
-        raise SessionClosed(f"local CDP WebSocket could not be opened: {err_detail}" if err_detail
-                            else "local CDP WebSocket could not be opened")
     except (Exception, asyncio.CancelledError):
-        drain_task.cancel()
         await socket.close()
         raise
+    await socket.close()
+    detail = socket.stderr_tail.decode("utf-8", "replace").strip()
+    raise SessionClosed(f"local CDP WebSocket could not be opened: {detail}" if detail
+                        else "local CDP WebSocket could not be opened")
 
 
 class BrowserTab(CdpSession):

@@ -1,11 +1,8 @@
 """Read run results, late completions, and derive the canonical public result view."""
 from __future__ import annotations
 
-from pathlib import Path
+from . import dispatch_contract
 
-from . import dispatch_contract, runs_store
-
-_EXEC_STATES = ("completed", "failed", "unknown", "not_sent", "cancelled")
 _ARTIFACT_STATES = ("passed", "failed", "skipped")
 _CONFIG_STATES = ("match", "mismatch", "unverified")
 _OK_FACT_STATES = frozenset({"completed", "passed", "match"})
@@ -51,35 +48,36 @@ def _prune_success_details(facts: dict) -> dict:
 
 
 def _receipt_facts(receipt: dict, chain: dict, order: dict | None) -> dict:
+    if dispatch_contract.site_terminal_failure(receipt):
+        execution = dispatch_contract.FAILED
+    elif not receipt and chain and not chain.get("needs_review"):
+        execution = dispatch_contract.NOT_SENT
+    else:
+        execution = dispatch_contract.dispatch_state(receipt)
+
+    artifact_status = _artifact_from_chain(chain)
+    artifact = {"status": artifact_status, "detail": ""}
     raw = receipt.get("facts")
     if isinstance(raw, dict):
-        execution = raw.get("execution") if isinstance(raw.get("execution"), dict) else {}
-        artifact = raw.get("artifact") if isinstance(raw.get("artifact"), dict) else {}
-        config = raw.get("config") if isinstance(raw.get("config"), dict) else {}
-        exec_status = execution.get("status")
-        if exec_status not in _EXEC_STATES:
-            exec_status = dispatch_contract.dispatch_state(receipt)
-        art_status = artifact.get("status")
-        if art_status not in _ARTIFACT_STATES:
-            art_status = _artifact_from_chain(chain)
-        cfg_status = config.get("status")
-        if cfg_status not in _CONFIG_STATES:
-            cfg_status = "unverified"
-        return _prune_success_details({
-            "execution": {"status": exec_status, "detail": str(execution.get("detail") or "")},
-            "artifact": {"status": art_status, "detail": str(artifact.get("detail") or "")},
-            "config": {"status": cfg_status, "detail": str(config.get("detail") or "")},
-        })
-    execution = (
-        "failed"
-        if dispatch_contract.site_terminal_failure(receipt)
-        else dispatch_contract.dispatch_state(receipt)
-    )
-    cfg = _config_fact(receipt, order)
+        native_artifact = raw.get("artifact")
+        if artifact_status == "skipped" and isinstance(native_artifact, dict):
+            if native_artifact.get("status") in _ARTIFACT_STATES:
+                artifact = {"status": native_artifact["status"], "detail": str(native_artifact.get("detail") or "")}
+        native_config = raw.get("config")
+        config = (
+            {"status": native_config["status"], "detail": str(native_config.get("detail") or "")}
+            if isinstance(native_config, dict) and native_config.get("status") in _CONFIG_STATES
+            else {"status": "unverified", "detail": ""}
+        )
+        native_execution = raw.get("execution")
+        detail = native_execution.get("detail") if isinstance(native_execution, dict) else None
+    else:
+        config = _config_fact(receipt, order)
+        detail = None
     return _prune_success_details({
-        "execution": {"status": execution, "detail": str(receipt.get("error") or "")},
-        "artifact": {"status": _artifact_from_chain(chain), "detail": ""},
-        "config": cfg,
+        "execution": {"status": execution, "detail": str(detail or receipt.get("error") or "")},
+        "artifact": artifact,
+        "config": config,
     })
 
 
@@ -109,27 +107,19 @@ def derive_public_result(receipt, chain, order=None) -> dict:
     facts = _receipt_facts(receipt, chain, order)
     execution = facts["execution"]["status"]
     artifact = facts["artifact"]["status"]
-    if execution in (dispatch_contract.COMPLETED, dispatch_contract.UNKNOWN):
-        if artifact == "passed":
-            accepted = True
-        elif artifact == "failed":
-            accepted = False
-        else:
-            accepted = execution == dispatch_contract.COMPLETED
-    else:
-        accepted = False
+    accepted = (
+        execution in (dispatch_contract.COMPLETED, dispatch_contract.UNKNOWN) and artifact == "passed"
+        or execution == dispatch_contract.COMPLETED and artifact == "skipped"
+        and chain.get("accepted", receipt.get("accepted")) is not False
+    )
     if accepted:
         status = dispatch_contract.COMPLETED
-    elif execution == dispatch_contract.NOT_SENT:
-        status = dispatch_contract.NOT_SENT
-    elif execution == dispatch_contract.CANCELLED:
-        status = dispatch_contract.CANCELLED
-    elif execution == dispatch_contract.UNKNOWN:
-        status = dispatch_contract.UNKNOWN
+    elif execution == dispatch_contract.COMPLETED:
+        status = dispatch_contract.FAILED
     else:
-        status = "failed"
-    reply = receipt.get("reply") or chain.get("reply") or ""
-    reply = reply if isinstance(reply, str) else ""
+        status = execution
+    reply = next((value for value in (receipt.get("reply"), chain.get("reply"))
+                  if isinstance(value, str) and value.strip()), "")
     details = _artifact_details(chain, receipt)
     managed = bool((order or {}).get("managedSession"))
     return {

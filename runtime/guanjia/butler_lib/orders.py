@@ -52,6 +52,10 @@ def norm_expected_artifacts(exp) -> list:
     return out
 
 
+def new_run_id() -> str:
+    return "w-butler-" + uuid.uuid4().hex
+
+
 def build_order(
     route_id: str | None,
     goal: str,
@@ -61,10 +65,13 @@ def build_order(
     *,
     mode: str | None = None,
     include_none_backend: bool = False,
+    run_id: str | None = None,
 ) -> dict:
     from . import dispatch_contract as contract
 
-    rid = "w-butler-" + uuid.uuid4().hex
+    rid = new_run_id() if run_id is None else run_id
+    if not parent_chain.RUN_ID_RE.fullmatch(rid):
+        raise ValueError(f"E_BAD_RUN_ID: {rid!r}")
     resolved_dir = Path(task_dir).resolve()
     root = runs_root()
     order: dict = {

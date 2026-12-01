@@ -14,7 +14,7 @@ from .dispatch_contract import (NOT_SENT, DispatchReceipt,
                                 ExecutionProfile,
                                 derive_facts, merge_config_facts, model_config_fact,
                                 normalize_model_id, not_sent_refusal)
-from .backend_runtime import (Backend, ModelDiscovery, NO_WINDOW,
+from .backend_runtime import (Backend, CatalogPolicy, ModelDiscovery, NO_WINDOW,
                               merge_attachments, native_path, parse_json_object, redact, same_path,
                               cmdline_transport_error, timeout_logs, timeout_receipt, write_io_logs)
 from .antigravity_network import AGY_EXE
@@ -196,10 +196,11 @@ def _models(pool: list) -> tuple:
         for model in models:
             base, effort = antigravity_acp.split_model(model["id"])
             name = re.sub(r"\s+\(" + effort + r"\)$", "", model["name"], flags=re.I) if effort else model["name"]
-            row = rows.setdefault(base, {"id": base, "name": name, "offers": []})
+            row = rows.setdefault(base, {"id": base, "name": name, "selectable": True, "offers": []})
             offer = next((offer for offer in row["offers"] if offer["account"] == entry["account"]), None)
             if offer is None:
-                offer = {"account": entry["account"], "creditMultiplier": None, "evidence": "cli", "efforts": []}
+                offer = {"account": entry["account"], "creditMultiplier": None,
+                         "evidence": "cli", "selectable": True, "efforts": []}
                 row["offers"].append(offer)
             if effort and effort not in offer["efforts"]:
                 offer["efforts"].append(effort)
@@ -303,12 +304,13 @@ BACKENDS = {
                                permission_options=(("full", "--dangerously-skip-permissions"),
                                                    ("accept-edits", "--mode accept-edits")),
                                display_name="Antigravity", aliases=(r"antigravity", r"(?-i:\bAG\b)"),
-                               automatic_order=40, quota_window_hours=5, install_paths=(AGY_EXE,),
+                               install_paths=(AGY_EXE,),
                                stall_seconds=300,
                                managed_run=_managed_run, quota=antigravity_quota.quota,
                                managed_account_selection=True, native_accounts_only=True,
                                managed_efforts=antigravity_acp.EFFORTS,
                                model_selection=antigravity_acp.split_model,
+                               catalog_policy=CatalogPolicy(cache_tag="models-v3"),
                                browser_login=antigravity_profile.browser_login(AGY_EXE, _agy_env),
                                temp_log_prefixes=("antigravity-cli",)),
 }

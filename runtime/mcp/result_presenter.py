@@ -10,7 +10,6 @@ from pathlib import Path
 from butler_lib import readiness as executor_readiness
 
 from butler_lib import (
-    dispatch_contract,
     managed_cli,
     observation,
     parent_chain,
@@ -19,9 +18,6 @@ from butler_lib import (
 )
 from butler_lib import runs_store
 from butler_lib.backends import REGISTRY, backend_name
-from butler_lib.dispatch_contract import (
-    NATIVE_UNVERIFIED_CODES as _NATIVE_UNVERIFIED_CODES,
-)
 
 from butler_lib.storage import NATIVE_REPLY_FILENAME, read_native_reply
 
@@ -50,6 +46,7 @@ _FAILURE_ACTIONS = {
     "E_SITE_BUSY": ("页面阻挡：站点正在生成", "等待当前生成结束后重试"),
     "E_SESSION_SETUP_TIMEOUT": ("执行者会话建立超时（未开始执行）", "稍后重试；并发大量派工时请降低并发或分批派工"),
     "E_BROWSER_BLOCKED": ("页面阻挡：未登录/弹窗/验证/页面未就绪", "在该浏览器登录对应站点或处理弹窗后重试"),
+    "E_ACCEPTANCE_FAILED": ("执行已完成，验收未通过", "核对验收错误与现有产物，修正未通过的检查项"),
     "E_SITE_FAILED": ("站点明确报告本轮失败（终态，不会继续执行）", "重试一次；若持续失败请查看 run 目录日志或改用其他执行者"),
     "E_DELIVERY_UNCERTAIN": ("已确认发送，但结果未被本地观察证实（远端未取消）", "继续查询同一 runId 只读补证；不要重新派工"),
     "E_EVIDENCE_INTEGRITY": ("回复证据校验失败（内容与回执不符）", "重试一次；若持续出现请反馈 run 目录日志"),
@@ -102,97 +99,6 @@ def _partial_reply_fields(run_dir: Path) -> dict:
     return out
 
 
-def _effective_reply(native: dict, chain: dict) -> str:
-    for holder in (native, chain):
-        reply = holder.get("reply") if isinstance(holder, dict) else None
-        if isinstance(reply, str) and reply.strip():
-            return reply
-    return ""
-
-
-def _native_unverified_produced(native: dict, completion: dict, runner_state: str | None) -> bool:
-    if not isinstance(native, dict) or not isinstance(completion, dict):
-        return False
-    if completion.get("needs_review") or completion.get("error") in ("E_RUNNER_EXCEPTION", "E_RUNNER_BAD_CHAIN"):
-        return False
-    if runner_state is not None and runner_state != "finished":
-        return False
-    if runner_state is None and not completion:
-        return False
-    if dispatch_contract.dispatch_state(native) != dispatch_contract.UNKNOWN:
-        return False
-    codes = {
-        native.get("error_code"),
-        completion.get("error"),
-        (completion.get("receipt") or {}).get("error_code")
-        if isinstance(completion.get("receipt"), dict)
-        else None,
-    }
-    if not any(code in _NATIVE_UNVERIFIED_CODES for code in codes):
-        return False
-    reply = native.get("reply") or completion.get("reply")
-    if not isinstance(reply, str) or not reply.strip():
-        return False
-    integrity = native.get("replyIntegrity") or completion.get("replyIntegrity")
-    if not (
-        native.get("replyComplete") is True
-        or completion.get("replyComplete") is True
-        or (completion.get("receipt") or {}).get("replyComplete") is True
-        or integrity == "complete"
-    ):
-        return False
-    acceptance = completion.get("acceptance") or native.get("acceptance")
-    if isinstance(acceptance, dict):
-        basis = acceptance.get("pass_basis")
-        if (basis in ("criteria_verified", "artifact_scan") or acceptance.get("checks")) and acceptance.get("pass") is not True:
-            return False
-    verification = native.get("verification") or (completion.get("receipt") or {}).get("verification")
-    return (
-        native.get("projectVerified") is True
-        or (completion.get("receipt") or {}).get("projectVerified") is True
-        or (isinstance(verification, dict) and verification.get("project") == "match")
-    )
-
-
-def _public_view(receipt: dict | None, chain: dict | None, order: dict | None) -> dict:
-    return run_results.derive_public_result(receipt or {}, chain or {}, order)
-
-
-def _public_facts(receipt: dict | None, chain: dict | None, order: dict | None) -> dict:
-    view = _public_view(receipt, chain, order)
-    return {k: view[k] for k in ("facts", "configCompliant") if k in view}
-
-
-def _result_status(native: dict, completion: dict, *, awaiting_chain: bool, runner_state: str | None) -> str:
-    if _native_unverified_produced(native, completion, runner_state):
-        return "awaiting_acceptance"
-    dispatch_state = dispatch_contract.dispatch_state(native) if native else None
-    if (
-        (dispatch_state == dispatch_contract.UNKNOWN and not dispatch_contract.site_terminal_failure(native))
-        or completion.get("needs_review")
-        or completion.get("error") in ("E_RUNNER_EXCEPTION", "E_RUNNER_BAD_CHAIN")
-        or runner_state == "observation_unknown"
-    ):
-        return "observation_unknown"
-    if awaiting_chain:
-        return "awaiting_acceptance"
-    if dispatch_state == dispatch_contract.CANCELLED:
-        return "cancelled"
-    if native:
-        view = _public_view(native, completion, None)
-        if view is not None:
-            status = view.get("status")
-            if status == dispatch_contract.COMPLETED:
-                return "ok"
-            if status == dispatch_contract.UNKNOWN:
-                return "observation_unknown"
-            if status in ("failed", dispatch_contract.NOT_SENT, dispatch_contract.CANCELLED):
-                return "cancelled" if status == dispatch_contract.CANCELLED else "failed"
-    if completion.get("accepted") is False or native.get("accepted") is False:
-        return "failed"
-    return "ok"
-
-
 def _failure_view(code, native_error) -> tuple[str, str]:
     code = str(code or "")
     if code in _FAILURE_ACTIONS:
@@ -209,7 +115,7 @@ def _failure_view(code, native_error) -> tuple[str, str]:
     return (reason, "重试一次；若仍失败，切换其他已授权执行者重派")
 
 
-def _headline(status: str, summary: dict, chain: dict | None, obs: dict | None = None, unverified: dict | None = None) -> str:
+def _headline(status: str, summary: dict, chain: dict | None, obs: dict | None = None) -> str:
     backend = summary.get("backend") or "执行者"
     report = (chain or {}).get("one_line_report")
     if status == "ok":
@@ -226,10 +132,6 @@ def _headline(status: str, summary: dict, chain: dict | None, obs: dict | None =
                 text += "；已有产物落盘，可直接验收或补跑缺失部分"
             return text + "。继续查询同一 runId 核实，不要重新派工。"
         return f"{backend} 的执行终态未确认（任务可能仍在执行）：继续查询同一 runId，不要重新派工。"
-    if status == "awaiting_acceptance":
-        if unverified and unverified.get("nativeUnverified"):
-            return f"{backend} 产物已验收、回复完整，但原生执行身份未核实（执行状态未确认）：不要重派，继续查询同一 runId 核对。"
-        return f"{backend} 已执行，等待产物验收。"
     if status == "failed":
         reason, action = _failure_view(summary.get("error"), (chain or {}).get("error"))
         return f"{backend} 未完成：{reason}。下一步：{action}"
@@ -278,7 +180,6 @@ def result_for_run(
     scope = ctx.session_scope(args)
     receipt = runs_store.decode(row["receipt_json"])
     chain = runs_store.result_of(row)
-    awaiting_chain = False
     runner_state = row["state"]
     if chain is None:
         obs = observation.snapshot(row)
@@ -313,22 +214,15 @@ def result_for_run(
             owner_mismatch,
         )
     else:
-        completion = chain or {}
-        native = receipt or completion.get("receipt") or {}
-        dispatch_state = dispatch_contract.dispatch_state(native) if native else None
+        completion = chain
+        native = receipt or {}
         error = completion.get("error")
-        native_unverified = _native_unverified_produced(native, completion, runner_state)
-        status = _result_status(native, completion, awaiting_chain=awaiting_chain, runner_state=runner_state)
+        view = run_results.derive_public_result(native, completion, order)
+        state = view["status"]
+        status = {"completed": "ok", "unknown": "observation_unknown", "not_sent": "failed"}.get(state, state)
         dialogs = native.get("dialogHandling")
-        view = _public_view(native, completion, order)
-        if view is not None:
-            pub = {k: view[k] for k in ("facts", "configCompliant") if k in view}
-            accepted = view.get("accepted")
-        else:
-            pub = _public_facts(native, completion, order)
-            accepted = native.get("accepted")
-        artifact_status = ((pub.get("facts") or {}).get("artifact") or {}).get("status")
-        verified = {"passed": True, "failed": False}.get(artifact_status) if view is not None else dispatch_contract.verification_status(completion)
+        artifact_status = view["facts"]["artifact"]["status"]
+        verified = {"passed": True, "failed": False}.get(artifact_status)
         out = _with_owner(
             {
                 "runId": run_id,
@@ -336,12 +230,12 @@ def result_for_run(
                 "status": status,
                 "summary": {
                     "ok": native.get("ok"),
-                    "accepted": accepted,
-                    "error": None if status == "ok" else (native.get("error_code") or error or native.get("error")),
+                    "accepted": view["accepted"],
+                    "error": None if view["accepted"] else (error or native.get("error_code") or native.get("error")),
                     "elapsed_ms": native.get("elapsed_ms"),
                     "backend": native.get("backend") or order.get("backend"),
                     "dialog_handling_steps": len(dialogs) if isinstance(dialogs, list) else None,
-                    "dispatchState": dispatch_state,
+                    "dispatchState": view["dispatchState"] if native else None,
                     "verified": verified,
                 },
                 "receipt": receipt,
@@ -350,14 +244,14 @@ def result_for_run(
             order,
             owner_mismatch,
         )
-        out.update(pub)
-        reply = _effective_reply(native, completion)
+        out.update(facts=view["facts"], configCompliant=view["configCompliant"])
+        reply = view["reply"]
         out["reply"] = reply
         if reply:
             reply_file = _resolve_reply_file(run_dir, reply)
             if reply_file:
                 out["replyFile"] = reply_file
-        out["artifacts"] = (view.get("artifacts") or []) if view is not None else []
+        out["artifacts"] = view["artifacts"]
         uncertain = bool(native.get("deliveryUncertain") or completion.get("deliveryUncertain"))
         if uncertain:
             out["deliveryUncertain"] = True
@@ -366,17 +260,9 @@ def result_for_run(
                 out["warnings"] = warnings
         if status == "failed":
             out["reason"], _ = _failure_view(out["summary"].get("error"), error)
-        unverified = (
-            {"nativeUnverified": True, "executionUnverified": True}
-            if status == "awaiting_acceptance" and native_unverified
-            else None
-        )
-        if unverified:
-            out.update(unverified)
-            out["userAction"] = "产物已验收、回复完整，但原生执行身份未核实；继续查询同一 runId 核对，不要重派。"
-        out["headline"] = _headline(status, out["summary"], completion, None, unverified=unverified)
+        out["headline"] = _headline(status, out["summary"], completion)
         uncertainty = native.get("deliveryUncertainty") or completion.get("deliveryUncertainty")
-        if uncertain and isinstance(uncertainty, dict) and uncertainty.get("matchedPattern"):
+        if uncertain and not view["accepted"] and isinstance(uncertainty, dict) and uncertainty.get("matchedPattern"):
             out["headline"] = (
                 "疑似配额假完成：回复疑似配额/订阅提示而非任务产出，不要当成功验收；"
                 "核对同一轮的完整回复与实际交付结果"
@@ -465,6 +351,17 @@ def slim_result(payload: dict) -> dict:
             "status": status or "failed",
             "error": payload.get("headline") or payload.get("error") or "执行失败，请重试",
         }
+        summary = payload.get("summary") or {}
+        if summary.get("error"):
+            out["errorCode"] = summary["error"]
+        acceptance = (payload.get("chain_result") or {}).get("acceptance") or {}
+        if acceptance.get("errors"):
+            out["acceptance"] = {"errors": acceptance["errors"]}
+            if acceptance.get("diagnosticsFile"):
+                out["acceptance"]["diagnosticsFile"] = acceptance["diagnosticsFile"]
+        for key in ("reply", "replyFile", "artifacts"):
+            if payload.get(key):
+                out[key] = payload[key]
         if payload.get("reason"):
             out["reason"] = payload["reason"]
         if payload.get("userAction"):

@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from . import db, dispatch_contract
+from .run_results import derive_public_result
 from .storage import now_iso
 
 LIVE_STATES = ("queued", "running")
@@ -316,7 +317,10 @@ def finish(conn, run_id: str, chain: dict, *, attempt_id=None, provisional=False
     latest = latest_attempt(run_id, conn=conn)
     if (latest["attempt_id"] if latest is not None else None) != attempt_id:
         return False
-    state = _state(chain)
+    receipt = chain.get("receipt") or {}
+    order = order_of(row)
+    result = derive_public_result(receipt, chain, chain.get("order") or order)
+    state = result["status"]
     if row["finished_at"] is not None and (row["state"] != "unknown" or provisional
                                            or attempt_id is None or state == "unknown"):
         return False
@@ -324,18 +328,17 @@ def finish(conn, run_id: str, chain: dict, *, attempt_id=None, provisional=False
     if row["finished_at"] is not None:
         chain = {**chain, **({"lateCompleted": True} if state == "completed" else {}),
                  "supersedesTimeout": True, "originalTimeoutAt": row["finished_at"]}
-    receipt = chain.get("receipt") or {}
     native = chain.get("native_session_id") or native_ids(receipt)[0]
     meta = {key: value for key, value in chain.items() if key not in {
         "runId", "requestId", "receipt", "reply", "error", "acceptance", "accepted", "native_session_id",
     }}
-    if meta.get("order") == order_of(row):
+    if meta.get("order") == order:
         meta.pop("order")
     elif not meta.get("order"):
         meta.pop("order", None)
     if emit_event:
         event = chain.get("notification") or {
-            "eventId": order_of(row).get("turnId"), "type": _NOTIFY_KINDS[state],
+            "eventId": order.get("turnId"), "type": _NOTIFY_KINDS[state],
             "createdAt": now_iso(), "consumed": False, "cwd": row["cwd"],
             "payload": {"backend": receipt.get("backend") or row["backend"],
                         "model": receipt.get("requestedModel") or row["model"]},
@@ -347,17 +350,22 @@ def finish(conn, run_id: str, chain: dict, *, attempt_id=None, provisional=False
                    native_session_id=?, receipt_json=?, acceptance_json=?, facts_json=?, result_meta_json=?,
                    cancel_state=CASE WHEN ?='cancelled' THEN 'confirmed' ELSE cancel_state END,
                    finished_at=?, updated_at=? WHERE run_id=?""",
-        (state, int(chain.get("accepted") is True), receipt.get("dispatchState"), chain.get("error"),
+        (state, int(result["accepted"]), receipt.get("dispatchState"), chain.get("error"),
          receipt.get("error"), chain.get("reply", receipt.get("reply")), native,
          encode(receipt) if receipt else None,
          encode(chain["acceptance"]) if "acceptance" in chain else None,
          encode(receipt["facts"]) if "facts" in receipt else None, encode(meta),
          state, now, now, run_id),
     )
-    if latest is not None and not provisional and latest["delivery"] != "settled" and state != "unknown":
-        evidence = {**decode(latest["evidence_json"]), "outcome": state}
+    delivery_state = (
+        dispatch_contract.FAILED if dispatch_contract.site_terminal_failure(receipt)
+        else dispatch_contract.settlement_state(receipt) if receipt
+        else state if state != dispatch_contract.UNKNOWN else None
+    )
+    if latest is not None and not provisional and latest["delivery"] != "settled" and delivery_state is not None:
+        evidence = {**decode(latest["evidence_json"]), "outcome": delivery_state}
         if latest["delivery"] == "maybe_sent":
-            if state == "not_sent":
+            if delivery_state == "not_sent":
                 raise RuntimeError(f"Attempt {attempt_id} lacks explicit non-delivery proof")
             _confirm(conn, latest, receipt, now)
         conn.execute(
@@ -374,15 +382,3 @@ def finish(conn, run_id: str, chain: dict, *, attempt_id=None, provisional=False
              receipt.get("managedCredentialFingerprint"), now, row["session_key"], run_id),
         )
     return True
-
-
-def _state(chain: dict) -> str:
-    raw = chain.get("receipt")
-    if raw is not None:
-        if dispatch_contract.site_terminal_failure(raw):
-            return "failed"
-        state = dispatch_contract.dispatch_state(raw)
-        if state in ("unknown", "not_sent", "cancelled"):
-            return state
-        return "completed" if chain.get("accepted") or raw.get("accepted") is True else "failed"
-    return "unknown" if chain.get("needs_review") else "not_sent"

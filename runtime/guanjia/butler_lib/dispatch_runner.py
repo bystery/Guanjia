@@ -12,6 +12,7 @@ from pathlib import Path
 from butler_lib.executor_contract import (
     ALL_CATEGORIES,
     CATEGORY_ACCOUNT_UNAVAILABLE,
+    CATEGORY_EXECUTOR_UNAVAILABLE,
     CATEGORY_MODEL_UNAVAILABLE,
     CATEGORY_OK,
     CATEGORY_QUEUED,
@@ -19,6 +20,7 @@ from butler_lib.executor_contract import (
     CATEGORY_TASK_FAILED,
     CATEGORY_TRANSIENT,
     model_scoped_only,
+    outcome_from_receipt,
 )
 from .process_usage import runner_tree_cpu_times
 from .storage import read_native_reply
@@ -523,6 +525,7 @@ def orchestrate_order(
         nonlocal adapter, backend
         run_id = order["runId"]
         excluded = set()
+        excluded_backends = set()
         account_soft_fails: dict[tuple[str, str], dict[str, int]] = {}
         queue_defers = 0
         total_soft_retries = 0
@@ -532,19 +535,19 @@ def orchestrate_order(
                     account, reuse = reuse, ""
                 else:
                     decision = dispatch_queue.repick_slot(
-                        run_id, excluded_accounts=excluded, acquire_if_absent=True,
+                        run_id, excluded_accounts=excluded, excluded_backends=excluded_backends, acquire_if_absent=True,
                         pinned_backend=pinned_backend, pinned_account=bound,
                     )
                     state = decision["state"]
-                    if state == "wait":
-                        if not decision["retryable"]:
-                            if bound:
-                                return _terminal(_CONTINUE_ERROR_CODE, _CONTINUE_ERROR, account=bound)
-                            if attempts:
-                                return _final(attempts[-1], accepted=False)
-                            if missing_models:
-                                return _terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE)
-                            return _terminal(decision["error_code"], decision["error"])
+                    if state == "evicted":
+                        if bound:
+                            return _terminal(_CONTINUE_ERROR_CODE, _CONTINUE_ERROR, account=bound)
+                        if attempts:
+                            return _final(attempts[-1], accepted=False)
+                        if missing_models:
+                            return _terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE)
+                        return _terminal(decision["error_code"], decision["error"])
+                    if state == "queued":
                         runs_store.set_queue_state(run_id, "queued", position=decision.get("position"))
                         wait_until = decision["waitUntil"]
                         delay = min(max(0.0, wait_until - time.time()), 60.0) if wait_until else _POLL_INTERVAL_S
@@ -557,9 +560,13 @@ def orchestrate_order(
                     if opt_err := _sync_order_for_backend(new_backend, account):
                         if bound:
                             return _terminal(opt_err, "原续聊配置当前不可用", account=bound)
-                        attempts.append({"backend": new_backend, "account": account, "accepted": False,
-                                         "dispatchState": contract.NOT_SENT, "error_code": opt_err})
-                        excluded.add((new_backend, account))
+                        refusal = {"backend": new_backend, "account": account, "accepted": False,
+                                   "dispatchState": contract.NOT_SENT, "error_code": opt_err}
+                        attempts.append(refusal)
+                        if outcome_from_receipt(refusal).category == CATEGORY_EXECUTOR_UNAVAILABLE:
+                            excluded_backends.add(new_backend)
+                        else:
+                            excluded.add((new_backend, account))
                         continue
                     backend, adapter = new_backend, REGISTRY[new_backend]
                     if not _poll_wait(run_dir, decision["plannedLaunchAt"] - time.time()):
@@ -587,6 +594,8 @@ def orchestrate_order(
                         )
                     dispatch_queue.defer_slot(run_id, value, pinned_backend=pinned_backend, pinned_account=bound)
                 elif bound:
+                    if value == CATEGORY_EXECUTOR_UNAVAILABLE:
+                        return _final(attempts[-1], accepted=False)
                     if backend in missing_models:
                         return _terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE, account=bound)
                     if value in (CATEGORY_TRANSIENT, CATEGORY_RATE_LIMITED) and total_soft_retries < _MAX_TRANSIENT_PER_ACCOUNT:
@@ -595,6 +604,8 @@ def orchestrate_order(
                         dispatch_queue.defer_slot(run_id, wait_s, pinned_backend=pinned_backend, pinned_account=bound)
                         continue
                     return _terminal(_CONTINUE_ERROR_CODE, _CONTINUE_ERROR, account=bound)
+                elif value == CATEGORY_EXECUTOR_UNAVAILABLE:
+                    excluded_backends.add(backend)
                 elif value in (CATEGORY_ACCOUNT_UNAVAILABLE, CATEGORY_MODEL_UNAVAILABLE):
                     excluded.add((backend, account))
                 elif value in (CATEGORY_TRANSIENT, CATEGORY_RATE_LIMITED):

@@ -16,7 +16,7 @@ from . import db, dispatch_queue, recovery, runs_store
 
 from butler_lib.backend_runtime import NO_WINDOW
 from butler_lib.runtime_config import data_dir, runs_root
-from butler_lib.storage import write_json
+from butler_lib.storage import file_lock, write_json
 from butler_lib import orders
 from butler_lib.backends import backend_name
 from butler_lib import workcopy
@@ -82,14 +82,8 @@ def _upstream_result(dep: str, ctx: dict, ledger: dict):
         hit = ledger["results"].get(dep)
     if hit is not None:
         return hit
-    state_dir = ctx.get("state_dir")
-    if state_dir is None:
-        return None
-    try:
-        state = json.loads((Path(state_dir) / "orchestrator-state.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    rid = (state.get("tasks", {}).get(dep) or {}).get("run_id")
+    upstream = ctx["verified_tasks"].get(dep)
+    rid = upstream[1] if upstream else None
     if not rid:
         return None
     chain = runs_store.result_of(runs_store.get(rid))
@@ -123,6 +117,8 @@ def build_task_order(
     plan: dict,
     default_cwd: str | None = None,
     extra_context: str = "",
+    *,
+    run_id: str | None = None,
 ) -> dict:
     from butler_lib import dispatch_template, project_rules
     from butler_lib.backends import get_backend
@@ -141,10 +137,9 @@ def build_task_order(
         cwd = os.path.join(base, cwd) if base else cwd
     cwd = str(Path(cwd).resolve())
 
-    order = (
-        orders.build_order(backend, goal, Path(cwd), nl=goal, tag="workflow")
-        if backend is not None
-        else orders.build_order(None, goal, Path(cwd), nl=goal, tag="workflow", mode="default_auto", include_none_backend=True)
+    order = orders.build_order(
+        backend, goal, Path(cwd), nl=goal, tag="workflow",
+        mode="default_auto", include_none_backend=backend is None, run_id=run_id,
     )
     order["requestId"] = "req-mcpwf-" + uuid.uuid4().hex[:8]
     order["goal"] = goal
@@ -258,10 +253,9 @@ def _execute_task(task: dict, ctx: dict, plan: dict, default_cwd, ledger: dict, 
 
     handoff = _handoff_text(task, ctx, ledger)
     try:
-        order = build_task_order(task, plan, default_cwd, extra_context=handoff)
+        order = build_task_order(task, plan, default_cwd, extra_context=handoff, run_id=ctx["run_id"])
     except (OSError, ValueError) as exc:
-        return {"submitted": False, "verified": False, "artifacts": [],
-                "error": f"E_ORDER_BUILD_FAILED: {type(exc).__name__}: {exc}"}
+        raise ValueError(f"E_ORDER_BUILD_FAILED: {exc}") from exc
     run_id = order["runId"]
     root = runs_root()
     try:
@@ -368,17 +362,14 @@ def make_workflow_executor(plan: dict, default_cwd: str | None = None, ledger: d
         backend = task.get("backend") or ctx.get("backend")
         if backend and backend_name(backend) is None:
             return {"submitted": False, "verified": False, "artifacts": [], "error": f"E_UNKNOWN_BACKEND: {backend}"}
-        try:
-            workcopy.ensure_work_copy(task, ctx, iso_map, plan, ledger)
-        except (OSError, ValueError) as exc:
-            return {"submitted": False, "verified": False, "artifacts": [], "error": f"E_BAD_PLAN: {exc}"}
+        workcopy.ensure_work_copy(task, ctx, iso_map, plan, ledger)
         return _execute_task(task, ctx, plan, default_cwd, ledger, queued=not backend)
 
     return executor
 
 
 def write_summary(out_path, summary: dict) -> None:
-    from butler_lib.storage import write_json
+    from butler_lib.storage import file_lock, write_json
 
     write_json(Path(out_path), summary)
 
@@ -406,27 +397,9 @@ def _finalize_summary(summary: dict, result: dict, orch, state_dir, ledger: dict
     if orch is not None:
         wc_root = Path(state_dir) / "workcopies"
         paths = [str(p.resolve()) for p in sorted(wc_root.iterdir()) if p.is_dir()] if wc_root.is_dir() else []
-        delivered_candidates: list[str] = []
-        if not incomplete:
-            with ledger["lock"]:
-                entries = list((ledger.get("results") or {}).values())
-            wc_resolved = wc_root.resolve()
-            for item in entries:
-                for raw_path in (item.get("artifacts") or []):
-                    try:
-                        resolved = Path(raw_path).resolve()
-                    except OSError:
-                        continue
-                    if resolved.is_file() and not resolved.is_relative_to(wc_resolved):
-                        delivered_candidates.append(str(resolved))
-        delivered_candidates = list(dict.fromkeys(delivered_candidates))
         summary["final_delivery"] = {
             "mode": "executor_managed",
-            "applied": bool(delivered_candidates),
-            "delivered_path": delivered_candidates[0] if delivered_candidates else None,
-            "selected_from": delivered_candidates,
-            "verification": {},
-            "notes": ["插件未自动合并、测试或应用产物；需要时由主代理或执行者按任务完成。"],
+            "notes": ["插件未自动合并或应用产物。工作副本会按保留期回收，请及时提取需要保留的文件。"],
         }
         summary["work_copies"] = {"created": ledger.get("created") or [], "paths": paths, "cleaned": False}
     return summary
@@ -435,40 +408,41 @@ def _finalize_summary(summary: dict, result: dict, orch, state_dir, ledger: dict
 def _execute_orchestrator(plan: dict, state_dir: Path, *, mode: str, summary_path=None) -> dict:
     from butler_lib.orchestrator import Orchestrator
 
-    orch = None
+    summary = _summary_base(plan, state_dir, mode=mode)
     ledger = _new_ledger()
     try:
         with _single_flight(state_dir):
-            write_runner_pid(state_dir)
-            workers = workflow_parallelism(plan)
-            orch = Orchestrator(
-                plan,
-                state_dir,
-                executor=make_workflow_executor(plan, plan.get("cwd"), ledger),
-                max_parallel=workers,
-                runs_root=runs_root(),
-            )
-            fn = orch.resume if mode == "resume" else orch.run
-            result = fn(parallel=True) if workers > 1 else fn()
+            orch = None
+            try:
+                write_runner_pid(state_dir)
+                workers = workflow_parallelism(plan)
+                orch = Orchestrator(
+                    plan,
+                    state_dir,
+                    executor=make_workflow_executor(plan, plan.get("cwd"), ledger),
+                    max_parallel=workers,
+                    runs_root=runs_root(),
+                )
+                fn = orch.resume if mode == "resume" else orch.run
+                result = fn(parallel=workers > 1)
+            except Exception as exc:
+                result = {
+                    "error": "E_WORKFLOW_EXCEPTION",
+                    "detail": f"{type(exc).__name__}: {exc}",
+                    "traceback": exception_chain(exc)["traceback"],
+                }
+            summary.update(result)
+            _finalize_summary(summary, result, orch, state_dir, ledger)
+            summary["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+            if summary_path:
+                write_summary(summary_path, summary)
     except _WorkflowAlreadyRunning:
         label = "续跑" if mode == "resume" else "执行"
-        result = {
-            "error": "E_WORKFLOW_ALREADY_RUNNING",
-            "detail": f"同一 stateDir 已有工作流 runner 在途，拒绝并发重复{label}；请等待当前运行结束后重试。",
-        }
-    except Exception as exc:
-        result = {
-            "error": "E_WORKFLOW_EXCEPTION",
-            "detail": f"{type(exc).__name__}: {exc}",
-            "traceback": exception_chain(exc)["traceback"],
-        }
-    if not isinstance(result, dict):
-        result = {"error": "E_BAD_SUMMARY", "raw": repr(result)}
-    summary = _summary_base(plan, state_dir, mode=mode)
-    summary.update(result)
-    _finalize_summary(summary, result, orch, state_dir, ledger)
-    if summary_path:
-        write_summary(summary_path, summary)
+        summary.update(
+            error="E_WORKFLOW_ALREADY_RUNNING",
+            detail=f"同一 stateDir 已有工作流 runner 在途，拒绝并发重复{label}；请等待当前运行结束后重试。",
+        )
+        sys.stderr.write(summary["detail"] + "\n")
     return summary
 
 
@@ -479,7 +453,9 @@ def run_workflow(plan: dict, state_dir, summary_path=None) -> dict:
 def run_resume(state_dir, summary_path=None) -> dict:
     state_dir = Path(state_dir)
     try:
-        state = json.loads((state_dir / "orchestrator-state.json").read_text(encoding="utf-8"))
+        state_path = state_dir / "orchestrator-state.json"
+        with file_lock(state_path.with_suffix(".queue-wait.lock")):
+            state = json.loads(state_path.read_text(encoding="utf-8"))
         plan = state.get("plan")
         if not isinstance(plan, dict) or not isinstance(plan.get("tasks"), list):
             raise ValueError("orchestrator-state.json 缺 plan 或 plan.tasks 非数组")

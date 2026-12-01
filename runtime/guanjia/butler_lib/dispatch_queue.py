@@ -107,11 +107,9 @@ def _admission(backend, account_entry: dict, astate: dict, now: float) -> str | 
         return "执行者策略已停用"
     if policy_denial == "E_MODEL_NOT_ALLOWED":
         return "执行者策略没有允许的模型" if not policy.get("allowedModels") else "执行者策略禁止默认模型"
-    try:
-        if not get_backend(backend).installed():
-            return "脚手架未安装"
-    except KeyError:
-        return "执行者未注册"
+    availability = get_backend(backend).availability()
+    if not availability["available"]:
+        return f"执行者环境不可用（{availability['reason']}）"
     if not _credential_ok(backend, account_entry):
         return "凭据缺失（未登录或隔离档案不存在）"
     if store.as_float(astate.get("skippedUntil")) > now:
@@ -177,10 +175,10 @@ def _availability_reason(avail: dict) -> tuple[bool, str | None]:
 
 
 def _candidates(conn, now: float, counts: dict, excluded: set, *, backend_filter: str | None = None,
-                account_filter: str | None = None) -> tuple[list, float | None, bool]:
+                account_filter: str | None = None,
+                excluded_backends: frozenset[str] = frozenset()) -> tuple[list, float | None, bool]:
     cfg = store.read_config(conn)
-    if sum(counts.values()) >= store.max_concurrency(cfg):
-        return [], None, True
+    global_full = sum(counts.values()) >= store.max_concurrency(cfg)
     in_flight = {}
     for (backend, _), count in counts.items():
         in_flight[backend] = in_flight.get(backend, 0) + count
@@ -191,7 +189,7 @@ def _candidates(conn, now: float, counts: dict, excluded: set, *, backend_filter
     capacity_blocked = False
     backends = [backend_filter] if backend_filter else _cli_backends()
     for backend in backends:
-        if session_access.denial(backend) is not None:
+        if backend in excluded_backends or session_access.denial(backend) is not None:
             continue
         limit = store.scaffold_row(cfg, backend)["maxAccountInFlight"]
         capacity[backend] = 0
@@ -210,7 +208,7 @@ def _candidates(conn, now: float, counts: dict, excluded: set, *, backend_filter
                 busy_untils.append(state["busyUntil"])
                 continue
             free = limit - counts.get(key, 0)
-            if free <= 0:
+            if global_full or free <= 0:
                 capacity_blocked = True
                 continue
             candidates.append((key, state, free))
@@ -258,7 +256,8 @@ def _launch_decision(backend, account, planned) -> dict:
     return {"state": "launch", "backend": backend, "account": account, "plannedLaunchAt": planned}
 
 
-def _poll_pending(conn, entry, pid, created, now, excluded: set) -> dict:
+def _poll_pending(conn, entry, pid, created, now, excluded: set,
+                  excluded_backends: frozenset[str] = frozenset()) -> dict:
     run_id = entry["run_id"]
     store.register_waiter(conn, run_id, pid, created)
     backend, account = entry["pinned_backend"], entry["pinned_account"]
@@ -268,32 +267,34 @@ def _poll_pending(conn, entry, pid, created, now, excluded: set) -> dict:
             store.remove_pending(conn, run_id)
             return {"state": "evicted", "error_code": "E_CONTINUE_ACCOUNT_UNAVAILABLE", "error": issue}
     earlier = store.pending_before(conn, entry, now)
-    if entry["ready_at"] > now:
-        return {"state": "queued", "position": len(earlier), "waitUntil": entry["ready_at"], "retryable": True}
     counts = store.slot_counts(conn)
-    candidates, wait_until, capacity_blocked = _candidates(conn, now, counts, excluded)
+    candidates, wait_until, capacity_blocked = _candidates(
+        conn, now, counts, excluded, excluded_backends=excluded_backends
+    )
+    earlier_candidates = (
+        _candidates(conn, now, counts, set())[0]
+        if earlier and (excluded or excluded_backends) else candidates
+    )
     reserved = {}
     for waiter in earlier:
-        hit = _pick(waiter, candidates, reserved)
+        hit = _pick(waiter, earlier_candidates, reserved)
         if hit is not None:
             key = hit[0]
             reserved[key] = reserved.get(key, 0) + 1
-    hit = _pick(entry, candidates, reserved)
+    ready_at = entry["ready_at"]
+    hit = _pick(entry, candidates, reserved) if ready_at <= now else None
     if hit is None:
         if backend is not None:
-            rel_candidates, rel_wait, rel_blocked = _candidates(
-                conn, now, counts, excluded, backend_filter=backend, account_filter=account
+            candidates, wait_until, capacity_blocked = _candidates(
+                conn, now, counts, excluded, backend_filter=backend, account_filter=account,
+                excluded_backends=excluded_backends
             )
-            return {
-                "state": "queued",
-                "position": len(earlier),
-                "waitUntil": rel_wait,
-                "retryable": bool(rel_candidates) or rel_wait is not None or rel_blocked,
-            }
-        return {
-            "state": "queued", "position": len(earlier), "waitUntil": wait_until,
-            "retryable": bool(candidates) or wait_until is not None or capacity_blocked,
-        }
+        if candidates or wait_until is not None or capacity_blocked:
+            if ready_at > now:
+                wait_until = max(ready_at, wait_until or ready_at)
+            return {"state": "queued", "position": len(earlier), "waitUntil": wait_until}
+        store.remove_pending(conn, run_id)
+        return _repick_evicted()
     backend, account = hit[0]
     planned = _planned_launch(conn, now, hit)
     store.remove_pending(conn, run_id)
@@ -314,13 +315,9 @@ def _poll_once(run_id: str, pid: int, created: float | None) -> dict:
         return _poll_pending(conn, entry, pid, created, now, set())
 
 
-def _repick_wait(wait_until, retryable: bool) -> dict:
-    return {
-        "state": "wait", "waitUntil": wait_until, "retryable": retryable,
-        "error_code": "E_ACCOUNT_CONCURRENCY" if retryable else "E_NO_AVAILABLE_ACCOUNT",
-        "error": ("重选时账号暂时满载或短喘息，已重新排队等待空槽" if retryable
-                  else "重选时没有可承接的账号（候选均被排除或不可用）"),
-    }
+def _repick_evicted() -> dict:
+    return {"state": "evicted", "error_code": "E_NO_AVAILABLE_ACCOUNT",
+            "error": "没有可承接的账号（候选均被排除或不可用）"}
 
 
 def defer_slot(run_id: str, delay: float, *, pinned_backend=None, pinned_account=None) -> None:
@@ -338,6 +335,7 @@ def repick_slot(
     run_id: str,
     *,
     excluded_accounts=None,
+    excluded_backends=(),
     acquire_if_absent: bool = False,
     pinned_backend: str | None = None,
     pinned_account: str | None = None,
@@ -347,6 +345,7 @@ def repick_slot(
     created = create_time(pid)
     excluded = {(_require_backend(backend), store.require_str(account, "account"))
                 for backend, account in excluded_accounts or ()}
+    blocked_backends = frozenset(_require_backend(backend) for backend in excluded_backends)
     backend_only = _require_backend(pinned_backend) if pinned_backend else None
     with db.transaction() as conn:
         now = time.time()
@@ -354,7 +353,8 @@ def repick_slot(
         if store.active_slot(conn, run_id) is not None:
             counts = store.slot_counts(conn, excluding=run_id)
             candidates, wait_until, capacity_blocked = _candidates(
-                conn, now, counts, excluded, backend_filter=backend_only, account_filter=pinned_account
+                conn, now, counts, excluded, backend_filter=backend_only, account_filter=pinned_account,
+                excluded_backends=blocked_backends
             )
             if candidates:
                 hit = candidates[0]
@@ -363,10 +363,11 @@ def repick_slot(
                 store.transfer_slot(conn, run_id, backend, account, planned)
                 return _launch_decision(backend, account, planned)
             store.remove_slot(conn, run_id)
-            retryable = wait_until is not None or capacity_blocked
-            if retryable:
+            if wait_until is not None or capacity_blocked:
                 store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created)
-            return _repick_wait(wait_until, retryable)
+                return {"state": "queued", "position": store.pending_position(conn, store.pending_entry(conn, run_id)),
+                        "waitUntil": wait_until}
+            return _repick_evicted()
 
         entry = store.pending_entry(conn, run_id)
         if entry is None:
@@ -374,14 +375,7 @@ def repick_slot(
                 return {"state": "absent"}
             store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created)
             entry = store.pending_entry(conn, run_id)
-        decision = _poll_pending(conn, entry, pid, created, now, excluded)
-        if decision["state"] == "queued":
-            if not decision["retryable"]:
-                store.remove_pending(conn, run_id)
-            return {**_repick_wait(decision["waitUntil"], decision["retryable"]), "position": decision["position"]}
-        if decision["state"] == "evicted":
-            return {**decision, "state": "wait", "waitUntil": None, "retryable": False}
-        return decision
+        return _poll_pending(conn, entry, pid, created, now, excluded, blocked_backends)
 
 
 def set_config(patch: dict) -> dict:
@@ -462,7 +456,7 @@ def record_outcome(
     if retry_after_s is not None and (type(retry_after_s) not in (int, float)
                                       or not math.isfinite(retry_after_s) or retry_after_s <= 0):
         raise ValueError("retry_after_s 必须是有限正数或 None")
-    if category in ("queued", "task_failed"):
+    if category in ("queued", "task_failed", "executor_unavailable"):
         with db.connect() as conn:
             now = time.time()
             state = store.normalize_state(store.account_state(conn, backend, account), now)
@@ -760,7 +754,9 @@ def run_queued(
                         "error": verdict.get("error"),
                     }
                 continue
-            runs_store.set_queue_state(run_id, "queued", position=decision.get("position"))
+            if decision["state"] != "queued":
+                raise ValueError(f"E_BAD_QUEUE_STATE: {decision['state']!r}")
+            runs_store.set_queue_state(run_id, "queued", position=decision["position"])
             if on_wait is not None:
                 on_wait(int(decision.get("position") or 0))
             wait_until = decision.get("waitUntil")

@@ -263,6 +263,35 @@ class QueueAndRotationTests(unittest.TestCase):
         self.assertEqual(repick.call_count, 0)
         self.assertEqual(dispatch_queue.skipped_models(backend, account), {})
 
+    def test_executor_refusal_skips_other_accounts_on_the_same_backend(self):
+        from butler_lib import catalog, orders
+
+        entries = {
+            "codex": [{"account": "c1"}, {"account": "c2"}],
+            "qoder": [{"account": "q1"}],
+        }
+        run_dir = self.tmp / "executor-refusal"
+        run_dir.mkdir()
+        order = {"runId": run_dir.name, "backend": "codex", "account": "c1", "cwd": str(self.tmp)}
+
+        def native_receipt(backend, _prompt, _cwd, _run_dir, _order, _entry, _model, _timeout):
+            if backend == "codex":
+                return contract.not_sent_refusal("E_PROMPT_TRANSPORT_LIMIT")
+            return {"accepted": True, "dispatchState": contract.COMPLETED, "reply": "done"}
+
+        with (
+            self._isolated_pool(entries),
+            mock.patch.object(dispatch_runner, "_pool_entry", side_effect=lambda _, account: {"account": account}),
+            mock.patch.object(catalog, "dispatch_models", return_value=["test-model"]),
+            mock.patch.object(orders, "validate_options", return_value=None),
+            mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=native_receipt) as dispatch,
+        ):
+            result = dispatch_runner.orchestrate_order(order, run_dir, "do task")
+
+        self.assertTrue(result["accepted"], result)
+        self.assertEqual([(call.args[0], call.args[5]["account"]) for call in dispatch.call_args_list],
+                         [("codex", "c1"), ("qoder", "q1")])
+
     def test_continuation_requeues_without_holding_slot_or_excluding_bound_account(self):
         backend, account, model = "qoder", "resume-account", "Auto"
         entry = {"account": account}
@@ -514,8 +543,8 @@ class QueueAndRotationTests(unittest.TestCase):
             wait = dispatch_queue.repick_slot(
                 "r-pin", excluded_accounts=[("zcode", pin["account"])], pinned_backend="zcode"
             )
-            self.assertEqual(wait["state"], "wait")
-            self.assertTrue(wait["retryable"])
+            self.assertEqual(wait["state"], "queued")
+            self.assertTrue(dispatch_queue.is_pending("r-pin"))
 
             # 当仅剩的 zcode 账号也被排除而 codex 空闲时，必须停止重试并清理排队行。
             dispatch_queue.release_slot("r-hold")
@@ -524,8 +553,7 @@ class QueueAndRotationTests(unittest.TestCase):
                 excluded_accounts=[("zcode", pin["account"]), ("zcode", hold["account"])],
                 pinned_backend="zcode",
             )
-            self.assertEqual(stop["state"], "wait")
-            self.assertFalse(stop["retryable"])
+            self.assertEqual(stop["state"], "evicted")
             self.assertEqual(stop["error_code"], "E_NO_AVAILABLE_ACCOUNT")
             self.assertFalse(dispatch_queue.is_pending("r-pin"))
 

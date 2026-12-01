@@ -271,7 +271,7 @@ def _quota_driver(request: dict, *, timeout: int = 13) -> dict:
 
 
 def _backend(driver: str, config_name: str, command: tuple[InstallPath, ...], adapter: str,
-             model: str | None, order: int | None = None, extra: tuple[str, ...] = (),
+             model: str | None, extra: tuple[str, ...] = (),
              product: str = "qoder_cn") -> Backend:
     required = (str(BRIDGES_DIR / adapter), *extra)
     display = {"qoder_cn": "Qoder CN", "qoder": "Qoder"}.get(product, "QoderWork CN")
@@ -282,7 +282,7 @@ def _backend(driver: str, config_name: str, command: tuple[InstallPath, ...], ad
                    permission_options=_PERMISSIONS,
                    display_name=display,
                    aliases=alias,
-                   automatic_order=order, install_paths=tuple(dict.fromkeys((NODE, *command))),
+                   install_paths=tuple(dict.fromkeys((NODE, *command))),
                    managed_run=partial(_managed_run, driver, config_name, command, adapter, product),
                    managed_account_selection=True, managed_efforts=_EFFORTS,
                    can_set_context=True, stall_seconds=120, native_accounts_only=True,
@@ -296,12 +296,12 @@ def _backend(driver: str, config_name: str, command: tuple[InstallPath, ...], ad
 
 BACKENDS = {
     "qoderwork_cn": _backend("qwcn_turn.mjs", "qwcn-turn-cfg.json", (QW_CLI,),
-                                 "qoder_sdk_workcn.mjs", None, 30,
+                                 "qoder_sdk_workcn.mjs", None,
                                  product="qoderwork_cn"),
     "qoder_cn": _backend("qoder_cn_turn.mjs", "qcn-turn-cfg.json", (NODE, QCN_RUNTIME),
-                             "qoder_sdk_qodercn.mjs", "Auto", None,
+                             "qoder_sdk_qodercn.mjs", "Auto",
                              product="qoder_cn"),
     "qoder": _backend("qoder_turn.mjs", "q-turn-cfg.json", (NODE, Q_RUNTIME),
-                          "qoder_sdk_qoder.mjs", "Auto", None,
+                          "qoder_sdk_qoder.mjs", "Auto",
                           product="qoder"),
 }

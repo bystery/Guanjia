@@ -283,7 +283,7 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
     _gc_orphan_sessions(runs_root, out, dry_run, now=now)
     _sweep_run_workdirs(children, temp_cutoff, out, dry_run and not force_temp)
     _sweep_workflow_indexes(cwds, cutoff, out, dry_run)
-    _sweep_workflow_copies(cwds, cutoff, out, dry_run)
+    _sweep_workflow_copies([*cwds, *workflow_index.projects()], cutoff, out, dry_run)
     return out
 
 
@@ -559,138 +559,98 @@ def _sweep_workflow_indexes(cwds, cutoff: float, out: dict, dry_run: bool) -> No
             _example_bucket(report, {"cwd": str(cwd), "reason": reason, "workflowId": entry.get("workflowId")})
 
 
-def _git_worktree_remove(path: Path) -> bool:
+def _remove_workflow_copy(path: Path) -> None:
     pointer = path / ".git"
-    try:
-        if not pointer.is_file():
-            return False
-        text = pointer.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return False
-    if not text.startswith("gitdir:"):
-        return False
-    gitdir = Path(text.partition(":")[2].strip())
-    if not gitdir.is_absolute():
-        gitdir = (path / gitdir).resolve()
+    if not pointer.is_file():
+        _rmtree_force(path)
+        return
+    prefix, _, raw = pointer.read_text(encoding="utf-8").strip().partition(":")
+    if prefix != "gitdir" or not raw.strip():
+        raise ValueError(f"无效的 Git 工作树指针: {pointer}")
+    gitdir = (path / raw.strip()).resolve()
     if gitdir.parent.name != "worktrees":
-        return False
-    repo_root = gitdir.parent.parent.parent
-    try:
-        result = subprocess.run(["git", "-C", str(repo_root), "worktree", "remove",
-                                 "--force", str(path)], capture_output=True, text=True,
-                                timeout=120,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if result.returncode == 0:
-        return True
-    try:
-        subprocess.run(["git", "-C", str(repo_root), "worktree", "prune"],
-                       capture_output=True, text=True, timeout=120,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return False
+        raise ValueError(f"Git 工作树目录无效: {gitdir}")
+    subprocess.run(
+        ["git", "--git-dir", str(gitdir.parent.parent), "worktree", "remove", "--force", str(path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
+    )
 
 
-def _copy_drop_reason(copy_dir: Path, delivered_path: str) -> str | None:
-    try:
-        empty = not any(p.is_file() and p.name != ".git" for p in copy_dir.rglob("*"))
-    except OSError:
-        return "kept-unreadable"
-    if empty:
-        return None
-    if not delivered_path:
-        return "kept-deliverable-unverified"
-    try:
-        delivered = Path(delivered_path).resolve()
-    except OSError:
-        return "kept-deliverable-unverified"
-    if not delivered.exists():
-        return "kept-deliverable-unverified"
-    if fs_safety.is_within(copy_dir, delivered):
-        return "kept-deliverable-inside-copy"
-    return None
+def _expired_workflow(state_dir: Path, cutoff: float) -> bool:
+    summary_path = state_dir / "workflow-summary.json"
+    summary = read_json_dict(summary_path)
+    finished = iso_epoch(summary.get("finished_at"))
+    if (finished is None or finished > cutoff or "verified" not in summary
+            or any(summary.get(key) for key in ("error", "in_flight", "needs_review", "needs_escalation"))):
+        return False
+    state_path = state_dir / "orchestrator-state.json"
+    state = read_json_dict(state_path)
+    tasks = state.get("tasks")
+    if not isinstance(tasks, dict) or state_path.stat().st_mtime > summary_path.stat().st_mtime:
+        return False
+    for task in tasks.values():
+        if not isinstance(task, dict) or task.get("status") in ("dispatched", "submitted"):
+            return False
+        if str(task.get("error") or "").startswith("E_EXECUTION_UNKNOWN"):
+            row = runs_store.get(task.get("run_id"))
+            if row is not None and row["finished_at"] is None:
+                return False
+    return True
 
 
 def _sweep_workflow_copies(cwds, cutoff: float, out: dict, dry_run: bool) -> None:
+    from .workflow_runner import _single_flight, _WorkflowAlreadyRunning
+
     report = {"examined": 0, "removed": 0, "kept": 0, "errors": 0, "examples": []}
     out["workflowCopies"] = report
-    for cwd in cwds:
+    projects = {os.path.normcase(str(Path(cwd).resolve())): Path(cwd) for cwd in cwds}
+    for cwd in projects.values():
         try:
             state_dirs = sorted(p for p in Path(cwd).glob(_WORKFLOW_DIR_PREFIX + "*")
-                                if p.is_dir() and not p.is_symlink())
+                                if p.is_dir() and not fs_safety.is_link_or_junction(p))
         except OSError as exc:
             report["errors"] += 1
             _example_bucket(report, {"cwd": str(cwd), "reason": "scan-failed",
                                      "detail": str(exc)})
             continue
         for state_dir in state_dirs:
-            try:
-                if state_dir.stat().st_mtime > cutoff:
-                    continue
-            except OSError as exc:
-                report["errors"] += 1
-                _example_bucket(report, {"stateDir": state_dir.name,
-                                         "reason": "stat-failed", "detail": str(exc)})
-                continue
             copies_root = state_dir / "workcopies"
-            if not copies_root.is_dir():
+            if not copies_root.is_dir() or fs_safety.is_link_or_junction(copies_root):
                 continue
             try:
-                copies = sorted(p for p in copies_root.iterdir() if p.is_dir())
-            except OSError as exc:
-                report["errors"] += 1
-                _example_bucket(report, {"stateDir": state_dir.name,
-                                         "reason": "scan-failed", "detail": str(exc)})
+                with _single_flight(state_dir):
+                    if _expired_workflow(state_dir, cutoff):
+                        _sweep_workflow_copy_dirs(copies_root, report, dry_run)
+            except _WorkflowAlreadyRunning:
                 continue
-            summary = read_json_dict(state_dir / "workflow-summary.json")
-            final = summary.get("final_delivery") if summary else None
-            delivered = str((final or {}).get("delivered_path") or "").strip() \
-                if isinstance(final, dict) else ""
-            for copy_dir in copies:
-                report["examined"] += 1
-                if copy_dir.is_symlink():
-                    report["kept"] += 1
-                    _example_bucket(report, {"stateDir": state_dir.name,
-                                             "copy": copy_dir.name, "reason": "kept-symlink"})
-                    continue
-                if not fs_safety.is_within(state_dir, copy_dir):
-                    report["errors"] += 1
-                    _example_bucket(report, {"stateDir": state_dir.name,
-                                             "copy": str(copy_dir), "reason": "outside-stateDir"})
-                    continue
-                if not summary:
-                    report["kept"] += 1
-                    _example_bucket(report, {"stateDir": state_dir.name,
-                                             "copy": copy_dir.name,
-                                             "reason": "kept-summary-unreadable"})
-                    continue
-                reason = _copy_drop_reason(copy_dir, delivered)
-                if reason is not None:
-                    report["kept"] += 1
-                    _example_bucket(report, {"stateDir": state_dir.name,
-                                             "copy": copy_dir.name, "reason": reason})
-                    continue
-                if dry_run:
-                    report["removed"] += 1
-                    _example_bucket(report, {"stateDir": state_dir.name,
-                                             "copy": copy_dir.name, "reason": "dry-run"})
-                    continue
-                try:
-                    if not _git_worktree_remove(copy_dir):
-                        _rmtree_force(copy_dir)
-                except OSError as exc:
-                    report["errors"] += 1
-                    report["kept"] += 1
-                    _example_bucket(report, {"stateDir": state_dir.name,
-                                             "copy": copy_dir.name,
-                                             "reason": "remove-failed", "detail": str(exc)})
-                    print("guanjia: runs gc workcopy remove failed %s: %s" % (copy_dir, exc),
-                          file=sys.stderr)
-                    continue
-                report["removed"] += 1
-                _example_bucket(report, {"stateDir": state_dir.name, "copy": copy_dir.name})
+            except (OSError, ValueError) as exc:
+                report["errors"] += 1
+                _example_bucket(report, {"stateDir": state_dir.name, "reason": "scan-failed",
+                                         "detail": str(exc)})
+
+
+def _sweep_workflow_copy_dirs(copies_root: Path, report: dict, dry_run: bool) -> None:
+    state_dir = copies_root.parent.name
+    for copy_dir in sorted(p for p in copies_root.iterdir() if p.is_dir()):
+        report["examined"] += 1
+        entry = {"stateDir": state_dir, "copy": copy_dir.name}
+        if fs_safety.is_link_or_junction(copy_dir) or not fs_safety.is_within(copies_root, copy_dir):
+            report["kept"] += 1
+            _example_bucket(report, {**entry, "reason": "kept-outside-copy-root"})
+            continue
+        if not dry_run:
+            try:
+                _remove_workflow_copy(copy_dir)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                report["errors"] += 1
+                report["kept"] += 1
+                detail = getattr(exc, "stderr", None) or str(exc)
+                _example_bucket(report, {**entry, "reason": "remove-failed", "detail": detail})
+                print(f"guanjia: runs gc workcopy remove failed {copy_dir}: {detail}", file=sys.stderr)
+                continue
+        report["removed"] += 1
+        _example_bucket(report, {**entry, **({"reason": "dry-run"} if dry_run else {})})
 
 
 def _gc_events(norm_root: str, cutoff: float, out: dict, dry_run: bool) -> None:

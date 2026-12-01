@@ -2,25 +2,11 @@
 """Executor configuration, account and browser readiness."""
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 from . import accounts, catalog, executor_policy
 from . import dispatch_contract as contract
 from .backends import REGISTRY, account_pool
-
-
-def _queue_serviceable(backend: str, pool: list, adapter, models: tuple, queue_snapshot: dict) -> bool:
-    if adapter.reply_only:
-        return bool(pool)
-    now = time.time()
-    for row in queue_snapshot["rows"]:
-        if row["backend"] != backend or not row["admissible"]:
-            continue
-        skipped = row["modelSkippedUntil"]
-        if any(float(skipped.get(contract.normalize_model_id(model), 0)) <= now for model in models):
-            return True
-    return False
 
 
 def backend_status(backend: str, *, queue_snapshot: dict | None = None) -> dict:
@@ -36,24 +22,18 @@ def backend_status(backend: str, *, queue_snapshot: dict | None = None) -> dict:
     except (OSError, ValueError):
         pool = []
         pool_error = "E_ACCOUNT_POOL_INVALID"
-    try:
-        policy = executor_policy.read(backend)
-    except (OSError, ValueError):
-        policy = {"enabled": False}
-    models = ((adapter.default_model,) if adapter.reply_only
-              else catalog.dispatch_models(backend, policy, cache_only=True))
-    model = next(iter(models), None)
+    policy = executor_policy.read(backend)
+    models = catalog.dispatch_models(backend, policy, cache_only=True)
+    if adapter.reply_only:
+        dispatchable = bool(availability.get("available") and pool) and policy.get("enabled") is not False
+    else:
+        dispatchable = any(row["backend"] == backend and row["admissible"]
+                           for row in queue_snapshot["rows"])
     return {
         "wired": True,
         "installed": availability.get("available", False),
-        "defaultModel": model,
-        "dispatchable": bool(availability.get("available"))
-        and (
-            policy.get("enabled") is not False
-            if adapter.reply_only
-            else bool(model) and not executor_policy.denies(policy, model)
-        )
-        and _queue_serviceable(backend, pool, adapter, models, queue_snapshot),
+        "defaultModel": next(iter(models), None),
+        "dispatchable": dispatchable,
         "managedSession": REGISTRY[backend].managed_run is not None,
         "replyOnlyExecutor": REGISTRY[backend].reply_only,
         "accountSelection": REGISTRY[backend].managed_account_selection,
@@ -184,6 +164,4 @@ def backend_readiness(name: str, status: dict, *, session_denial: str | None = N
         return {"state": "ready", "reason": "已安装，可直接派工", "userAction": None}
     if rows and all(isinstance(a, dict) and a.get("enabled") is False for a in rows):
         return {"state": "blocked", "reason": "账号已全部停用", "userAction": "在管家设置启用或添加账号"}
-    if rows and not status.get("defaultModel"):
-        return {"state": "unverified", "reason": "尚未发现可派工模型", "userAction": "在管家设置刷新目录并选择模型"}
     return {"state": "blocked", "reason": "暂无可用账号或默认模型被停用", "userAction": "在管家设置登录/启用账号，或调整默认模型"}

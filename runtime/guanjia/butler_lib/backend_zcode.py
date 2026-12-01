@@ -785,12 +785,12 @@ _LOGIN_CHOICES = tuple(
 
 BACKENDS = {
     "zcode": Backend(_run, _models, (),
-                         None, _PERMISSION, automatic_order=50,
+                         None, _PERMISSION,
                          stall_seconds=600,
                          install_paths=(NODE, ZCODE_CJS, ZCODE_ELECTRON),
                          managed_run=_managed_run, managed_account_selection=True, quota=_quota,
                          managed_efforts=("disabled", "enabled", "low", "medium", "high", "xhigh", "max"),
-                         quota_model_scoped=True, native_accounts_only=True,
+                         native_accounts_only=True,
                          catalog_policy=CatalogPolicy(cache_tag="plans-v7", entitlements=True, cache_first=True,
                                                       offer_evidence="active_plan", account_revision=_catalog_account_revision),
                          permission_options=(("full", "完全访问 · --mode yolo"), ("accept-edits", "仅项目编辑 · --mode build")),

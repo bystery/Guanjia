@@ -91,7 +91,6 @@ def _scope_mismatch_detail(args: dict, previous: dict) -> str:
     explicit_backend = args.get("backend").strip() if isinstance(args.get("backend"), str) and args.get("backend").strip() else None
     rows = []
     for name, expected, provided, same in (
-        ("account", previous.get("managedAccount"), args.get("account"), "account" in args and args.get("account") == previous.get("managedAccount")),
         ("cwd", previous.get("cwd"), args.get("cwd"), "cwd" in args and _realpath(args.get("cwd")) == previous.get("cwd")),
         ("backend", previous.get("backend"), explicit_backend, explicit_backend is not None and backend_name(explicit_backend) == previous.get("backend")),
     ):
@@ -100,7 +99,7 @@ def _scope_mismatch_detail(args: dict, previous: dict) -> str:
         rows.append(f"{name}：请求值 {_display_scope_value(provided)} vs 上轮值 {_display_scope_value(expected)}（{'一致' if same else '不一致'}）")
     return (
         f"续聊参数与上一轮不一致。字段对照：{'；'.join(rows) or '（无）'}。"
-        f"修正建议（可复制）：省略 account 与 backend（执行者与账号由统一队列按上一轮自动钉住）；"
+        f"修正建议（可复制）：省略 backend（执行者与账号由统一队列按上一轮自动钉住）；"
         f"cwd 传回 {_display_scope_value(previous.get('cwd'))}。"
     )
 
@@ -131,11 +130,9 @@ def _inherit_continue_from(ctx: McpContext, args: dict) -> tuple[dict, dict | No
         code = str(exc) if isinstance(exc, ValueError) else "E_BAD_MANAGED_RUN_ID"
         raise _continue_error(code) from exc
     explicit_backend = args.get("backend").strip() if isinstance(args.get("backend"), str) and args.get("backend").strip() else None
-    explicit_account = args.get("account")
     explicit_cwd = args.get("cwd")
     if (
-        (explicit_account is not None and explicit_account != previous.get("managedAccount"))
-        or (explicit_cwd is not None and _realpath(explicit_cwd) != previous["cwd"])
+        (explicit_cwd is not None and _realpath(explicit_cwd) != previous["cwd"])
         or (explicit_backend is not None and backend_name(explicit_backend) != previous["backend"])
     ):
         raise _continue_error("E_MANAGED_SCOPE_MISMATCH", args=args, previous=previous)
@@ -143,6 +140,8 @@ def _inherit_continue_from(ctx: McpContext, args: dict) -> tuple[dict, dict | No
         **args,
         "cwd": previous["cwd"],
         "managedSession": True,
+        "ownerSessionId": (args["ownerSessionId"] if args.get("ownerSessionId") is not None
+                           else previous.get("ownerSessionId")),
         "contextWindow": args.get("contextWindow") or previous.get("contextWindow"),
         "access": args.get("access", previous.get("access")),
     }
@@ -206,8 +205,8 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             "detail": orders.PANEL_MODEL_SETTINGS_DETAIL, "isError": True,
         }
 
-    scope = ctx.session_scope(args)
     args, previous = _inherit_continue_from(ctx, args)
+    scope = ctx.session_scope(args)
     raw_backend = args.get("backend")
     if raw_backend is not None and not isinstance(raw_backend, str):
         return {"accepted": False, "error": "E_BAD_BACKEND", "detail": "backend 必须是字符串；留空即由统一队列自动分配", "isError": True}
@@ -292,7 +291,7 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
         except ValueError as exc:
             raise _ToolError(str(exc), "parentRunId 归属校验未通过（父订单须存在且同 cwd/owner，防伪造归属）") from exc
     if managed:
-        order.update(managedSession=True, ownerSessionId=args.get("ownerSessionId"))
+        order["managedSession"] = True
         if web_direct:
             policy = executor_policy.read(backend)
             order.setdefault("access", executor_policy.execution_access(policy))

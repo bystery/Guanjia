@@ -11,10 +11,10 @@ import concurrent.futures
 import hashlib
 import json
 import time
+import traceback
 from pathlib import Path
 
-from . import runs_store
-from .fs_safety import read_json_dict
+from . import orders, runs_store
 from .run_results import derive_public_result
 from .runtime_config import runs_root
 from .storage import STATE_FILENAME as ORCHESTRATOR_STATE_FILENAME, file_lock, write_json
@@ -188,7 +188,12 @@ class Orchestrator:
             "plan_revision": state.get("plan_revision"),
             "state_dir": str(self.state_dir),
             "attempt": state["tasks"][tid]["attempts"],
+            "run_id": state["tasks"][tid]["run_id"],
             "backend": task.get("backend", ""),
+            "verified_tasks": {
+                dep: (row["updated_at"], row.get("run_id"))
+                for dep, row in state["tasks"].items() if row["status"] == "verified"
+            },
   # 授权附件随派工入参透传（executor 组单后以 keyword-only
   # attachments=order.get("attachments") or [] 调 backend，见 backends）。
             "attachments": list(task.get("attachments") or []),
@@ -199,14 +204,10 @@ class Orchestrator:
     def _call_executor(task: dict, ctx: dict, executor) -> tuple[bool, str, list, str]:
         """只跑 executor（可在线程中调用，不触状态）。返回 (ok, error, artifacts, run_id)。
         run_id：executor 返回值可携带的 "run_id"（原始 runId 关联），缺省 ""。"""
-        run_id = ""
-        try:
-            result = executor(task, ctx)
-        except Exception as exc:  # executor 异常 → failed
-            return False, "%s: %s" % (type(exc).__name__, exc), [], run_id
+        result = executor(task, ctx)
         if not isinstance(result, dict):
-            return False, "E_BAD_EXECUTOR_RESULT", [], run_id
-        run_id = str(result.get("run_id") or "")
+            raise TypeError("E_BAD_EXECUTOR_RESULT: executor 必须返回任务回执")
+        run_id = str(result.get("run_id") or ctx["run_id"])
         if not result.get("submitted"):
             return False, str(result.get("error") or "not submitted"), [], run_id
         if not result.get("verified"):
@@ -217,17 +218,37 @@ class Orchestrator:
     def _dispatch(self, tid: str, state: dict) -> tuple[bool, str, list, str]:
         """调用注入的 executor。返回 (ok, error, artifacts, run_id)。"""
         task, ctx = self._task_ctx(tid, state)
-        return self._call_executor(task, ctx, self.executor)
+        try:
+            return self._call_executor(task, ctx, self.executor)
+        except Exception as exc:
+            return self._executor_failure(state["tasks"][tid], exc)
+
+    @staticmethod
+    def _executor_failure(task_state: dict, exc: Exception) -> tuple[bool, str, list, str]:
+        trace = traceback.format_exc()
+        run_id = task_state["run_id"]
+        row = runs_store.get(run_id)
+        code = "E_WORKFLOW_TASK_EXCEPTION"
+        if row is not None:
+            chain = runs_store.result_of(row)
+            if chain is None or derive_public_result(
+                chain.get("receipt"), chain, runs_store.order_of(row)
+            )["status"] == "unknown":
+                code = "E_EXECUTION_UNKNOWN"
+        error = f"{code}: {type(exc).__name__}: {exc}"
+        Orchestrator._trace(task_state, "executor_exception", run_id=run_id,
+                            detail=error, traceback=trace)
+        return False, error, [], run_id
 
     def _apply_result(self, st: dict, tid: str, ok: bool, err: str, artifacts: list,
                       run_id: str, done: set, failed: set) -> None:
         """将单次 executor 结果落入任务状态与 history（仅主线程调用，不含 blocked 传播）。"""
+        st["run_id"] = run_id
+        st.pop("queueWait", None)
         if ok:
             st["status"] = "verified"
             st["artifacts"] = artifacts
             st["error"] = ""
-            if run_id:
-                st["run_id"] = run_id  # 原 runId 关联落账
             done.add(tid)
         else:
             st["status"] = "failed"
@@ -308,14 +329,15 @@ class Orchestrator:
   # 合并 plan task（补 cwd/backend 等 plan 字段）与状态记录（status/history 等）
             merged = dict(self.dag.task(tid) or {"id": tid})
             merged.update(t)
-            d = self._dispatched_disposition(merged, self.state_dir)
+            d = self._dispatched_disposition(merged)
             action = d.get("action")
             if action in ("settle_done", "settle_failed"):
                 accepted = action == "settle_done"
                 t["status"] = "verified" if accepted else "failed"
                 t["error"] = "" if accepted else str(d.get("error") or "receipt accepted=False")
+                t.pop("queueWait", None)
                 if accepted:
-                    t["artifacts"] = list(t.get("artifacts") or [])
+                    t["artifacts"] = d["artifacts"]
                 if d.get("run_id"):
                     t["run_id"] = d["run_id"]  # 补账同时落 runId 关联
                 self._trace(t, "resume_settle_receipt_done" if accepted
@@ -351,30 +373,20 @@ class Orchestrator:
             self._save(state)
         return out
 
-    def _latest_run_id(self, task: dict) -> str:
-        """取该任务最近一次已知 run_id（轨迹）：优先 task["run_id"]（成功落账），
-        否则取 history 中最后一条带 run_id 的轨迹（append 序即时间序）。
-        找不到 → ""（调用方按无 receipt 处理）。"""
-        rid = ""
-        for h in task.get("history") or []:
-            r = str((h or {}).get("run_id") or "")
-            if r:
-                rid = r
-        if task.get("run_id"):
-            rid = str(task["run_id"])
-        return rid
-
-    def _dispatched_disposition(self, task: dict, state_dir: Path) -> dict:
-        run_id = self._latest_run_id(task)
+    def _dispatched_disposition(self, task: dict) -> dict:
+        run_id = task.get("run_id") or (task.get("queueWait") or {}).get("runId")
         row = runs_store.get(run_id) if run_id else None
-        if row is None:
-            return {"action": "needs_escalation", "run_id": run_id, "detail": "缺少 SQLite 派工记录，保持原任务等待核对。"}
+        if row is None or row["task_id"] != task["id"]:
+            return {"action": "needs_escalation", "run_id": run_id,
+                    "detail": "缺少与当前任务关联的 SQLite 派工记录，保持原任务等待核对。"}
         if row["finished_at"] is None:
             return {"action": "keep", "run_id": run_id, "detail": "派工仍在途，等待同一 runId。"}
-        if row["state"] == "unknown":
+        chain = runs_store.result_of(row)
+        result = derive_public_result(chain.get("receipt"), chain, chain["order"])
+        if result["status"] == "unknown":
             return {"action": "needs_review", "run_id": run_id, "detail": "投递终态未知，保持原任务等待核对。"}
-        return {"action": "settle_done" if row["accepted"] else "settle_failed", "run_id": run_id,
-                "error": row["error_code"], "detail": "按 SQLite 业务验收事实收口。"}
+        return {"action": "settle_done" if result["accepted"] else "settle_failed", "run_id": run_id,
+                "error": chain.get("error"), "artifacts": result["artifacts"]}
 
     def _run_loop(self, state: dict, max_stages: int | None, recover: bool = False,
                   parallel: bool = False, no_recover: set | None = None) -> dict:
@@ -416,11 +428,7 @@ class Orchestrator:
                     continue
                 tid = cand[0]
                 st = tasks[tid]
-                if st["status"] == "pending":
-                    st["status"] = "ready"
-                    self._save(state)
-                st["status"] = "dispatched"
-                st["attempts"] += 1
+                self._begin_dispatch(st)
                 self._save(state)
 
                 ok, err, artifacts, run_id = self._dispatch(tid, state)
@@ -436,17 +444,18 @@ class Orchestrator:
                 break
         return self._summary_from_state(state)
 
+    @staticmethod
+    def _begin_dispatch(task_state: dict) -> None:
+        task_state.pop("queueWait", None)
+        task_state.update(status="dispatched", run_id=orders.new_run_id(), updated_at=_now())
+        task_state["attempts"] += 1
+
     def _dispatch_batch(self, cand: list, state: dict, done: set, failed: set) -> bool:
         """阶段内并行派发一批同阶段任务：主线程先记 dispatched，回收结果后统一写回并传播 blocked。"""
         tasks = state["tasks"]
         t0: dict = {}
         for tid in cand:
-            st = tasks[tid]
-            if st["status"] == "pending":
-                st["status"] = "ready"
-            st["status"] = "dispatched"
-            st["attempts"] += 1
-            st["updated_at"] = _now()
+            self._begin_dispatch(tasks[tid])
             t0[tid] = time.monotonic()
         self._save(state)
 
@@ -459,7 +468,10 @@ class Orchestrator:
                 futs[pool.submit(self._call_executor, task, ctx, self.executor)] = tid
             for fut in concurrent.futures.as_completed(futs):
                 tid = futs[fut]
-                results[tid] = fut.result()  # _call_executor 不抛异常
+                try:
+                    results[tid] = fut.result()
+                except Exception as exc:
+                    results[tid] = self._executor_failure(tasks[tid], exc)
 
         any_failed = False
         for tid in cand:

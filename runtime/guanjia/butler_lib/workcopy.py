@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fnmatch
-import json
 import os
 import shutil
 import subprocess
@@ -11,7 +10,9 @@ import time
 from pathlib import Path
 
 from .backends import get_backend
+from .fs_safety import is_link_or_junction, rmtree_force
 from .orders import backend_name
+from .path_security import realpath, scoped_file, within
 
 _COPY_IGNORE_DIRS = {
     ".git", "__pycache__", ".pytest_cache", ".mypy_cache",
@@ -29,13 +30,13 @@ def isolation_groups(plan: dict) -> dict:
         return {}
     groups: dict[str, list] = {}
     for t in plan.get("tasks") or []:
-        backend = backend_name(t.get("backend"))
-        if backend is not None:
-            try:
-                if get_backend(backend).reply_only:
-                    continue
-            except Exception:
-                pass
+        route = t.get("backend") or t.get("pinnedBackend")
+        if route:
+            backend = backend_name(route)
+            if backend is None:
+                raise ValueError(f"E_UNKNOWN_BACKEND: task[{t.get('id')}]: {route!r}")
+            if get_backend(backend).reply_only:
+                continue
         cwd = t.get("cwd") or plan.get("cwd")
         if not cwd:
             continue
@@ -60,7 +61,7 @@ def workflow_parallelism(plan: dict) -> int:
         if not isinstance(raw_cwd, str) or not Path(raw_cwd).is_absolute():
             raise ValueError("并行任务需要独立的绝对工作目录")
         cwd = Path(raw_cwd).resolve()
-        if any(not Path(path).resolve().is_relative_to(cwd) for path in (task.get("allowedPaths") or ())):
+        if any(not within(scoped_file(path, cwd), [cwd]) for path in (task.get("allowedPaths") or ())):
             raise ValueError("并行任务的允许路径必须留在各自的工作目录内")
         if task.get("id") in isolated:
             cwd = cwd / "workcopies" / str(task.get("id"))
@@ -84,8 +85,8 @@ def workflow_dependency_warnings(plan: dict) -> list[str]:
     )
     return [
         f"maxParallel={workers} 且多任务共享同一目录（{involved}）且有 deps 依赖边：并行+共享目录"
-        "会做 workcopy 隔离，上游任务产物对下游任务不可见；如需文件传递请改串行"
-        "（maxParallel=1）或让各任务用独立目录"
+        "会做 workcopy 隔离，下游只继承最近验证的同目录上游副本。需汇总多份上游产物时，请安排串行"
+        "（maxParallel=1）或在独立目录间显式交接文件。"
     ]
 
 
@@ -138,7 +139,10 @@ def _worktree_eligible(seed: Path) -> bool:
     if result.returncode != 0:
         return False
     try:
-        return Path((result.stdout or "").strip()).resolve() == seed.resolve()
+        if Path(result.stdout.strip()).resolve() != seed.resolve():
+            return False
+        head = _git_run(seed, "rev-parse", "--verify", "--quiet", "HEAD")
+        return head.returncode == 0
     except OSError:
         return False
 
@@ -165,23 +169,16 @@ def _copy_filtered(seed: Path, dest: Path, rel: str) -> None:
 def _git_worktree_create(seed: Path, dest: Path) -> bool:
     if not _worktree_eligible(seed):
         return False
-    try:
-        result = _git_run(seed, "worktree", "add", "--detach", str(dest), "HEAD")
-    except OSError:
-        return False
-    if result.returncode != 0:
-        return False
+    result = _git_run(seed, "worktree", "add", "--detach", str(dest), "HEAD")
+    result.check_returncode()
     try:
         dirty = _git_paths(seed, "diff", "HEAD", "--name-only")
         untracked = _git_paths(seed, "ls-files", "--others", "--exclude-standard")
         for rel in [*dirty, *untracked]:
             _copy_filtered(seed, dest, rel)
     except (OSError, ValueError):
-        try:
-            _git_run(seed, "worktree", "remove", "--force", str(dest))
-        except OSError:
-            pass
-        return False
+        _git_run(seed, "worktree", "remove", "--force", str(dest)).check_returncode()
+        raise
     return True
 
 
@@ -197,32 +194,29 @@ def _dep_ids_transitive(task_id: str, tasks_by_id: dict) -> list[str]:
     return seen
 
 
-def _completion_seq(ctx: dict, ledger: dict) -> dict[str, int]:
-    entries: list[tuple[float, str]] = []
-    try:
-        with ledger["lock"]:
-            for tid, ts in (ledger.get("completed_at") or {}).items():
-                entries.append((float(ts), str(tid)))
-    except Exception:
-        pass
-    try:
-        seen = {tid for _, tid in entries}
-        state = json.loads(
-            (Path(ctx.get("state_dir") or "") / "orchestrator-state.json").read_text(encoding="utf-8")
-        )
-        for tid, t in (state.get("tasks") or {}).items():
-            tid = str(tid)
-            if not isinstance(t, dict) or t.get("status") != "verified" or tid in seen:
-                continue
-            try:
-                ts = time.mktime(time.strptime(str(t.get("updated_at") or ""), "%Y-%m-%dT%H:%M:%S"))
-            except (TypeError, ValueError):
-                continue
-            entries.append((ts, tid))
-    except Exception:
-        pass
-    entries.sort(key=lambda e: (e[0], e[1]))
-    return {tid: i for i, (_, tid) in enumerate(entries)}
+def _copy_order_paths(task: dict, source: Path, dest: Path) -> dict:
+    def mapped(raw: str) -> str:
+        resolved = realpath(scoped_file(raw, source))
+        if resolved is None or not Path(resolved).is_relative_to(source):
+            raise ValueError(f"E_PATH_ESCAPES: task[{task['id']}] 工作副本路径越界: {raw!r}")
+        target = dest / Path(resolved).relative_to(source)
+        target_resolved = realpath(target)
+        if target_resolved is None or not Path(target_resolved).is_relative_to(dest):
+            raise ValueError(f"E_PATH_ESCAPES: task[{task['id']}] 工作副本目标越界: {target}")
+        return str(target)
+
+    def entry(item):
+        if isinstance(item, dict):
+            return {**item, "path": mapped(item["path"])} if item.get("path") else item
+        return mapped(str(item))
+
+    fields = {}
+    for key in ("allowedPaths", "expectedArtifacts", "outputs", "artifacts"):
+        if task.get(key) is not None:
+            fields[key] = [entry(item) for item in task[key]]
+    if task.get("acceptance") is not None:
+        fields["acceptance"] = [entry(item) for item in task["acceptance"]]
+    return fields
 
 
 def ensure_work_copy(task: dict, ctx: dict, iso_map: dict, plan: dict, ledger: dict) -> None:
@@ -231,32 +225,34 @@ def ensure_work_copy(task: dict, ctx: dict, iso_map: dict, plan: dict, ledger: d
     if not src_key:
         return
     wc_root = Path(ctx.get("state_dir") or ".") / "workcopies"
-    dest = wc_root / tid
-    seed = Path(src_key)
+    dest = wc_root.resolve() / tid
+    if (is_link_or_junction(wc_root) or dest.parent != wc_root.resolve()
+            or dest.resolve() != dest or is_link_or_junction(dest)):
+        raise ValueError(f"E_BAD_PLAN: 副本路径越界 taskId={tid!r}")
+    source = seed = Path(src_key)
+    remapped = _copy_order_paths(task, source, dest)
     if not dest.exists():
         tasks_by_id = {str(t.get("id")): t for t in plan.get("tasks") or []}
-        seq = _completion_seq(ctx, ledger)
+        verified = ctx["verified_tasks"]
+        with ledger["lock"]:
+            completed_at = dict(ledger["completed_at"])
         best: Path | None = None
-        best_seq = -1
+        best_key = None
         for dep in _dep_ids_transitive(tid, tasks_by_id):
-            if iso_map.get(dep) != src_key:
+            if iso_map.get(dep) != src_key or dep not in verified:
                 continue
             cand = wc_root / dep
-            try:
-                if not cand.is_dir():
-                    continue
-            except OSError:
+            if not cand.is_dir():
                 continue
-            dseq = seq.get(dep, -1)
-            if best is None or dseq > best_seq:
-                best, best_seq = cand, dseq
+            stamp = completed_at.get(dep)
+            if stamp is None:
+                stamp = time.mktime(time.strptime(verified[dep][0], "%Y-%m-%dT%H:%M:%S"))
+            key = (stamp, dep)
+            if best_key is None or key > best_key:
+                best, best_key = cand, key
         if best is not None:
             seed = best
         wc_root.mkdir(parents=True, exist_ok=True)
-        try:
-            dest.resolve().relative_to(wc_root.resolve())
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"E_BAD_PLAN: 副本路径越界 taskId={tid!r}") from exc
         mode = "git_worktree" if _git_worktree_create(seed, dest) else "copytree"
         if mode == "copytree":
             def _ignore(dirpath, names, _root=Path(seed)):
@@ -269,10 +265,19 @@ def ensure_work_copy(task: dict, ctx: dict, iso_map: dict, plan: dict, ledger: d
                     ignored.update(n for n in names if n in _SHARED_RUNTIME_DIRS)
                 return ignored
 
-            shutil.copytree(seed, dest, ignore=_ignore)
+            try:
+                shutil.copytree(seed, dest, ignore=_ignore)
+            except OSError:
+                if dest.is_dir():
+                    rmtree_force(dest)
+                raise
     else:
         mode = "reused"
-    task["cwd"] = str(dest)
-    task["allowedPaths"] = []
+    for key, entries in remapped.items():
+        for item in entries:
+            target = item.get("path") if isinstance(item, dict) else item
+            if target and not within(target, [dest]):
+                raise ValueError(f"E_PATH_ESCAPES: task[{tid}] 工作副本目标越界: {key}: {target}")
+    task.update(remapped, cwd=str(dest))
     with ledger["lock"]:
         ledger.setdefault("created", []).append({"task": tid, "path": str(dest), "seed": str(seed), "mode": mode})

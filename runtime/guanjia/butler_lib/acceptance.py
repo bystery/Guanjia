@@ -61,19 +61,7 @@ def accept_order(
     delivered_reply = isinstance(reply, str) and bool(reply.strip())
     if not has_declared_acceptance(order):
         state = contract.dispatch_state(receipt) if receipt else None
-        unverified = (
-            state == contract.UNKNOWN
-            and (receipt or {}).get("error_code") in contract.NATIVE_UNVERIFIED_CODES
-            and reply_integrity(receipt) == "complete"
-            and (
-                (receipt or {}).get("projectVerified") is True
-                or (
-                    isinstance((receipt or {}).get("verification"), dict)
-                    and receipt["verification"].get("project") == "match"
-                )
-            )
-        )
-        received = delivered_reply and (state == contract.COMPLETED or unverified)
+        received = delivered_reply and state == contract.COMPLETED
         return {
             "submitted": received,
             "verified": None,
@@ -144,8 +132,7 @@ def accept_order(
         add(f"{label}:minBytes>={min_bytes}", cond_size, f"bytes={st.st_size}")
         if content is not None:
             add(f"{label}:contains", cond_contains, f"contains={ea['contains']!r}")
-        if cond_size and cond_contains and (fresh or idempotent):
-            artifacts.append({"path": str(fp), "mtime_ns": st.st_mtime_ns})
+        artifacts.append({"path": str(fp), "mtime_ns": st.st_mtime_ns})
 
     for i, ac in enumerate(order.get("acceptance") or []):
         ac = ac or {}

@@ -10,19 +10,11 @@ _GUANJIA_ROOT = str(Path(__file__).resolve().parents[1] / "guanjia")
 if _GUANJIA_ROOT not in sys.path:
     sys.path.insert(0, _GUANJIA_ROOT)
 
-from butler_lib import db, dispatch_contract, monitor, runs_store
+from butler_lib import db, monitor, run_results, runs_store
 
 
 def _emit(event: dict) -> None:
     print(json.dumps(event, ensure_ascii=False, separators=(",", ":")), flush=True)
-
-
-def _resolve_outcome(state: str | None, accepted: bool, uncertain: bool) -> str:
-    if uncertain:
-        return "uncertain"
-    if state == "completed":
-        return "succeeded" if accepted else "uncertain"
-    return state if state in ("failed", "cancelled", "not_sent") else "uncertain"
 
 
 def main(data_dir: str, run_id: str, request_id: str = "") -> int:
@@ -51,14 +43,12 @@ def main(data_dir: str, run_id: str, request_id: str = "") -> int:
                         watchdog_fired = True
             chain = runs_store.result_of(row)
             if chain is not None:
-                receipt = chain.get("receipt") or {}
-                state = row["dispatch_state"] or row["state"]
-                accepted = bool(row["accepted"])
-                uncertain = dispatch_contract.delivery_uncertain(receipt) or bool(chain.get("deliveryUncertain"))
+                result = run_results.derive_public_result(chain.get("receipt"), chain, chain["order"])
+                outcome = {"completed": "succeeded", "unknown": "uncertain"}.get(result["status"], result["status"])
                 _emit({"type": "guanjia.completed", **ident,
                        "eventId": (chain.get("notification") or {}).get("eventId"),
-                       "dispatchState": state, "accepted": accepted,
-                       "outcome": _resolve_outcome(state, accepted, uncertain), "error": chain.get("error")})
+                       "dispatchState": result["dispatchState"], "accepted": result["accepted"],
+                       "outcome": outcome, "error": None if result["accepted"] else chain.get("error")})
                 return 0
             if not watchdog_fired and time.monotonic() - started >= monitor.DEFAULT_WATCHDOG_SECONDS:
                 watchdog_fired = True

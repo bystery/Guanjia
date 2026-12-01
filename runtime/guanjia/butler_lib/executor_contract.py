@@ -1,4 +1,4 @@
-"""将原生回执归一为七类执行结局，保留上游恢复时间和原始证据。"""
+"""将原生回执归一为执行结局，保留上游恢复时间和原始证据。"""
 from __future__ import annotations
 
 import math
@@ -19,6 +19,7 @@ CATEGORY_OK = "ok"
 CATEGORY_MODEL_UNAVAILABLE = "model_unavailable"
 CATEGORY_RATE_LIMITED = "rate_limited"
 CATEGORY_ACCOUNT_UNAVAILABLE = "account_unavailable"
+CATEGORY_EXECUTOR_UNAVAILABLE = "executor_unavailable"
 CATEGORY_TASK_FAILED = "task_failed"
 CATEGORY_QUEUED = "queued"
 CATEGORY_TRANSIENT = "transient"
@@ -43,6 +44,7 @@ ALL_CATEGORIES = frozenset({
     CATEGORY_MODEL_UNAVAILABLE,
     CATEGORY_RATE_LIMITED,
     CATEGORY_ACCOUNT_UNAVAILABLE,
+    CATEGORY_EXECUTOR_UNAVAILABLE,
     CATEGORY_TASK_FAILED,
     CATEGORY_QUEUED,
     CATEGORY_TRANSIENT,
@@ -61,6 +63,29 @@ _ACCOUNT_UNAVAILABLE_CODES = frozenset({
     "E_ACCOUNT_UNAVAILABLE",
     "E_ACCOUNT_IDENTITY_UNVERIFIED",
     "E_MANAGED_ACCOUNT_CHANGED",
+    "E_MANAGED_ACCOUNT_CONFIG_REQUIRED",
+    "E_ZCODE_GUARD_IO",
+})
+
+# 本轮未送达，执行者的能力或环境无法承接，不计入账号失败。
+_EXECUTOR_REFUSAL_CODES = frozenset({
+    "E_PROMPT_TRANSPORT_LIMIT",
+    "E_BACKEND_UNAVAILABLE",
+    "E_EXECUTOR_DISABLED",
+    "E_CONTEXT_WINDOW_UNSUPPORTED",
+    "E_EFFORT_UNSUPPORTED",
+    "E_SESSION_EXECUTOR_NOT_ALLOWED",
+    "E_SESSION_SETUP_TIMEOUT",
+    "E_EXECUTOR_POLICY_INVALID",
+    "E_NATIVE_SESSION_UNSUPPORTED",
+    "E_WEB_DEFAULT_ONLY",
+    "E_ATTACHMENT_UNSUPPORTED",
+})
+
+# 本地 ZCode 保持窗按账号生效，沿用限流退避与换账号语义。
+_ACCOUNT_HOLD_CODES = frozenset({
+    "E_ZCODE_405_COOLDOWN",
+    "E_ZCODE_PREVIOUS_TURN_UNVERIFIED",
 })
 
 # 回执中明确的 429 限流标记值（HTTP 态码/错误码字面量）。
@@ -200,8 +225,10 @@ def outcome_from_receipt(
     elif (code in _MODEL_UNAVAILABLE_CODES
           or (state == NOT_SENT and QuotaDenial.from_receipt(receipt))):
         category = CATEGORY_MODEL_UNAVAILABLE
-    elif rate_limited:
+    elif rate_limited or (state == NOT_SENT and code in _ACCOUNT_HOLD_CODES):
         category = CATEGORY_RATE_LIMITED
+    elif state == NOT_SENT and code in _EXECUTOR_REFUSAL_CODES:
+        category = CATEGORY_EXECUTOR_UNAVAILABLE
     elif code in _ACCOUNT_UNAVAILABLE_CODES or code in extra_account_codes:
         category = CATEGORY_ACCOUNT_UNAVAILABLE
     elif transient:

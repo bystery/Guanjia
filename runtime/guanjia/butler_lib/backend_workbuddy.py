@@ -60,7 +60,6 @@ def dispatch_workbuddy_cli(prompt: str, cwd: Path, config_dir: Path, model: str,
         "CODEBUDDY_FORCE_LITE_WB_BUNDLE": "1",
         "CODEBUDDY_IS_SANDBOX": "1",
     }
-    copied_config.write_bytes(Path(product_config_src).read_bytes())
     env.update(CODEBUDDY_CONFIG_DIR=str(config_dir), ACC_PRODUCT_CONFIG_PATH=str(copied_config))
     full_env = _credential_env()
     full_env.update(env)
@@ -77,6 +76,7 @@ def dispatch_workbuddy_cli(prompt: str, cwd: Path, config_dir: Path, model: str,
     started = time.monotonic()
     log_base = config_dir / "workbuddy-cli"
     try:
+        copied_config.write_bytes(Path(product_config_src).read_bytes())
         proc = subprocess.run(args, cwd=str(cwd), env=full_env, capture_output=True, creationflags=NO_WINDOW,
                               timeout=timeout_s, shell=False)
         code, out, err = proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
@@ -346,19 +346,20 @@ def _models(region: str, pool: list, *, cli: InstallPath | None = None) -> tuple
             if not isinstance(model, dict) or not isinstance(model.get("id"), str):
                 continue
             model_id = model["id"]
-            record = by_id.setdefault(model_id, {"id": model_id, "name": model.get("name") or model_id,
-                                                "offers": []})
-            if models:
-                record["offers"].append({"account": str(entry["account"]),
-                                         "creditMultiplier": _multiplier(model.get(
-                                             "creditMultiplier" if verified and not native else "credits")),
-                                         "reasoning": model.get("reasoning"),
-                                         "efforts": _EFFORTS if model.get("reasoning") is not False else (),
-                                         "inputTokenLimit": model.get("maxInputTokens"),
-                                         **({"contextWindows": workbuddy_context.choices(model)}
-                                            if editable_context and native else {}),
-                                         "promotions": promotions.get(model_id) or model.get("promotions") or [],
-                                         "evidence": "live" if verified else "local_config"})
+            record = by_id.setdefault(model_id, {
+                "id": model_id, "name": model.get("name") or model_id, "selectable": True, "offers": [],
+            })
+            record["offers"].append({
+                "account": str(entry["account"]),
+                "creditMultiplier": _multiplier(model.get("creditMultiplier" if verified and not native else "credits")),
+                "reasoning": model.get("reasoning"),
+                "efforts": _EFFORTS if model.get("reasoning") is not False else (),
+                "inputTokenLimit": model.get("maxInputTokens"),
+                **({"contextWindows": workbuddy_context.choices(model)} if editable_context and native else {}),
+                "promotions": promotions.get(model_id) or model.get("promotions") or [],
+                "evidence": "live" if verified else "local_config",
+                "selectable": True,
+            })
     return list(by_id.values()), unknown, "WorkBuddy CLI 目录"
 
 
@@ -369,8 +370,10 @@ def _run(default_config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
     entry = {**profile["accountEntry"], "configSrc": config}
     status = workbuddy_account.ensure(entry, region)
     if status["status"] != "ready":
-        return attach_facts(not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED", credentialStatus=status),
-                            requested_model=profile["model"])
+        return attach_facts(
+            not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED", credentialStatus=status["status"], credentialDetails=status),
+            requested_model=profile["model"],
+        )
     if denial := _context_denial(cli, region, profile, entry):
         return attach_facts(denial, requested_model=profile["model"])
     config_dir = Path(tempfile.mkdtemp(prefix="wb-attempt-", dir=run_dir))
@@ -421,8 +424,10 @@ def _managed_run(config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
         profile = {**profile, "accountEntry": {**profile["accountEntry"], "configSrc": config}}
     status = workbuddy_account.ensure(profile["accountEntry"], region)
     if status["status"] != "ready":
-        return attach_facts(not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED", credentialStatus=status),
-                            requested_model=profile["model"])
+        return attach_facts(
+            not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED", credentialStatus=status["status"], credentialDetails=status),
+            requested_model=profile["model"],
+        )
     if denial := _context_denial(cli, region, profile, profile["accountEntry"]):
         return attach_facts(denial, requested_model=profile["model"])
     command = [NODE.require(), cli.require()]
@@ -432,19 +437,19 @@ def _managed_run(config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
     return workbuddy_session.confirm_session_status(receipt, backend, profile["account"])
 
 
-def _backend(name: str, region: str, account: str, config: str | None, cli: InstallPath, order: int) -> Backend:
+def _backend(name: str, region: str, account: str, config: str | None, cli: InstallPath) -> Backend:
     return Backend(partial(_run, config, cli, backend=name, region=region), partial(_models, region, cli=cli),
                    (config,) if config else (), None, _PERMISSION,
                    permission_options=(("full", "bypassPermissions · -y"), ("accept-edits", "acceptEdits")),
                    display_name="WorkBuddy AI" if region == "global" else "WorkBuddy 国内版",
                    aliases=(r"workbuddy[\s.·\-]*ai",) if region == "global" else (r"workbuddy",),
-                   automatic_order=order, default_account=account,
+                   default_account=account,
                    account_defaults=(("configSrc", config),) if config else (), install_paths=(NODE, cli),
                    managed_run=partial(_managed_run, config, cli, backend=name, region=region), managed_account_selection=True,
                    stall_seconds=120, native_accounts_only=True,
                    quota=partial(workbuddy_account.quota, region),
                    browser_login=workbuddy_login.browser_login(region, cli),
-                   catalog_policy=CatalogPolicy(cache_tag="cli-v5", offer_evidence="live"), can_set_context=True,
+                   catalog_policy=CatalogPolicy(cache_tag="cli-v7", offer_evidence="live"), can_set_context=True,
                    project_rule_files=("CODEBUDDY.md", "AGENTS.md"),
                    managed_efforts=_EFFORTS,
                    temp_dir_prefixes=("wb-attempt-",),
@@ -452,6 +457,6 @@ def _backend(name: str, region: str, account: str, config: str | None, cli: Inst
 
 
 BACKENDS = {
-    "workbuddy": _backend("workbuddy", "cn", "cn", WB_PRODUCT_CONFIG_SRC, WB_CLI, 10),
-    "workbuddy_ai": _backend("workbuddy_ai", "global", "ai", WB_AI_PRODUCT_CONFIG_SRC, WB_AI_CLI, 20),
+    "workbuddy": _backend("workbuddy", "cn", "cn", WB_PRODUCT_CONFIG_SRC, WB_CLI),
+    "workbuddy_ai": _backend("workbuddy_ai", "global", "ai", WB_AI_PRODUCT_CONFIG_SRC, WB_AI_CLI),
 }

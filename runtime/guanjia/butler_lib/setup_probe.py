@@ -43,24 +43,22 @@ def manual_paths(overrides: dict) -> dict:
             if not root.is_absolute() or not root.is_dir():
                 raise ValueError("安装路径不存在；请选择安装根目录或可执行文件")
             spec = settings[key]
-            executable_names = {
-                Path(path).name for path in spec.candidates if Path(path).suffix.lower() == ".exe"
-            }
-            if Path(spec.default).suffix.lower() == ".exe":
-                executable_names.add(Path(spec.default).name)
-            executable_names.update(
-                (name if name.lower().endswith(".exe") else name + ".exe") for name in spec.commands
-            )
+            default = Path(spec.default)
+            relative = [default] if spec.default and not default.is_absolute() else []
+            if spec.windows_product:
+                relative.append(Path(spec.windows_product[1]))
+            names = [
+                *(path.name for path in relative),
+                *(path.name for path in spec.candidates),
+                *(name + ".exe" if not Path(name).suffix else name for name in spec.commands),
+            ]
             if key == BROWSER_EXE.key:
-                executable_names = {"chrome.exe", "msedge.exe"}
+                relative.extend((Path("Application/chrome.exe"), Path("Application/msedge.exe")))
+                names = ["chrome.exe", "msedge.exe"]
             subdirs = ("", "bin", "Application", "app", "current", "resources", "resources/bin", "dist", "versions/current")
-            for subdir in subdirs:
-                for name in executable_names:
-                    resolved = _existing(str(root / subdir / name))
-                    if resolved:
-                        break
-                if resolved:
-                    break
+            paths = [*relative, *(Path(subdir) / name for subdir in subdirs for name in names)]
+            resolved = next((found for path in dict.fromkeys(paths)
+                             if (found := _existing(str(root / path)))), None)
             if not resolved:
                 raise ValueError("安装根目录中未找到对应程序，请直接选择可执行文件或其所在目录")
         if key == BROWSER_EXE.key and Path(resolved).name.lower() not in ("chrome.exe", "msedge.exe"):
