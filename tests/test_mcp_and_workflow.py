@@ -244,6 +244,28 @@ class McpAndWorkflowTests(unittest.TestCase):
         hook_out = json.loads(hook.stdout)
         ctx = hook_out["hookSpecificOutput"]["additionalContext"]
         self.assertIn("test-sess-1", ctx)
+        self.assertIn("尚未完成执行账号配置", ctx)
+
+        hook_repeat = subprocess.run(
+            [sys.executable, str(_REPO_ROOT / "bin" / "first_run.py")],
+            input=json.dumps({"session_id": "test-sess-1", "cwd": str(self._base)}),
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(hook_repeat.returncode, 0, hook_repeat.stderr)
+        ctx_repeat = json.loads(hook_repeat.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn("尚未完成执行账号配置", ctx_repeat)
+
+        # 只要账号池已有启用账号（无需设置全局 catalog.selection），首次 hook 不应误报未配置。
+        configured_env = {**os.environ, "GUANJIA_DATA_DIR": str(self._base), "GUANJIA_RUNS_ROOT": str(self._base / "runs")}
+        hook_ready = subprocess.run(
+            [sys.executable, str(_REPO_ROOT / "bin" / "first_run.py")],
+            input=json.dumps({"session_id": "test-sess-ready", "cwd": str(self._base)}),
+            capture_output=True, text=True, env=configured_env, timeout=15,
+        )
+        self.assertEqual(hook_ready.returncode, 0, hook_ready.stderr)
+        ctx_ready = json.loads(hook_ready.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("test-sess-ready", ctx_ready)
+        self.assertNotIn("尚未完成执行账号配置", ctx_ready)
 
 
 if __name__ == "__main__":

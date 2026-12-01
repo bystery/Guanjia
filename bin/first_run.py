@@ -13,12 +13,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime" / "guanji
 from butler_lib import catalog, db, managed_cli, runtime_config
 
 
+def _already_configured(conn) -> bool:
+    return bool(
+        db.read_kv(conn, "onboarding.offered")
+        or conn.execute("SELECT 1 FROM account_pools WHERE enabled = 1 LIMIT 1").fetchone() is not None
+    )
+
+
 def _onboarding() -> str:
-    if catalog.read_selection() or db.get_kv("onboarding.offered"):
+    with db.connect() as conn:
+        if _already_configured(conn):
+            return ""
+    if catalog.read_selection():
         return ""
     url = runtime_config.panel_url()
     with db.transaction() as conn:
-        if db.read_kv(conn, "catalog.selection") or db.read_kv(conn, "onboarding.offered"):
+        if _already_configured(conn):
             return ""
         db.write_kv(conn, "onboarding.offered", {"offered": True})
     return (

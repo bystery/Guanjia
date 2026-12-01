@@ -13,18 +13,15 @@ from .backend_runtime import ModelDiscovery
 
 
 def read_selection() -> dict:
-    try:
-        value = db.get_kv("catalog.selection")
-        if (
-            isinstance(value, dict)
-            and isinstance(value.get("backend"), str)
-            and isinstance(value.get("model"), str)
-            and value["model"].strip()
-        ):
-            model, effort = get_backend(value["backend"]).parse_model(value["model"])
-            return {"backend": value["backend"], "model": model, **({"effort": effort} if effort else {})}
-    except (OSError, ValueError, KeyError):
-        pass
+    value = db.get_kv("catalog.selection")
+    if (
+        isinstance(value, dict)
+        and isinstance(value.get("backend"), str)
+        and isinstance(value.get("model"), str)
+        and value["model"].strip()
+    ):
+        model, effort = get_backend(value["backend"]).parse_model(value["model"])
+        return {"backend": value["backend"], "model": model, **({"effort": effort} if effort else {})}
     return {}
 
 
