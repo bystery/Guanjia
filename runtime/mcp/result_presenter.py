@@ -14,19 +14,21 @@ from butler_lib import (
     managed_cli,
     monitor,
     observation,
-    orchestrator,
     parent_chain,
     process_identity,
     recovery,
+    run_results,
 )
 from butler_lib.backends import REGISTRY, backend_name
 from butler_lib.dispatch_contract import (
     NATIVE_UNVERIFIED_CODES as _NATIVE_UNVERIFIED_CODES,
 )
 
-from butler_lib.storage import NATIVE_REPLY_FILENAME, read_native_reply
+from butler_lib.storage import NATIVE_REPLY_FILENAME, read_native_reply, write_atomic_text
 
 PARTIAL_PREVIEW_CHARS = 2000
+REPLY_PREVIEW_CHARS = 8000
+REPLY_PREVIEW_CHARS_ENV = "GUANJIA_REPLY_PREVIEW_CHARS"
 PARTIAL_REPLY_ACTION = "已有过程文本，核对已有产物，勿整单重派。"
 _PENDING_ACTION = (
     "继续查询同一 runId（guanjia_wait 或 guanjia_result）或等待完成通知；"
@@ -153,27 +155,13 @@ def _native_unverified_produced(native: dict, completion: dict, runner_state: st
     )
 
 
-def _public_view(receipt: dict | None, chain: dict | None, order: dict | None) -> dict | None:
-    derive = getattr(orchestrator, "derive_public_result", None)
-    if callable(derive):
-        try:
-            return derive(receipt or {}, chain or {}, order)
-        except Exception:
-            pass
-    return None
+def _public_view(receipt: dict | None, chain: dict | None, order: dict | None) -> dict:
+    return run_results.derive_public_result(receipt or {}, chain or {}, order)
 
 
 def _public_facts(receipt: dict | None, chain: dict | None, order: dict | None) -> dict:
     view = _public_view(receipt, chain, order)
-    if view is not None:
-        return {k: view[k] for k in ("facts", "configCompliant") if k in view}
-    out = {}
-    for src in (receipt, chain):
-        if isinstance(src, dict):
-            for key in ("facts", "configCompliant"):
-                if key in src and key not in out:
-                    out[key] = src[key]
-    return out
+    return {k: view[k] for k in ("facts", "configCompliant") if k in view}
 
 
 def _result_status(native: dict, completion: dict, *, awaiting_chain: bool, runner_state: str | None) -> str:
@@ -400,10 +388,6 @@ def result_for_run(
     if receipt and receipt.get("needs_review") is True and not receipt.get("dispatchState"):
         return _with_owner({"runId": run_id, "found": True, **receipt}, order, owner_mismatch)
     chain = read_result_record(run_dir / "chain-result.json", "CHAIN_RESULT")
-    if chain is None:
-        legacy_results = sorted(run_dir.glob("chain-result-*.json"))
-        if legacy_results:
-            chain = read_result_record(legacy_results[-1], "CHAIN_RESULT")
     awaiting_chain = chain is None and (run_dir / monitor.MONITOR_FILENAME).is_file()
     no_record = receipt is None and chain is None
     runner_state = observation.runner_state(run_dir, order, chain is not None) if (awaiting_chain or no_record) else None
@@ -474,8 +458,19 @@ def result_for_run(
             owner_mismatch,
         )
         out.update(pub)
-        out["reply"] = _effective_reply(native, completion)
+        reply = _effective_reply(native, completion)
+        out["reply"] = reply
+        if reply:
+            reply_file = _resolve_reply_file(run_dir, reply)
+            if reply_file:
+                out["replyFile"] = reply_file
         out["artifacts"] = (view.get("artifacts") or []) if view is not None else []
+        uncertain = bool(native.get("deliveryUncertain") or completion.get("deliveryUncertain"))
+        if uncertain:
+            out["deliveryUncertain"] = True
+            warnings = native.get("warnings") or completion.get("warnings")
+            if isinstance(warnings, list) and warnings:
+                out["warnings"] = warnings
         if status == "failed":
             out["reason"], _ = _failure_view(out["summary"].get("error"), error)
         obs = (
@@ -498,12 +493,18 @@ def result_for_run(
                 obs.update(unverified)
             out["userAction"] = "产物已验收、回复完整，但原生执行身份未核实；继续查询同一 runId 核对，不要重派。"
         out["headline"] = _headline(status, out["summary"], completion, obs, unverified=unverified)
+        uncertainty = native.get("deliveryUncertainty") or completion.get("deliveryUncertainty")
+        if uncertain and isinstance(uncertainty, dict) and uncertainty.get("matchedPattern"):
+            out["headline"] = (
+                "疑似配额假完成：回复疑似配额/订阅提示而非任务产出，不要当成功验收；"
+                "核对 reply 全文，确属配额问题请换账号/执行者重派"
+            )
         if status == "failed":
             action = _failure_view(out["summary"].get("error"), error)[1]
             if "日志" in action:
                 action = f"{action}（本任务目录：{run_dir}）"
             out["userAction"] = action
-        partial = _partial_reply_fields(run_dir) if not _effective_reply(native, completion) else {}
+        partial = _partial_reply_fields(run_dir) if not reply else {}
         if partial:
             out.update(partial)
             out["userAction"] = PARTIAL_REPLY_ACTION + (f" {out['userAction']}" if out.get("userAction") else "")
@@ -529,15 +530,57 @@ def result_for_run(
     return out
 
 
+def _reply_preview_chars() -> int:
+    import os
+
+    try:
+        value = int(os.environ.get(REPLY_PREVIEW_CHARS_ENV, ""))
+    except (TypeError, ValueError):
+        return REPLY_PREVIEW_CHARS
+    return max(200, min(200_000, value))
+
+
+def _resolve_reply_file(run_dir: Path, reply: str) -> str | None:
+    if not run_dir.is_dir():
+        return None
+    for candidate in (run_dir / "browser" / "reply.md", run_dir / NATIVE_REPLY_FILENAME):
+        try:
+            if candidate.is_file() and candidate.read_text(encoding="utf-8-sig") == reply:
+                return str(candidate)
+        except OSError:
+            continue
+    if len(reply) <= _reply_preview_chars():
+        return None
+    target = run_dir / "reply-full.txt"
+    try:
+        write_atomic_text(target, reply)
+        return str(target)
+    except OSError:
+        return None
+
+
 def slim_result(payload: dict) -> dict:
     status = payload.get("status")
     if status == "ok":
+        reply = payload.get("reply") or ""
+        limit = _reply_preview_chars()
+        truncated = isinstance(reply, str) and len(reply) > limit
         out = {
             "status": "ok",
-            "reply": payload.get("reply") or "",
+            "reply": (reply[:limit] + "…") if truncated else reply,
             "artifacts": payload.get("artifacts") or [],
             "accepted": (payload.get("summary") or {}).get("accepted"),
         }
+        if truncated:
+            out["replyTruncated"] = True
+            if payload.get("replyFile"):
+                out["replyFile"] = payload["replyFile"]
+        if payload.get("deliveryUncertain") is True:
+            out["deliveryUncertain"] = True
+            if payload.get("headline"):
+                out["headline"] = payload["headline"]
+            if payload.get("warnings"):
+                out["warnings"] = payload["warnings"]
         if payload.get("childrenSummary"):
             out["childrenSummary"] = payload["childrenSummary"]
         return out
@@ -548,10 +591,20 @@ def slim_result(payload: dict) -> dict:
         }
         if payload.get("reason"):
             out["reason"] = payload["reason"]
+        if payload.get("userAction"):
+            out["userAction"] = payload["userAction"]
         if payload.get("childrenSummary"):
             out["childrenSummary"] = payload["childrenSummary"]
         return out
     out = {"status": status or "observation_unknown"}
     if payload.get("headline"):
         out["headline"] = payload["headline"]
+    if payload.get("userAction"):
+        out["userAction"] = payload["userAction"]
+    if payload.get("deliveryUncertain") is True:
+        out["deliveryUncertain"] = True
+    if payload.get("partialReply"):
+        for key in ("partialReply", "partialReplyPreview", "partialReplyTruncated", "partialReplyFile"):
+            if key in payload:
+                out[key] = payload[key]
     return out

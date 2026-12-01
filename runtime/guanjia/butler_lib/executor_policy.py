@@ -95,11 +95,7 @@ def ordered_models(row: dict) -> tuple:
     return tuple(allowed) if row.get("orderedModels") is True and isinstance(allowed, list) else ()
 
 
-def resolved_ordered_models(backend: str, default_model: str | None = None) -> tuple[str, ...]:
-    try:
-        policy = read(backend)
-    except (OSError, ValueError):
-        return (default_model,) if default_model else ()
+def configured_models(policy: dict) -> tuple[str, ...]:
     ordered = ordered_models(policy)
     if ordered:
         return ordered
@@ -109,8 +105,7 @@ def resolved_ordered_models(backend: str, default_model: str | None = None) -> t
         if isinstance(default, str) and default in allowed:
             return tuple([default] + [m for m in allowed if m != default])
         return tuple(allowed)
-    fallback = default or default_model
-    return (fallback,) if fallback else ()
+    return (default,) if allowed is None and default else ()
 
 
 def denies(row: dict, model: str) -> str | None:

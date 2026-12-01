@@ -8,11 +8,12 @@ version = "1.1.0"
 description = "Local multi-executor dispatch queue and MCP orchestration plugin."
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 classifiers = ["Operating System :: Microsoft :: Windows"]
 
 [project.optional-dependencies]
 process-inspection = ["psutil>=5.9"]
+dev = ["pytest", "setuptools>=68", "wheel"]
 
 [project.urls]
 Repository = "https://github.com/bystery/guanjia"

@@ -18,6 +18,8 @@ from butler_lib.executor_contract import (
     CATEGORY_TASK_FAILED,
 )
 from .storage import read_native_reply
+from . import accounts, catalog, dispatch_queue, executor_policy, session_access
+from .backends import REGISTRY, account_pool, run_order
 from butler_lib.runner_common import claim_terminal
 
 WATCH_INTERVAL_S = 30
@@ -204,8 +206,36 @@ def _poll_wait(run_dir: Path, seconds: float) -> bool:
         time.sleep(min(_POLL_INTERVAL_S, remaining))
 
 
-def _ordered_models(backend: str, adapter, executor_policy) -> tuple:
-    return executor_policy.resolved_ordered_models(backend, adapter.default_model)
+def _execution_profile(adapter, options: dict, account) -> dict:
+    model = options["model"]
+    entry = account if isinstance(account, dict) else {"account": "default"}
+    profile = {"account": str(entry.get("account") or "default"),
+               "accountEntry": entry, "model": model,
+               "effort": options.get("effort", "product_default"),
+               "access": options["access"]}
+    if options.get("contextWindow"):
+        profile["contextWindow"] = options["contextWindow"]
+    if options.get("managedSession"):
+        profile.update(managedSession=True, nativeSessionId=options.get("nativeSessionId"),
+                       managedSessionId=options.get("managedSessionId"),
+                       managedCredentialFingerprint=options.get("managedCredentialFingerprint"),
+                       managedPreviousRunId=options.get("managedPreviousRunId"),
+                       round=options.get("round"))
+    elif adapter.reply_only:
+  # 网页继续对话不是 managed CLI 会话（reply_only 无 managed_run，
+  # continueFrom/managedSession 不适用）：order 携带 conversationId/targetId
+  # 直接透传。conversationId 即已记录的会话 URL（nativeSessionId 语义）。
+        conversation = options.get("conversationId") or options.get("nativeSessionId")
+        if conversation:
+            profile["nativeSessionId"] = conversation
+        if options.get("targetId"):
+            profile["targetId"] = options["targetId"]
+        if options.get("managedPreviousRunId"):
+            profile["managedPreviousRunId"] = options["managedPreviousRunId"]
+    return profile
+
+
+_MODEL_SELECTION_MESSAGE = "未发现可派工模型，请在管家面板刷新目录并选择模型。"
 
 
 def _model_skipped(skipped: dict, model: str) -> bool:
@@ -225,9 +255,7 @@ def _dispatch_once(
     model: str | None,
     timeout_s: int | None,
 ) -> dict:
-    from butler_lib import accounts, catalog, executor_policy, recipes, session_access
     from butler_lib import dispatch_contract as contract
-    from butler_lib.backends import REGISTRY
     from butler_lib.storage import now_iso, write_json
 
     adapter = REGISTRY[backend]
@@ -250,7 +278,7 @@ def _dispatch_once(
             policy_error = "E_EXECUTOR_DISABLED" if policy.get("enabled") is False else None
         else:
             resolved_model, legacy_effort = adapter.parse_model(
-                model or policy.get("defaultModel") or adapter.default_model
+                model
             )
             resolved_model = executor_policy.canonical_model(policy, resolved_model)
             preferences = executor_policy.model_options(policy, resolved_model)
@@ -271,10 +299,10 @@ def _dispatch_once(
         return {**base, "error_code": "E_EXECUTOR_POLICY_INVALID", "error": f"执行者设置无效：{exc}"}
     if policy_error:
         return {**base, "error_code": policy_error, "error": f"执行者策略拒绝该模型（{policy_error}）"}
-    availability = recipes.check_availability(backend)
+    availability = adapter.availability()
     if not availability.get("available"):
         return {**base, "error_code": contract.BACKEND_UNAVAILABLE, "error": str(availability.get("reason") or "执行者不可用")}
-    if not adapter.reply_only and accounts.native_pool_gate(backend, recipes.account_pool(backend)):
+    if not adapter.reply_only and accounts.native_pool_gate(backend, account_pool(backend)):
         return {**base, "error_code": "E_ACCOUNT_AUTH_REQUIRED", "error": "未配置有效隔离账号，请先完成网页登录"}
     offer = {}
     if not adapter.reply_only:
@@ -291,7 +319,7 @@ def _dispatch_once(
         **({"effort": effort} if effort else {}),
         **({"contextWindow": context} if context else {}),
     }
-    profile = recipes.execution_profile(backend, profile_options, account=entry)
+    profile = _execution_profile(adapter, profile_options, entry)
     if offer.get("nativeId"):
         profile["model"] = offer["nativeId"]
     write_json(
@@ -299,7 +327,7 @@ def _dispatch_once(
         {"backend": backend, "account": account, "selectedAt": now_iso()},
     )
     attachments = options.get("attachments")
-    receipt = recipes.dispatch(
+    receipt = run_order(
         backend,
         prompt,
         Path(cwd),
@@ -318,9 +346,7 @@ def _dispatch_once(
 
 
 def _pool_entry(backend: str, account: str) -> dict | None:
-    from butler_lib import recipes
-
-    for entry in recipes.account_pool(backend):
+    for entry in account_pool(backend):
         if str(entry.get("account")) == account:
             return dict(entry)
     return None
@@ -335,15 +361,15 @@ def orchestrate_order(
 ) -> dict:
     """Unified execution loop: inner model failover + outer cross-scaffold account transfer."""
     from butler_lib import dispatch_contract as contract
-    from butler_lib import dispatch_queue, executor_policy
-    from butler_lib.backends import REGISTRY
     from butler_lib.storage import now_iso, write_json
 
     run_dir = Path(run_dir)
     backend = str(order.get("backend") or "")
     adapter = REGISTRY[backend]
     cwd = Path(order.get("cwd") or ".")
+    active_prompt = prompt
     attempts: list = []
+    missing_models: set[str] = set()
     acquired_direct_slot = False
 
     def _final(receipt: dict, *, accepted: bool | None = None) -> dict:
@@ -375,10 +401,14 @@ def orchestrate_order(
 
     def _run_models(account: str, entry: dict):
         skipped = dispatch_queue.skipped_models(backend, account) or {}
-        for model in _ordered_models(backend, adapter, executor_policy):
+        models = catalog.dispatch_models(backend, executor_policy.read(backend), account=account)
+        if not models:
+            missing_models.add(backend)
+            return ("transfer", CATEGORY_ACCOUNT_UNAVAILABLE, _MODEL_SELECTION_MESSAGE)
+        for model in models:
             if _model_skipped(skipped, model):
                 continue
-            receipt = _dispatch_once(backend, prompt, cwd, run_dir, order, entry, model, timeout_s)
+            receipt = _dispatch_once(backend, active_prompt, cwd, run_dir, order, entry, model, timeout_s)
             attempts.append({**receipt, "account": account, "model": model})
             side = _has_side_effect(receipt)
             outcome = adapter.classify_outcome(receipt, has_side_effect=side)
@@ -464,9 +494,28 @@ def orchestrate_order(
                 return _cancel_terminal()
             if kind == "retry":
                 continue
+            if backend in missing_models:
+                return _terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE, account=bound)
             return _terminal(_CONTINUE_ERROR_CODE, _CONTINUE_ERROR, account=bound)
 
-    def _run_queue(reuse: str) -> dict:
+    def _sync_order_for_backend(new_backend: str, account: str) -> str | None:
+        nonlocal active_prompt
+        from . import orders
+        from .runner_common import sync_runtime_order
+
+        if order.get("backend") == new_backend and order.get("account") == account:
+            return orders.validate_options(order, new_backend)
+        candidate = {**order, "backend": new_backend, "account": account}
+        if err := orders.validate_options(candidate, new_backend):
+            return err
+        order.clear()
+        order.update(candidate)
+        rendered = sync_runtime_order(order, run_dir, new_backend, account)
+        if rendered:
+            active_prompt = rendered
+        return None
+
+    def _run_queue(reuse: str, *, pinned_backend: str | None = None) -> dict:
         nonlocal adapter, backend, acquired_direct_slot
         excluded: set = set()
         try:
@@ -491,11 +540,16 @@ def orchestrate_order(
                     continue
 
                 decision = dispatch_queue.repick_slot(
-                    order["runId"], excluded_accounts=excluded, acquire_if_absent=True
+                    order["runId"],
+                    excluded_accounts=excluded,
+                    acquire_if_absent=True,
+                    pinned_backend=pinned_backend,
                 )
                 decision_state = decision.get("state")
                 if decision_state == "wait":
                     if not decision.get("retryable"):
+                        if missing_models and not attempts:
+                            return _terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE)
                         return _terminal(
                             decision.get("error_code") or "E_NO_AVAILABLE_ACCOUNT",
                             decision.get("error") or "无可用账号（候选均被排除或不可用）",
@@ -515,14 +569,13 @@ def orchestrate_order(
                 if entry is None:
                     excluded.add((new_backend, account))
                     continue
-                order["backend"] = backend = new_backend
-                order["account"] = account
+                if opt_err := _sync_order_for_backend(new_backend, account):
+                    attempts.append({"backend": new_backend, "account": account, "accepted": False,
+                                     "dispatchState": contract.NOT_SENT, "error_code": opt_err})
+                    excluded.add((new_backend, account))
+                    continue
+                backend = new_backend
                 adapter = REGISTRY[backend]
-                write_json(run_dir / "order.json", order)
-                write_json(
-                    run_dir / "selected-account.json",
-                    {"backend": backend, "account": account, "selectedAt": now_iso()},
-                )
                 planned = float(decision.get("plannedLaunchAt") or 0) or 0.0
                 if planned > time.time() and not _poll_wait(run_dir, planned - time.time()):
                     return _cancel_terminal()
@@ -540,7 +593,10 @@ def orchestrate_order(
 
     if adapter.reply_only:
         return _run_web()
-    if order.get("pinnedAccount") or order.get("pinnedBackend") or order.get("continueFrom"):
-        return _run_continuation(str(order.get("pinnedAccount") or order.get("managedAccount")
-                                     or order.get("account") or ""))
-    return _run_queue(str(order.get("account") or ""))
+    pinned_account = str(order.get("pinnedAccount") or order.get("managedAccount") or "")
+    if order.get("continueFrom") or pinned_account:
+        return _run_continuation(pinned_account or str(order.get("account") or ""))
+    return _run_queue(
+        str(order.get("account") or ""),
+        pinned_backend=str(order.get("pinnedBackend") or "") or None,
+    )

@@ -9,9 +9,10 @@ import traceback
 from pathlib import Path
 
 from . import process_identity
+from .dispatch_contract import LATE_RESULT_SUFFIX
 from .storage import now_iso, write_json
 
-LATE_RESULT_SUFFIX = ".normal"
+
 
 
 def write_runner_pid(target_dir: Path, *, error_tag: str = "E_RUNNER_PID_WRITE_FAILED") -> None:
@@ -117,3 +118,29 @@ def persist_chain_result(chain, order: dict, runs_root: Path) -> str | None:
         return None
     except Exception as exc:
         return f"E_CHAIN_PERSIST_FAILED: {type(exc).__name__}: {exc}"
+
+
+def sync_runtime_order(order: dict, run_dir: Path, backend: str, account: str) -> str | None:
+    """Persist selected backend/account, project rules, and rendered prompt for a dispatch run."""
+    from . import dispatch_template, project_rules
+
+    order["backend"] = backend
+    order["account"] = account
+    cwd = Path(order.get("cwd") or ".")
+    rules = project_rules.path_for(cwd, backend)
+    if rules.is_file() and not rules.is_symlink():
+        order["projectInstructionsFile"] = rules.name
+    else:
+        order.pop("projectInstructionsFile", None)
+    write_json(run_dir / "order.json", order)
+    write_json(
+        run_dir / "selected-account.json",
+        {"backend": backend, "account": account, "selectedAt": now_iso()},
+    )
+    goal = order.get("goal")
+    if isinstance(goal, str) and goal.strip() and order.get("promptFile"):
+        rendered = dispatch_template.render_dispatch_prompt(order)
+        if rendered:
+            Path(order["promptFile"]).write_text(rendered, encoding="utf-8")
+            return rendered
+    return None

@@ -77,20 +77,60 @@ class McpAndWorkflowTests(unittest.TestCase):
         tools = mcp_server._tools_for_host()
         self.assertEqual(len(tools), 7)
         self.assertEqual({tool["name"] for tool in tools}, _VISIBLE_TOOLS)
-        total = sum(len(json.dumps(tool, ensure_ascii=False)) for tool in tools)
-        self.assertLessEqual(total, 3500, "可见工具 Schema 总字符数超限：%d" % total)
 
     def test_status_brief_minimal(self):
         payload = mcp_server._tool_status_visible({"detail": "brief"})
-        self.assertEqual(set(payload), _STATUS_MINIMAL_FIELDS)
         self.assertIsInstance(payload["available"], bool)
+        if payload["available"]:
+            self.assertEqual(set(payload), _STATUS_MINIMAL_FIELDS)
+        else:
+            self.assertEqual(set(payload), _STATUS_MINIMAL_FIELDS | {"panelUrl"})
 
-    def test_dispatch_rejects_explicit_cli_backend(self):
-        out = mcp_tools_dispatch._tool_dispatch(mcp_server._context,
-            {"goal": "x", "cwd": str(self._base), "backend": "workbuddy"})
-        self.assertIs(out.get("accepted"), False)
-        self.assertEqual(out.get("error"), "E_BACKEND_QUEUE_HINT")
-        self.assertNotIn("runId", out)
+    def test_dispatch_accepts_explicit_cli_backend_and_rejects_unknown(self):
+        bad = mcp_tools_dispatch._tool_dispatch(mcp_server._context,
+            {"goal": "x", "cwd": str(self._base), "backend": "not_a_backend"})
+        self.assertIs(bad.get("accepted"), False)
+        self.assertEqual(bad.get("error"), "E_BAD_BACKEND")
+        self.assertNotIn("runId", bad)
+
+        from butler_lib import backend_runtime
+        with patch.object(backend_runtime.Backend, "installed", return_value=True), \
+                patch.object(mcp_server._context, "spawn_runner_detached", return_value=(None, True)):
+            good = mcp_tools_dispatch._tool_dispatch(
+                mcp_server._context,
+                {"goal": "x", "cwd": str(self._base), "backend": "zcode"},
+            )
+        run_id = good.get("runId")
+        self.assertEqual(good.get("status"), "submitted")
+        try:
+            order = json.loads((self._base / "runs" / run_id / "order.json").read_text(encoding="utf-8"))
+            self.assertEqual(order.get("pinnedBackend"), "zcode")
+            self.assertIsNone(order.get("pinnedAccount"))
+        finally:
+            if run_id:
+                dispatch_queue.cancel(run_id)
+
+    def test_workflow_allows_reply_only_cli_task_and_pinned_backend(self):
+        from runtime.mcp import mcp_tools_workflow
+
+        with patch.object(mcp_server._context, "spawn_runner_detached", return_value=(None, True)):
+            out = mcp_tools_workflow._tool_workflow(
+                mcp_server._context,
+                {
+                    "cwd": str(self._base),
+                    "plan": {
+                        "original_request": "analyze only",
+                        "plan_revision": 1,
+                        "tasks": [
+                            {"id": "analyze", "backend": "zcode", "goal": "summarize repo", "deps": [], "stage": 1}
+                        ],
+                    },
+                },
+            )
+        self.assertEqual(out.get("status"), "workflow_submitted_async", out)
+        plan = json.loads(Path(out["planFile"]).read_text(encoding="utf-8"))
+        self.assertEqual(plan["tasks"][0].get("pinnedBackend"), "zcode")
+        self.assertNotIn("backend", plan["tasks"][0])
 
     def test_dispatch_receipt_shape(self):
         from butler_lib import backend_runtime

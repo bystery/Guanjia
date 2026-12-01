@@ -11,7 +11,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from butler_lib import managed_cli, runtime_config, session_access
+from butler_lib.fs_safety import read_json_dict
+
+from butler_lib import runtime_config, session_access
 from butler_lib.backends import backend_name
 from butler_lib.login_broker import LoginBroker
 from butler_lib.path_security import realpath as _realpath, within as _within
@@ -88,7 +90,7 @@ class McpContext:
                 return False
             if not path.is_file():
                 continue
-            data = managed_cli.read(path)
+            data = read_json_dict(path)
             plan = data if path == plan_path else data.get("plan", {})
             if not isinstance(plan, dict) or not self.record_visible(plan, scope):
                 return False
@@ -121,18 +123,19 @@ def _scope_mismatch_detail(mismatch: dict) -> str:
 
 
 def allowed_roots() -> tuple[list, str]:
-    if os.environ.get("GUANJIA_DATA_DIR", "").strip() or os.environ.get("GUANJIA_QODER_DATA_DIR", "").strip():
-        cfg = runtime_config.data_dir() / "mcp-allowed-roots.json"
-        if cfg.is_file():
-            try:
-                raw = json.loads(cfg.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError) as exc:
-                raise _ToolError("E_ALLOWED_ROOTS_CONFIG", "工作区边界配置不可读，请检查 mcp-allowed-roots.json") from exc
-            items = raw.get("allowedRoots") if isinstance(raw, dict) else raw
-            if not isinstance(items, list) or not all(isinstance(item, str) and item.strip() for item in items):
-                raise _ToolError("E_ALLOWED_ROOTS_CONFIG", "mcp-allowed-roots.json 需为非空路径字符串数组")
-            if items:
-                return items, str(cfg)
+    cfg = runtime_config.data_dir() / "mcp-allowed-roots.json"
+    try:
+        raw = json.loads(cfg.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        raise _ToolError("E_ALLOWED_ROOTS_CONFIG", "工作区边界配置不可读，请检查 mcp-allowed-roots.json") from exc
+    else:
+        items = raw.get("allowedRoots") if isinstance(raw, dict) else raw
+        if not isinstance(items, list) or not all(isinstance(item, str) and item.strip() for item in items):
+            raise _ToolError("E_ALLOWED_ROOTS_CONFIG", "mcp-allowed-roots.json 需为路径字符串数组")
+        if items:
+            return items, str(cfg)
     env = os.environ.get("GUANJIA_ALLOWED_ROOTS")
     if env and env.strip():
         parts = [p for p in re.split(r"[;,]", env) if p.strip()]

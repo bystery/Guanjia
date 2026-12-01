@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from . import accounts, executor_policy, recipes
+from . import accounts, catalog, executor_policy
 from . import dispatch_contract as contract
-from .backends import REGISTRY
+from .backends import REGISTRY, account_pool
 from .runtime_config import runs_root
 from .storage import read_journal
 
@@ -32,9 +32,10 @@ def _queue_serviceable(backend: str, pool: list, adapter) -> bool:
 
 
 def backend_status(backend: str) -> dict:
-    availability = recipes.check_availability(backend)
+    adapter = REGISTRY[backend]
+    availability = adapter.availability()
     try:
-        pool = recipes.account_pool(backend)
+        pool = account_pool(backend)
         pool_error = None
     except (OSError, ValueError):
         pool = []
@@ -43,11 +44,10 @@ def backend_status(backend: str) -> dict:
         policy = executor_policy.read(backend)
     except (OSError, ValueError):
         policy = {"enabled": False}
-    adapter = REGISTRY[backend]
     model = (
         adapter.default_model
         if adapter.reply_only
-        else policy.get("defaultModel") or recipes.execution_profile(backend, {})["model"]
+        else next(iter(catalog.dispatch_models(backend, policy, cache_only=True)), None)
     )
     return {
         "wired": True,
@@ -57,7 +57,7 @@ def backend_status(backend: str) -> dict:
         and (
             policy.get("enabled") is not False
             if adapter.reply_only
-            else not executor_policy.denies(policy, model)
+            else bool(model) and not executor_policy.denies(policy, model)
         )
         and _queue_serviceable(backend, pool, adapter),
         "managedSession": REGISTRY[backend].managed_run is not None,
@@ -207,4 +207,6 @@ def backend_readiness(name: str, status: dict, *, session_denial: str | None = N
         return {"state": "blocked", "reason": f"{name} 未登录", "userAction": f"登录 {name} 后重试"}
     if rows and all(isinstance(a, dict) and a.get("enabled") is False for a in rows):
         return {"state": "blocked", "reason": "账号已全部停用", "userAction": "在管家设置启用或添加账号"}
+    if rows and not status.get("defaultModel"):
+        return {"state": "unverified", "reason": "尚未发现可派工模型", "userAction": "在管家设置刷新目录并选择模型"}
     return {"state": "blocked", "reason": "暂无可用账号或默认模型被停用", "userAction": "在管家设置登录/启用账号，或调整默认模型"}

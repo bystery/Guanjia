@@ -2,7 +2,7 @@
 """全链路回归：真实工具组单 → 队列 → 执行器循环；分层 GC；会话 GC；浏览器档案品牌。
 
 所有读写只在 tempfile.TemporaryDirectory() 内；外部 CLI 派发只打桩最外层
-recipes.dispatch（真实 orchestrator/队列/验收全部走生产实现），不联网、
+dispatch_runner.run_order（真实 orchestrator/队列/验收全部走生产实现），不联网、
 不触碰用户运行目录与安装副本。
 """
 from __future__ import annotations
@@ -31,7 +31,7 @@ from runtime.mcp import mcp_server  # noqa: E402
 from runtime.mcp import mcp_tools_dispatch  # noqa: E402
 from butler_lib import (browser_profile, dispatch_contract as contract,  # noqa: E402
                         dispatch_queue, executor_contract, dispatch_runner,
-                        recipes, runs_gc, session_gc)
+                        executor_policy, runs_gc, session_gc)
 from butler_lib.backends import REGISTRY, get_backend  # noqa: E402
 
 _ENV_KEYS = ("GUANJIA_DATA_DIR", "GUANJIA_RUNS_ROOT", "GUANJIA_RUNTIME_ROOT",
@@ -89,6 +89,7 @@ class _Harness(unittest.TestCase):
                     {"enabled": True, "nativeProfile": profile},
                     add=True,
                 )
+            executor_policy.update(backend, {"allowedModels": ["test-model"]})
         dispatch_queue.set_config({
             "maxConcurrency": 4,
             "scaffolds": {backend: {"maxAccountInFlight": 1} for backend in entries_by_backend},
@@ -108,11 +109,11 @@ class _Harness(unittest.TestCase):
         if getattr(self, "_need_installed_stub", False):
             stack.enter_context(mock.patch.object(
                 backend_runtime.Backend, "installed", return_value=True))
-        stack.enter_context(mock.patch.object(recipes, "check_availability",
+        stack.enter_context(mock.patch.object(backend_runtime.Backend, "availability",
                                               return_value={"available": True, "reason": ""}))
         stack.enter_context(mock.patch.object(catalog, "account_model_offers", return_value={}))
         stack.enter_context(mock.patch.object(session_access, "denial", return_value=None))
-        return stack.enter_context(mock.patch.object(recipes, "dispatch",
+        return stack.enter_context(mock.patch.object(dispatch_runner, "run_order",
                                                      side_effect=dispatch_impl))
 
     def _chain(self, run_id):
@@ -130,7 +131,7 @@ class WebDispatchTests(_Harness):
         with (
             mock.patch.object(mcp_server._context, "spawn_runner_detached", self._fake_spawn(calls)),
             mock.patch.object(transport, "_http", return_value=b'{"Protocol-Version":"1.3"}'),
-            mock.patch.object(recipes, "dispatch", return_value={
+            mock.patch.object(dispatch_runner, "run_order", return_value={
                 "accepted": True, "dispatchState": contract.COMPLETED, "reply": "smoke-ok",
             }) as send,
         ):
@@ -202,18 +203,11 @@ class FailoverChainTests(_Harness):
                     "account": account, "projectPath": str(cwd),
                     "native_session_id": "native-" + account}
 
-        original_models = dispatch_runner._ordered_models
-
-        def ordered_models(backend, adapter, policy_module):
-            if backend == scaffold_a:
-                return ("model-1", "model-2")
-            return original_models(backend, adapter, policy_module)
+        executor_policy.update(scaffold_a, {"allowedModels": ["model-1", "model-2"]})
 
         calls = []
         with ExitStack() as stack:
             self._patch_external(stack, dispatch_impl)
-            stack.enter_context(mock.patch.object(dispatch_runner, "_ordered_models",
-                                                  side_effect=ordered_models))
             stack.enter_context(mock.patch.object(mcp_server._context, "spawn_runner_detached",
                                                   side_effect=self._fake_spawn(calls)))
             out = mcp_tools_dispatch._tool_dispatch(mcp_server._context,
@@ -472,6 +466,43 @@ class ResultAndPanelContractTests(unittest.TestCase):
         })
         self.assertEqual(slim.get("childrenSummary"), children)
 
+    def test_slim_result_preserves_delivery_uncertain_and_reply_file(self):
+        from runtime.mcp import mcp_tools_query
+        with mock.patch.dict(os.environ, {"GUANJIA_REPLY_PREVIEW_CHARS": "200"}):
+            slim = mcp_tools_query._slim_result({
+                "status": "ok",
+                "reply": "a" * 300,
+                "replyFile": "C:/tmp/reply-full.txt",
+                "artifacts": [],
+                "summary": {"accepted": True},
+                "deliveryUncertain": True,
+                "headline": "疑似配额假完成",
+                "warnings": ["quota prompt detected"],
+            })
+        self.assertTrue(slim["deliveryUncertain"])
+        self.assertEqual(slim["headline"], "疑似配额假完成")
+        self.assertEqual(slim["warnings"], ["quota prompt detected"])
+        self.assertTrue(slim["replyTruncated"])
+        self.assertEqual(slim["replyFile"], "C:/tmp/reply-full.txt")
+
+    def test_deepseek_retry_gate_accepts_asst_count_baseline(self):
+        from butler_lib.web_browser.lifecycle_gates import send_retry_gate_round
+        ref = {
+            "asstCount": 1,
+            "userCount": 1,
+            "chatUrl": "https://chat.deepseek.com/a/chat/s/abc",
+            "chatId": "abc",
+        }
+        snap = {
+            "href": "https://chat.deepseek.com/a/chat/s/abc",
+            "editorEmpty": False,
+            "asstCount": 1,
+            "items": [{"assistant": False, "text": "hi"}, {"assistant": True, "text": "prev"}],
+            "stopVisible": 0,
+        }
+        verdict = send_retry_gate_round(snap, ref, lambda u: "abc" if "/a/chat/s/abc" in u else None)
+        self.assertTrue(verdict["allowed"], verdict)
+
     def test_panel_failover_takes_over_when_reused_proxy_present(self):
         from butler_lib import picker_http
         proxy = picker_http._ReusedPicker("http://127.0.0.1:18765/")
@@ -484,7 +515,6 @@ class ResultAndPanelContractTests(unittest.TestCase):
         self.assertEqual(start_mock.call_count, 1)
 
     def test_embedded_picker_reuses_same_process_panel_key(self):
-        """嵌入式 MCP App 必须拿到带 #key 的 panelUrl（复用同进程固定端口面板）。"""
         from runtime.mcp import mcp_tools_account
 
         class _Panel:
@@ -497,7 +527,8 @@ class ResultAndPanelContractTests(unittest.TestCase):
                 mock.patch.object(mcp_tools_account.LocalPicker, "attach_or_create",
                                   side_effect=AssertionError("同进程面板存在时不应重新探测端口")):
             out = mcp_tools_account._tool_picker(mcp_server._context, {"ownerSessionId": "another-session"})
-        self.assertEqual(out["panelUrl"], "http://127.0.0.1:18765/#panel-key-1")
+        self.assertEqual(out["panelUrl"], "http://127.0.0.1:18765/")
+        self.assertEqual(out["panelKey"], "panel-key-1")
 
 
 if __name__ == "__main__":

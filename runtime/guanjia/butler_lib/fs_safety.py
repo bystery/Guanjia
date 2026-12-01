@@ -7,33 +7,35 @@ import os
 import stat
 from pathlib import Path
 
+from . import path_security
+
 
 def is_link_or_junction(path) -> bool:
     """Return True for symlinks, Windows junctions, or unreadable entries (fail-closed)."""
     try:
         p = Path(path)
-        if p.is_symlink():
-            return True
-        is_junction = getattr(p, "is_junction", None)
-        return bool(is_junction and is_junction())
+        return p.is_symlink() or p.is_junction()
     except OSError:
         return True
 
 
 def is_within(root, path) -> bool:
     """Return True if resolved ``path`` stays strictly inside resolved ``root``."""
-    try:
-        return Path(path).resolve().is_relative_to(Path(root).resolve())
-    except (OSError, RuntimeError, TypeError, ValueError):
-        return False
+    return path_security.within(path, [root])
 
 
-def read_json_dict(path: Path) -> dict:
+def read_json_dict(path: Path, *, strict: bool = False) -> dict:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+        if not isinstance(value, dict):
+            raise ValueError(f"{path} 必须为 JSON 对象")
+    except FileNotFoundError:
         return {}
-    return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        if strict:
+            raise
+        return {}
+    return value
 
 
 def os_reason(exc: OSError) -> str:

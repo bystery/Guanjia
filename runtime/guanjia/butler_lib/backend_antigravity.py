@@ -18,8 +18,8 @@ from .backend_runtime import (Backend, ModelDiscovery, NO_WINDOW,
                               merge_attachments, native_path, parse_json_object, redact, same_path,
                               cmdline_transport_error, timeout_logs, timeout_receipt, write_io_logs)
 from .antigravity_network import AGY_EXE
+from .backend_runtime import reply_fields
 
-AGY_MODEL = "gemini-3.8-flash-low"
 AGY_NO_PROXY = "localhost,127.0.0.1,::1,192.168.*,10.*,172.16.*"
 _PERMISSION = "skip-permissions(auto)"
 
@@ -39,15 +39,6 @@ def _agy_env() -> dict:
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     env.setdefault("NO_PROXY", AGY_NO_PROXY)
     return env
-
-
-def _reply_contract(reply: str, source: str, complete: bool) -> dict:
-    """统一回复完整性四字段；无正文时 source 归 none，partialReply 恒为 bool。"""
-    text = reply if isinstance(reply, str) else ""
-    full = bool(complete and text.strip())
-    return {"reply": text, "replyComplete": full,
-            "replySource": source if text else "none",
-            "partialReply": bool(text) and not full, "streamChars": len(text)}
 
 
 def _parse_agy_receipt(stdout: str) -> dict:
@@ -77,7 +68,7 @@ def _agy_find_owned_project(cwd: Path, home: Path | None = None) -> str | None:
     return None
 
 
-def dispatch_antigravity_cli(prompt: str, cwd: Path, run_dir: Path, model: str = AGY_MODEL,
+def dispatch_antigravity_cli(prompt: str, cwd: Path, run_dir: Path, model: str,
                              timeout_s: int | None = None, effort: str = "product_default",
                              *, access: str = "accept-edits", profile_home: Path | None = None,
                              attachments=None) -> dict:
@@ -85,13 +76,13 @@ def dispatch_antigravity_cli(prompt: str, cwd: Path, run_dir: Path, model: str =
     timeout_s=None 完成驱动：CLI 进程退出即完成事件，不设任务截止。"""
     prompt, attachment_error = merge_attachments(prompt, attachments)
     if attachment_error:
-        return {**attachment_error, **_reply_contract("", "result", False)}
+        return {**attachment_error, **reply_fields("", "result", False)}
     cwd = Path(cwd).resolve()
     try:
         project_id = _agy_find_owned_project(cwd, profile_home)
     except _ProfileHomeRequired:
         return {**not_sent_refusal(antigravity_quota.E_ACCOUNT_AUTH_REQUIRED),
-                **_reply_contract("", "result", False)}
+                **reply_fields("", "result", False)}
     project = ["--project", project_id] if project_id else ["--new-project", "--add-dir", str(cwd)]
     mode = "auto" if access == "full" else "accept-edits"
     args = [AGY_EXE.require(), *project, "-p", prompt, "--model", model, "--output-format", "json",
@@ -107,7 +98,7 @@ def dispatch_antigravity_cli(prompt: str, cwd: Path, run_dir: Path, model: str =
     elif legacy_effort:
         effort = legacy_effort
     if error := cmdline_transport_error(args):
-        return {**error, **_reply_contract("", "result", False)}
+        return {**error, **reply_fields("", "result", False)}
     t0 = time.monotonic()
     log_base = Path(run_dir) / "antigravity-cli"
     try:
@@ -118,7 +109,7 @@ def dispatch_antigravity_cli(prompt: str, cwd: Path, run_dir: Path, model: str =
                               timeout=timeout_s, shell=False)
     except subprocess.TimeoutExpired as exc:
         return {**timeout_receipt(t0, timeout_s), **timeout_logs(log_base, exc),
-                **_reply_contract("", "result", False),
+                **reply_fields("", "result", False),
                 "facts": {"execution": {"status": "unknown",
                                         "detail": "本地观察未确认，远端可能仍在执行（不视为失败）"},
                           "config": model_config_fact(sent_model, None)}}
@@ -133,11 +124,11 @@ def dispatch_antigravity_cli(prompt: str, cwd: Path, run_dir: Path, model: str =
         response = {}
     status = str(response.get("status") or "").upper()
     accepted = proc.returncode == 0 and status == "SUCCESS"
+    reply = redact(response.get("response") or response.get("result") or "")
     result = {"accepted": accepted,
               "error": None if accepted else redact(response.get("short_error")
                        or response.get("message") or response.get("_unparsed") or status or "unknown result"),
-              **_reply_contract(redact(response.get("response") or response.get("result") or ""),
-                                "result", accepted),
+              **reply_fields(reply, "result", accepted and isinstance(reply, str) and bool(reply.strip())),
               "usage": response.get("usage") or {},
               "native_session_id": response.get("conversation_id") or response.get("conversationId"),
               "project_id": response.get("projectId") or project_id,
@@ -290,7 +281,7 @@ def _managed_facts(result: dict, profile: dict) -> dict:
     base, legacy = antigravity_acp.split_model(profile["model"])
     effort = profile.get("effort", "product_default")
     wanted = effort if effort != "product_default" else legacy
-  # 原生目录按思考档分变体（如 gemini-3.8-flash-low）：请求基名+档位也是合法别名。
+  # 原生目录按思考档分变体：请求基名与档位组合也是合法别名。
     candidates = [profile["model"]] + ([f"{base}-{wanted}"] if wanted else [])
     config = model_config_fact(candidates[0], observed)
     if (config["status"] == "mismatch" and isinstance(observed, str)
@@ -320,7 +311,7 @@ def _managed_facts(result: dict, profile: dict) -> dict:
 
 
 BACKENDS = {
-    "antigravity": Backend(_run, _models, (), AGY_MODEL, _PERMISSION,
+    "antigravity": Backend(_run, _models, (), None, _PERMISSION,
                                permission_options=(("full", "--dangerously-skip-permissions"),
                                                    ("accept-edits", "--mode accept-edits")),
                                display_name="Antigravity", aliases=(r"antigravity", r"(?-i:\bAG\b)"),
@@ -330,5 +321,6 @@ BACKENDS = {
                                managed_account_selection=True, native_accounts_only=True,
                                managed_efforts=antigravity_acp.EFFORTS,
                                model_selection=antigravity_acp.split_model,
-                               browser_login=antigravity_profile.browser_login(AGY_EXE, _agy_env)),
+                               browser_login=antigravity_profile.browser_login(AGY_EXE, _agy_env),
+                               temp_log_prefixes=("antigravity-cli",)),
 }

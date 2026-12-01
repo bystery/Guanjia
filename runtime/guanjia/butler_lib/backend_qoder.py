@@ -12,8 +12,8 @@ from . import dispatch_contract as contract
 from . import qoder_login, qoder_session
 from .account_login import BrowserLogin, profile_directory
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, not_sent_refusal
-from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, ModelDiscovery, NODE, NO_WINDOW,
-                              ROOT, merge_attachments, run_driver)
+from .backend_runtime import (Backend, BRIDGES_DIR, CatalogPolicy, DRIVERS_DIR, ModelDiscovery, NODE,
+                              NO_WINDOW, merge_attachments, run_driver)
 
 from .install_paths import InstallPath, windows_product_path
 
@@ -28,7 +28,6 @@ Q_RUNTIME = windows_product_path("GUANJIA_Q_RUNTIME", "Qoder", _Q_REL)
 _PERMISSION = "bypass_permissions"
 _PERMISSIONS = (("full", _PERMISSION), ("accept-edits", "accept_edits"))
 _EFFORTS = ("disabled", "low", "medium", "high", "xhigh", "max")
-# CLI 冷启动观测基线：国际版 qoder-worker-runtime.obf.mjs（1.1.79-hotfix.18）
 # 冷启动实测约 19s（getDataPolicy 阶段 httpdns 挂起），12s 硬窗必然超时，把健康
 # 账号误判为 identity_unknown 并触发上层鉴权冷却。身份窗口取 35s（≈1.8 倍冷启动
 # + 握手余量）；CLI 真未登录时仍如实返回失败，仅不再把慢启动误判为未登录。
@@ -272,9 +271,9 @@ def _quota_driver(request: dict, *, timeout: int = 13) -> dict:
 
 
 def _backend(driver: str, config_name: str, command: tuple[InstallPath, ...], adapter: str,
-             model: str, order: int | None = None, extra: tuple[str, ...] = (),
+             model: str | None, order: int | None = None, extra: tuple[str, ...] = (),
              product: str = "qoder_cn") -> Backend:
-    required = (str(ROOT / "bridges" / adapter), *extra)
+    required = (str(BRIDGES_DIR / adapter), *extra)
     display = {"qoder_cn": "Qoder CN", "qoder": "Qoder"}.get(product, "QoderWork CN")
     alias = {"qoder_cn": (r"qoder\s*cn",), "qoder": (r"qoder(?!\s*cn)",)}.get(
         product, (r"qoderwork(?:\s*cn)?",))
@@ -288,7 +287,6 @@ def _backend(driver: str, config_name: str, command: tuple[InstallPath, ...], ad
                    managed_account_selection=True, managed_efforts=_EFFORTS,
                    can_set_context=True, stall_seconds=120, native_accounts_only=True,
                    # sdk-v3：qoder_models.mjs 改为全量收目录、selectable 恒 true，
-                   # 必须换缓存代数强制重探，避免旧 sdk-v2 缓存里的
                    # selectable:false 在派工前置门把已配模型全部误杀。
                    catalog_policy=CatalogPolicy(cache_tag="sdk-v3", offer_evidence="native_sdk_catalog",
                                                 cache_first=True),
@@ -298,7 +296,7 @@ def _backend(driver: str, config_name: str, command: tuple[InstallPath, ...], ad
 
 BACKENDS = {
     "qoderwork_cn": _backend("qwcn_turn.mjs", "qwcn-turn-cfg.json", (QW_CLI,),
-                                 "qoder_sdk_workcn.mjs", "Qwen3.8-Flash", 30,
+                                 "qoder_sdk_workcn.mjs", None, 30,
                                  product="qoderwork_cn"),
     "qoder_cn": _backend("qoder_cn_turn.mjs", "qcn-turn-cfg.json", (NODE, QCN_RUNTIME),
                              "qoder_sdk_qodercn.mjs", "Auto", None,

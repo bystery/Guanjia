@@ -24,7 +24,9 @@ import json
 import re
 from pathlib import Path
 
-from . import dispatch_contract, managed_cli, session_access
+from .fs_safety import read_json_dict
+
+from . import dispatch_contract, session_access
 from .storage import file_lock, write_json
 
 RUN_ID_RE = re.compile(r"w-butler-[a-f0-9]{32}")
@@ -48,7 +50,7 @@ def read_order(root, run_id) -> dict:
     path = directory / "order.json"
     if directory.resolve() != Path(root).resolve() / run_id or path.is_symlink():
         raise ValueError("E_PARENT_RUN_NOT_FOUND")
-    order = managed_cli.read(path)
+    order = read_json_dict(path)
     if order.get("runId") != run_id:
         raise ValueError("E_PARENT_RUN_NOT_FOUND")
     return order
@@ -72,7 +74,7 @@ def register_child(root, parent_run_id, child_run_id) -> list:
     """把子 runId 原子追加进父订单的 children 清单（幂等，file_lock 保护）。"""
     path = Path(root) / parent_run_id / "order.json"
     with file_lock(path.with_suffix(".lock")):
-        order = managed_cli.read(path)
+        order = read_json_dict(path)
         if order.get("runId") != parent_run_id:
             raise ValueError("E_PARENT_RUN_NOT_FOUND")
         children = [c for c in (order.get("children") or [])
@@ -102,9 +104,9 @@ def terminal_state(receipt: dict, chain: dict | None = None) -> str:
 
 def _child_entry(root, run_id: str) -> dict:
     run_dir = Path(root) / run_id
-    order = managed_cli.read(run_dir / "order.json")
-    receipt = managed_cli.read(run_dir / "receipt.json")
-    chain = managed_cli.read(run_dir / "chain-result.json")
+    order = read_json_dict(run_dir / "order.json")
+    receipt = read_json_dict(run_dir / "receipt.json")
+    chain = read_json_dict(run_dir / "chain-result.json")
     acceptance = chain.get("acceptance") or {} if isinstance(chain, dict) else {}
     artifacts = [{"path": a.get("path")}
                  for a in (acceptance.get("artifacts") or [])
@@ -139,8 +141,8 @@ def children_summary(root, parent_run_id) -> dict:
     （不推翻父的 native 回执，只如实标注）。"""
     parent = read_order(root, parent_run_id)
     children = [_child_entry(root, cid) for cid in _linked_child_orders(root, parent)]
-    parent_receipt = managed_cli.read(Path(root) / parent_run_id / "receipt.json")
-    parent_chain_result = managed_cli.read(Path(root) / parent_run_id / "chain-result.json")
+    parent_receipt = read_json_dict(Path(root) / parent_run_id / "receipt.json")
+    parent_chain_result = read_json_dict(Path(root) / parent_run_id / "chain-result.json")
     parent_state = terminal_state(parent_receipt, parent_chain_result)
     any_incomplete = any(c["state"] != dispatch_contract.COMPLETED for c in children)
     return {"parentRunId": parent_run_id, "parentState": parent_state,
@@ -201,8 +203,8 @@ def reconcile_child_reports(root, parent_run_id, cwd=None) -> dict:
                     break
         if child_id and child_id not in matched:
             matched.add(child_id)
-            state = terminal_state(managed_cli.read(Path(root) / child_id / "receipt.json"),
-                                   managed_cli.read(Path(root) / child_id / "chain-result.json"))
+            state = terminal_state(read_json_dict(Path(root) / child_id / "receipt.json"),
+                                   read_json_dict(Path(root) / child_id / "chain-result.json"))
             if state != dispatch_contract.COMPLETED:
                 claimed_but_unverified.append({"childTaskId": claim_task, "runId": child_id,
                                                "reason": "child-not-completed", "state": state})

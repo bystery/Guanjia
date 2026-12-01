@@ -6,10 +6,9 @@ mode. Run it in workspaces and with accounts you authorize for delegation.
 
 ## Local accounts and isolation
 
-Some adapters use the official client's local installation or account data to
-start a session. Depending on the client, the adapter may use Windows DPAPI for
-local credential storage or check a fingerprint to locate a value in the locally
-installed binary. These integrations depend on the installed client version.
+Some adapters use the official client's local installation or isolated profile
+data under `native-accounts` to start a session. These integrations depend on
+the installed client version.
 
 Guanjia keeps connected CLI accounts under its `native-accounts` data directory.
 The web executors use a dedicated Chrome or Edge profile. For parallel workflow
@@ -19,8 +18,9 @@ filesystem and network permissions.
 
 ## Panel and execution permissions
 
-The panel listens on `127.0.0.1` and uses a per-server key for actions, so the
-browser can access it locally. Keep the listener and URL key private.
+The panel listens on `127.0.0.1`. Its server injects a per-instance action key
+into the page. Embedded MCP panels receive the key through the local tool response.
+Keep the listener on loopback and keep tool responses containing keys private.
 
 The default execution permission is `full`. To use the more restrictive mode,
 open the panel, select the CLI executor and save **允许编辑** (`accept-edits`)

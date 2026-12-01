@@ -3,7 +3,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 const prefix = 'enc:v1:';
 const cipher = 'aes-256-gcm';
 
-// 只用隔离账号注入的 secret，绝不按本机 home/user 派生（绕开 @napi-rs/keyring 与路径绑定）。
+// Uses the isolated account secret from ZCODE_CREDENTIAL_SECRET.
 function key() {
   const secret = process.env.ZCODE_CREDENTIAL_SECRET?.trim();
   if (!secret) throw new Error('ZCODE_CREDENTIAL_SECRET 未注入：ZCode 凭据拒绝使用本机路径派生密钥');

@@ -25,8 +25,8 @@ from pathlib import Path
 
 from .cdp_stream import ConditionContractError
 from .dom_input import (AttachmentUploadError, CHIP_HISTORY_SELECTOR, CHIP_TEXT_SELECTORS,
-                        attachment_chip_texts_js, dispatch_file_events, dom_click,
-                        file_input_info_js, match_chip_counts, require_accept_allows,
+                        dispatch_file_events, dom_click,
+                        match_chip_counts, require_accept_allows,
                         set_input_files, tally, upload_defaults, wait_card_increment)
 from .reply_contract import Binding, ReplyFrame
 from .reply_extract import extract_reply
@@ -57,6 +57,9 @@ class DeepSeekAdapter(SiteAdapterBase):
     sampler probe (JS side); the raw html is kept unchanged for audit."""
 
     site_id = "deepseek"
+    FILE_INPUT_SELECTOR = FILE_INPUT_SELECTOR
+    CHIP_TEXT_SELECTORS = CHIP_TEXT_SELECTORS_WIDE
+    CHIP_EXCLUDE_SELECTORS = CHIP_EXCLUDE_SELECTORS
   # Hidden native input[type=file] verified on the live page;
   # no verified per-file size limit is published, so the core cap applies.
     upload_capability = {"supported": True, "reason": "", "max_file_size": None,
@@ -239,32 +242,8 @@ class DeepSeekAdapter(SiteAdapterBase):
             "note": "new cards visible; not proof the site read the bytes, not proof of send",
         }
 
-    async def _file_input_info(self) -> dict:
-        return await self._probe_json(file_input_info_js(FILE_INPUT_SELECTOR)) or {}
-
-    async def _attachment_chip_texts(self) -> list:
-        raw = await self.s.eval_js(
-            attachment_chip_texts_js(CHIP_TEXT_SELECTORS_WIDE, CHIP_EXCLUDE_SELECTORS),
-            read_only=True, timeout_s=15)
-        try:
-            d = json.loads(raw) if isinstance(raw, str) else raw
-        except json.JSONDecodeError:
-            d = None
-        return [str(t) for t in d] if isinstance(d, list) else []
-
-    async def _attachment_chip_counts(self, names: list[str]) -> dict:
-        """按文件名计数 composer 附件卡：文本收集走 dom_input 的广选择器
-        （含图片卡 alt），边界判定走共享的 match_chip_counts（全等/全文件名/
-        截断前缀），不再用包含式匹配——包含式会把正文提及的同名文本算成卡，
-        也会在站点改渲染后漏卡。"""
-        return match_chip_counts(await self._attachment_chip_texts(), names)
-
     async def _attachment_cards(self, names: list[str]) -> tuple[dict, list]:
-        """Count this turn's composer attachment cards per basename.
-
-        卡片证据只取 composer 区（历史消息区排除，旧同名卡绝不冒充新卡）；
-        图片卡没有文本节点，文件名在 alt 上，由共享文本收集一并带回。
-        """
+        """Count this turn's composer attachment cards per basename."""
         texts = await self._attachment_chip_texts()
         return match_chip_counts(texts, names), [{"text": t} for t in texts]
 

@@ -484,8 +484,16 @@ class ChatLifecycle:
         否则"已生效"会被误判成"未变化"。"""
         base = (journal.data.get("baseline") or {}).get("adapter") or {}
         ident = journal.data.get("identity") or {}
-        return {"uqCount": base.get("uqCount"), "panelCount": base.get("panelCount"),
-                "chatUrl": ident.get("chatUrl"), "chatId": ident.get("chatId")}
+        ref = {
+            "uqCount": base.get("uqCount"),
+            "panelCount": base.get("panelCount"),
+            "asstCount": base.get("asstCount"),
+            "chatUrl": ident.get("chatUrl"),
+            "chatId": ident.get("chatId"),
+        }
+        if isinstance(base.get("items"), list):
+            ref["userCount"] = sum(1 for item in base["items"] if isinstance(item, dict) and not item.get("assistant"))
+        return ref
 
     async def _gated_retry_acceptance(self, journal: SendJournal, prompt: str,
                                       carry_err: Optional[Tuple[str, str]] = None,

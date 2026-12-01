@@ -234,3 +234,27 @@ class SiteAdapterBase:
         page, never from a cached guess)."""
         href = await self.s.eval_js("location.href", read_only=True, timeout_s=10)
         return href if isinstance(href, str) else ""
+
+    async def _file_input_info(self) -> dict:
+        from .dom_input import file_input_info_js
+
+        selector = getattr(self, "FILE_INPUT_SELECTOR", 'input[type="file"]')
+        return await self._probe_json(file_input_info_js(selector)) or {}
+
+    async def _attachment_chip_texts(self) -> list:
+        from .dom_input import CHIP_HISTORY_SELECTOR, CHIP_TEXT_SELECTORS, attachment_chip_texts_js
+
+        selectors = getattr(self, "CHIP_TEXT_SELECTORS", CHIP_TEXT_SELECTORS)
+        exclude = getattr(self, "CHIP_EXCLUDE_SELECTORS", CHIP_HISTORY_SELECTOR)
+        raw = await self.s.eval_js(
+            attachment_chip_texts_js(selectors, exclude),
+            read_only=True,
+            timeout_s=15,
+        )
+        d = parse_probe(raw) if isinstance(raw, str) else raw
+        return [str(t) for t in d] if isinstance(d, list) else []
+
+    async def _attachment_chip_counts(self, keys: list[str]) -> dict:
+        from .dom_input import match_chip_counts
+
+        return match_chip_counts(await self._attachment_chip_texts(), keys)

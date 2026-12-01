@@ -3,13 +3,10 @@
 // Product identity (intl Qoder desktop): no standalone CLI is installed.
 // The real CLI/worker is the bundled worker runtime
 //   resources/app.asar.unpacked/node_modules/@qoder-ai/qoder-agent-sdk/dist/_worker/qoder-worker-runtime.obf.mjs
-// (runtime-info.json: version 1.1.79-hotfix.18, build.site=global,
-// productName=qodercli). It runs directly under node v22
-// (`node <runtime> --version` => 1.1.79-hotfix.18), so this adapter spawns
+// The adapter launches the SDK worker with Node.js.
 // [node, runtimePath, ...sdkArgs] and cliPath has the shape "nodeExe|runtimeMjs"
 // (default: bundled node + GUANJIA_Q_RUNTIME).
-// Auth: 国际版仅网页 OAuth(qoder.com) 隔离登录 —— 凭据只认 nativeProfile
-// 隔离目录里的原生 CLI 档案；桌面快照通道已剥离，本适配器无凭据文件解密分支。
+// Auth: isolated profile directory under native-accounts.
 // CLI config root: ~/.qoder (untouched). Openapi base: openapi.qoder.sh;
 // SDK language env: en.
 //
@@ -30,7 +27,7 @@ const PROFILE = {
   defaultCli: DEFAULT_CLI,
   authProfile: 'qoder',
   identityLabel: 'Qoder',
-  sdkVersion: '1.1.79', // intl Qoder 1.1.79-hotfix.18 @qoder-ai/qoder-agent-sdk
+  sdkVersion: '1.1.79',
   apiBase: 'https://openapi.qoder.sh',
   language: 'en',
   // spawn 期用 Auto 过 CLI 启动模型校验，sendTurn 前经 set_model 切到目标模型：

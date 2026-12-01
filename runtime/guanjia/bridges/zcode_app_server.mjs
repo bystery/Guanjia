@@ -9,7 +9,6 @@ import { StringDecoder } from 'string_decoder';
 // Default paths — can be overridden by caller
 const DEFAULT_ZCODE_PATH = process.env.GUANJIA_ZCODE_CJS || '';
 const DEFAULT_PROVIDER = process.env.GUANJIA_ZCODE_PROVIDER || '';
-const DEFAULT_MODEL = 'GLM-5.2-sophnet';
 
 // ── stderr 完整诊断日志 ─────────────────────────────
 // 内存只保留有限预览（防无界增长）；完整证据脱敏后逐块追加落盘，
@@ -182,7 +181,8 @@ export class ZCodeAppServerAdapter {
     this.electronBin = config.electronBin || null;
     this.cwd = config.cwd;
     this.providerId = config.providerId || DEFAULT_PROVIDER;
-    this.modelId = config.modelId || DEFAULT_MODEL;
+    if (typeof config.modelId !== 'string' || !config.modelId.trim()) throw new Error('modelId is required');
+    this.modelId = config.modelId;
     // "product default" means *inject nothing*: null → the protocol payloads omit
     // reasoningLevel entirely, so ZCode's own product default runs. Defaulting to
     // 'max' here would silently raise reasoning cost on every unspecified dispatch.
@@ -419,12 +419,6 @@ export class ZCodeAppServerAdapter {
       return resumeResult;
     }
 
-    // Flash requires a tier. Supply its configured default on the first
-    // create and every send. The resume branch above keeps the session's tier.
-    const useFlashDefault = !this.reasoningLevel && this.modelId.toLowerCase() === 'glm-5.3-flash';
-    if (useFlashDefault) this.reasoningLevel = 'high';
-
-    // Other models retain their native default and the reasoning-tier fallback below.
     let createResult;
     const createPayload = () => ({
       workspace: { workspacePath: this.cwd, workspaceKey: this.cwd },
@@ -440,8 +434,7 @@ export class ZCodeAppServerAdapter {
         this.reasoningInjection = {
           requested: this.reasoningRequested ? this.reasoningLevel : 'product_default',
           injected: this.reasoningLevel,
-          why: useFlashDefault ? 'Guanjia default for new GLM-5.3-Flash sessions'
-            : 'caller asked for this tier explicitly',
+          why: 'caller asked for this tier explicitly',
         };
       } else {
         this.reasoningInjection = { requested: 'product_default', injected: null,

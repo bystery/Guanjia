@@ -153,19 +153,33 @@ def send_retry_gate_round(
         else ("editor-emptied" if snap_editor is True else "editor-state-unknown"),
         snap_editor,
     )
-    snap_uq, ref_uq = _count_or_none(snap.get("uqCount")), _count_or_none(ref.get("uqCount"))
-    if ref_uq is None:
-        _gate_set(gates, "uqUnchanged", False, "pre-click-uq-missing", snap_uq)
-    elif snap_uq is None:
-        _gate_set(gates, "uqUnchanged", False, "uq-count-unreadable", None)
-    else:
+    snap_uq = _count_or_none(snap.get("uqCount"))
+    ref_uq = _count_or_none(ref.get("uqCount"))
+    if ref_uq is not None:
+        if snap_uq is None:
+            _gate_set(gates, "uqUnchanged", False, "uq-count-unreadable", None)
+        else:
+            _gate_set(
+                gates,
+                "uqUnchanged",
+                snap_uq == ref_uq,
+                "unchanged" if snap_uq == ref_uq else "new-user-query",
+                snap_uq,
+            )
+    elif isinstance(snap.get("items"), list) and _count_or_none(ref.get("userCount")) is not None:
+        snap_users = sum(1 for item in snap["items"] if isinstance(item, dict) and not item.get("assistant"))
+        ref_users = _count_or_none(ref.get("userCount"))
         _gate_set(
             gates,
             "uqUnchanged",
-            snap_uq == ref_uq,
-            "unchanged" if snap_uq == ref_uq else "new-user-query",
-            snap_uq,
+            snap_users == ref_users,
+            "unchanged" if snap_users == ref_users else "new-user-query",
+            snap_users,
         )
+    elif _count_or_none(ref.get("asstCount")) is not None and isinstance(snap.get("items"), list):
+        _gate_set(gates, "uqUnchanged", True, "not-tracked", None)
+    else:
+        _gate_set(gates, "uqUnchanged", False, "pre-click-uq-missing", snap_uq)
     snap_url, ref_url = snap.get("href"), ref.get("chatUrl")
     if not ref_url:
         _gate_set(gates, "chatUnchanged", False, "pre-click-identity-missing", snap_url)
@@ -181,7 +195,10 @@ def send_retry_gate_round(
             "unchanged" if ok_chat else "chat-switched",
             {"chatUrl": snap_url, "chatId": snap_chat},
         )
-    snap_panel, ref_panel = _count_or_none(snap.get("panelCount")), _count_or_none(ref.get("panelCount"))
+    if _count_or_none(ref.get("panelCount")) is not None:
+        snap_panel, ref_panel = _count_or_none(snap.get("panelCount")), _count_or_none(ref.get("panelCount"))
+    else:
+        snap_panel, ref_panel = _count_or_none(snap.get("asstCount")), _count_or_none(ref.get("asstCount"))
     if ref_panel is None:
         _gate_set(gates, "panelUnchanged", False, "pre-click-panel-missing", snap_panel)
     elif snap_panel is None:

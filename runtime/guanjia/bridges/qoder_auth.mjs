@@ -3,9 +3,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-// Desktop-snapshot credential envelope per product: Electron safeStorage v10
-// file name inside authDir (目录一律由账号池条目提供，本模块从不拼宿主路径).
-// 国际版 qoder 仅网页 OAuth 隔离登录，不接入桌面快照，故无对应凭据文件。
+// Per-product credential store file name inside authDir.
 const AUTH_FILES = { qoder_cn: 'auth.v1.dat', qoderwork_cn: 'auth-v2.dat' };
 
 // Device-token refresh endpoint per product (仅 CN 产品快照通道)；

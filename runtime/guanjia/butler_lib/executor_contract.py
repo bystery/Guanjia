@@ -24,6 +24,21 @@ CATEGORY_RATE_LIMITED = "rate_limited"
 CATEGORY_ACCOUNT_UNAVAILABLE = "account_unavailable"
 CATEGORY_TASK_FAILED = "task_failed"
 
+_MODEL_SCOPE_FLAGS = ("modelScopedLimit", "modelScoped", "perModelLimit")
+_MODEL_SCOPE_CODES = frozenset({
+    "model_rate_limited", "model_quota_exceeded", "model_not_available",
+    "e_model_not_allowed", "e_account_model_unavailable",
+})
+
+
+def model_scoped_only(fields: dict) -> bool:
+    """Classify explicit model-scoped evidence from the native error object."""
+    return (
+        any(fields.get(key) is True for key in _MODEL_SCOPE_FLAGS)
+        or any(str(fields.get(key) or "").casefold() in _MODEL_SCOPE_CODES
+               for key in ("error_code", "code", "providerCode", "providerBusinessCode", "reason"))
+    )
+
 ALL_CATEGORIES = frozenset({
     CATEGORY_OK,
     CATEGORY_MODEL_UNAVAILABLE,
@@ -39,16 +54,12 @@ _MODEL_UNAVAILABLE_CODES = frozenset({
     "E_MODEL_NOT_ALLOWED",
 })
 
-# 明确判为"账号不可用"的原生错误码。
+# 明确判为"账号不可用"的原生错误码（各后端特有码由 Backend.account_unavailable_codes 注入）。
 _ACCOUNT_UNAVAILABLE_CODES = frozenset({
     "E_ACCOUNT_AUTH_REQUIRED",
     "E_ACCOUNT_UNAVAILABLE",
     "E_ACCOUNT_IDENTITY_UNVERIFIED",
     "E_MANAGED_ACCOUNT_CHANGED",
-    # ZCode 本地守护（按账号隔离）：上轮进程退出未核实 / 405 冷却只是该账号
-    # 暂不可承接，归类为账号级结局让外层换号，不把整单打成 task_failed。
-    "E_ZCODE_PREVIOUS_TURN_UNVERIFIED",
-    "E_ZCODE_405_COOLDOWN",
 })
 
 # 回执中明确的 429 限流标记值（HTTP 态码/错误码字面量）。
@@ -129,7 +140,12 @@ def _reason(receipt: dict) -> str:
     return ""
 
 
-def outcome_from_receipt(receipt: dict, *, has_side_effect: bool = False) -> TurnOutcome:
+def outcome_from_receipt(
+    receipt: dict,
+    *,
+    has_side_effect: bool = False,
+    extra_account_codes: tuple[str, ...] | frozenset[str] = (),
+) -> TurnOutcome:
     """把派工回执分类成 TurnOutcome；只读分类，绝不改写或吞掉原回执。"""
     state = dispatch_state(receipt)
     code = receipt.get("error_code")
@@ -152,7 +168,7 @@ def outcome_from_receipt(receipt: dict, *, has_side_effect: bool = False) -> Tur
                            has_side_effect=has_side_effect, reason=_reason(receipt))
 
     # 4) 账号不可用：鉴权失效/账号不可用。
-    if code in _ACCOUNT_UNAVAILABLE_CODES:
+    if code in _ACCOUNT_UNAVAILABLE_CODES or (extra_account_codes and code in extra_account_codes):
         return TurnOutcome(CATEGORY_ACCOUNT_UNAVAILABLE, has_side_effect=has_side_effect,
                            reason=_reason(receipt))
 

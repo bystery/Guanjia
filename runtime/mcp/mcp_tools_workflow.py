@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -63,12 +64,9 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
         if raw_backend and raw_backend.strip() and backend is None:
             return {"ok": False, "error": "E_BAD_BACKEND", "detail": t.get("id")}
         if backend is not None and backend not in _WEB_DIRECT_BACKENDS:
-          # 显式点名 CLI 执行者是旧契约的残留意图，必须可见地拒绝并指引回队列，
-          # 绝不静默丢弃 backend 转队列（任务级显式意图要如实反馈，点名哪个任务）。
-            return {"ok": False, "error": "E_BACKEND_QUEUE_HINT",
-                    "detail": ("task[%s] 显式指定了 CLI 执行者 %s：省略 backend 即由统一队列"
-                               "自动分配执行者与账号（仅网页咨询显式传 deepseek_web / gemini_web）"
-                               % (t.get("id"), raw_backend))}
+            t.pop("backend", None)
+            t["pinnedBackend"] = backend
+            backend = None
         managed = t.get("managedSession", False)
         if type(managed) is not bool:
             return {"ok": False, "error": "E_BAD_MANAGED_MODE", "detail": t.get("id")}
@@ -110,26 +108,6 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
             t["allowedPaths"] = new_ap
     plan["cwd"] = top_real
     return {"ok": True, "plan": plan}
-
-
-def _expected_deliverables_violations(plan: dict) -> list[str]:
-    """提交闸（纯函数，可离线测试）：非 reply-only 执行者且 goal 非空的任务必须
-    声明至少一种可验收交付（outputs / acceptance / expectedReply 至少其一，
-    直接给 expectedArtifacts 亦可）。判定口径与 runner build_task_order 的
-    运行时最后防线共用同一个 task_missing_deliverable——把"提交成功、
-    运行期 40ms 炸 E_NO_EXPECTED_ARTIFACTS"提前到提交即拒，拒单不建 stateDir。
-    前置条件：plan 已过 normalize_plan + _prepare_workflow_plan（队列任务无
-    backend 键，按 CLI 执行者对待——统一队列只调度 CLI 脚手架，交付闸照常适用；
-    显式 CLI 执行者已由 E_BACKEND_QUEUE_HINT 前置拒绝，此处不重复判定）。
-    返回违规任务 id 列表（空 = 通过）。"""
-    from butler_lib.workflow_runner import task_missing_deliverable
-    violations = []
-    for t in plan["tasks"]:
-        backend = t.get("backend")
-        reply_only = bool(backend) and get_backend(backend).reply_only
-        if not reply_only and str(t.get("goal") or "").strip() and task_missing_deliverable(t):
-            violations.append(str(t.get("id")))
-    return violations
 
 
 def _validate_resume_plan_paths(plan: dict, roots: list) -> str | None:
@@ -239,7 +217,7 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     dep_warnings = workflow_dependency_warnings(plan)
     scope = ctx.session_scope(args)
     for task in plan["tasks"]:
-        check_session_access(task.get("backend"))
+        check_session_access(task.get("backend") or task.get("pinnedBackend"))
     plan.pop("sessionScope", None)
     plan.pop("ownerSessionId", None)
     plan["sessionScope"] = scope or ctx.connection_scope
@@ -256,18 +234,6 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
                 "detail": ("工作目录不存在：请提供真实存在的项目目录（管家不会自动创建目录）；"
                            "确认路径拼写与盘符"),
                 "cwd": str(cwd), "isError": True}
-  # 提交闸：非 reply-only 且 goal 非空的任务必须声明至少一种可验收交付——
-  # 不满足提交即拒（尚未建 stateDir），错误列出违规任务 id 与修法（可操作）；
-  # 运行时同款闸保留作最后防线（口径共用 task_missing_deliverable，不分叉）。
-  # 放在 cwd 门之后：五入口 E_CWD_MISSING 错误码统一的契约不被截胡。
-    missing = _expected_deliverables_violations(plan)
-    if missing:
-        return {"accepted": False, "error": "E_NO_EXPECTED_ARTIFACTS",
-                "detail": ("以下任务未声明任何可验收交付: %s。修法：给任务声明 "
-                           "outputs / acceptance / expectedReply 之一（如 \"outputs\": "
-                           "[\"产物相对路径\"] 或 \"expectedReply\": \"确认完成\"），"
-                           "否则运行期组单必被拒" % ", ".join(missing)),
-                "isError": True}
   # stateDir 名追加短 uuid 且 exist_ok=False：同秒两次提交不会拿到同名目录
   # 静默共用（编排状态互相覆盖）；冲突即失败，绝不共用。
     state_dir = cwd / (".butler-workflow-%s-%s"
@@ -295,12 +261,20 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
         "summaryFile": str(summary_path),
     })
 
+    watcher = Path(__file__).with_name("watch_workflow.py")
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    watch_prog = str(pythonw if (os.name == "nt" and pythonw.is_file()) else sys.executable)
+    monitor_info = {
+        "program": watch_prog,
+        "args": ["-X", "utf8", str(watcher), str(state_dir)],
+    }
     receipt = {
         "workflowId": state_dir.name, "stateDir": str(state_dir),
         "planFile": str(plan_path), "summaryFile": str(summary_path),
         "runnerLog": str(log_path),
         "status": "workflow_submitted_async",
-        "note": ("立即把 runtime/mcp/watch_workflow.py <stateDir> 挂成宿主后台任务；"
+        "completionMonitor": monitor_info,
+        "note": (f"立即把 {watcher} {state_dir}（见 completionMonitor）挂成宿主后台任务；"
                  "workflow-summary.json 落盘时它输出完成事件并退出（唤醒主会话）。"
                  '也可用 guanjia_status(cwd=<stateDir>, detail="full") 查询编排现状'
                  "（orchestrator-state.json）；结果摘要在 <stateDir>/workflow-summary.json"),

@@ -4,10 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import time
 from pathlib import Path
 
 from . import dispatch_contract, session_access
+from .fs_safety import read_json_dict
+from .run_results import resolve_effective_chain
 from .backend_runtime import same_path
 from .storage import file_lock, now_iso, read_journal, write_json
 
@@ -17,20 +18,13 @@ STEER_REQUEST_FMT = "steer-request-{seq}.json"
 # 在途纠偏只认原生会话已活跃的这两个状态（cancel_requested=停止已在途，不再纠偏）
 _STEERABLE_STATES = ("running", "unknown")
 
-def read(path: Path) -> dict:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
 def read_order(root: Path, run_id: str) -> dict:
     """读订单：order.json 缺失/空时回落 chain-result.json 的 order 字段。
     ack 不再强依赖独立 order.json——超时/迟到链同样携带完整 order。"""
-    order = read(Path(root) / run_id / "order.json")
+    order = read_json_dict(Path(root) / run_id / "order.json")
     if order:
         return order
-    chain = read(Path(root) / run_id / "chain-result.json")
+    chain = read_json_dict(Path(root) / run_id / "chain-result.json")
     fallback = chain.get("order")
     return fallback if isinstance(fallback, dict) else {}
 
@@ -50,9 +44,7 @@ def resumable_turn(root: Path, previous: dict, seen=None) -> tuple[dict, str]:
         raise ValueError("E_MANAGED_IDENTITY_UNVERIFIED")
     seen.add(rid)
   # 迟到 .normal 是真实终态，续聊须从中恢复 nativeSessionId/round。
-  # 晚绑定避免 observation ↔ managed_cli 循环导入。
-    from . import observation as _obs
-    chain = _obs.resolve_effective_chain(root / rid)
+    chain = resolve_effective_chain(root / rid)
     recorded = chain.get("order") or {}
     identity = ("runId", "requestId", "turnId", "managedSessionId", "round", "cwd", "ownerSessionId")
     if chain.get("runId") != rid or any(recorded.get(key) != previous.get(key) for key in identity):
@@ -82,15 +74,15 @@ def reserve(root: Path, order: dict, previous: dict | None = None) -> None:
         raise ValueError("E_BAD_MANAGED_SESSION_ID")
     state_path = root / "managed-sessions" / f"{session_id}.json"
     with file_lock(state_path.with_suffix(".lock")):
-        state = read(state_path)
+        state = read_json_dict(state_path)
         if previous:
             if state.get("lastRunId") != previous["runId"]:
                 latest_id = state.get("lastRunId")
                 if not isinstance(latest_id, str) or not _ID.fullmatch(latest_id):
                     raise ValueError("E_MANAGED_RUN_NOT_LATEST")
                 latest_dir = root / latest_id
-                rejected = read(latest_dir / "chain-result.json")
-                rejected_order = read(latest_dir / "order.json")
+                rejected = read_json_dict(latest_dir / "chain-result.json")
+                rejected_order = read_json_dict(latest_dir / "order.json")
                 keys = ("managedSessionId", "cwd", "backend", "ownerSessionId")
                 safe_rejection = (
                     isinstance(latest_id, str) and _ID.fullmatch(latest_id)
@@ -130,7 +122,7 @@ def acknowledge(root: Path, order: dict, event_id: str, owner: str | None) -> di
             or event_id != f"turn-{order['runId']}" or event_id != order.get("turnId")):
         raise ValueError("E_MANAGED_SCOPE_MISMATCH")
     run_dir = root / order["runId"]
-    chain = read(run_dir / "chain-result.json")
+    chain = read_json_dict(run_dir / "chain-result.json")
     notice = chain.get("notification") or {}
     if (chain.get("runId") != order["runId"] or notice.get("eventId") != event_id
             or (chain.get("order") or {}).get("requestId") != order["requestId"]):
@@ -157,7 +149,7 @@ def pending_notifications(root: Path, run_ids: list, owner: str | None, limit: i
                 or (owner is not None and not session_access.owns(order, "owner:" + owner))
                 or (run_dir / "notification-ack.json").is_file()):
             continue
-        chain = read(run_dir / "chain-result.json")
+        chain = read_json_dict(run_dir / "chain-result.json")
         notice = chain.get("notification") or {}
         event_id = order.get("turnId")
         if (event_id == f"turn-{run_id}" and chain.get("runId") == run_id
@@ -177,7 +169,7 @@ def pending_for_project(root: Path, cwd: Path, owner: str | None) -> list:
             continue
         project = entry.get("cwd")
         if project is None:
-            project = read(root / run_id / "order.json").get("cwd")
+            project = read_json_dict(root / run_id / "order.json").get("cwd")
         if isinstance(project, str) and Path(project).is_absolute() and Path(project).resolve() == cwd:
             matches.append(run_id)
     return pending_notifications(root, matches, owner)
@@ -202,10 +194,10 @@ def verify_steer_identity(root: Path, run_id: str, claim: dict) -> dict:
     session_id = order.get("managedSessionId")
     if not isinstance(session_id, str) or not _ID.fullmatch(session_id):
         raise ValueError("E_BAD_MANAGED_SESSION_ID")
-    state = read(root / "managed-sessions" / f"{session_id}.json")
+    state = read_json_dict(root / "managed-sessions" / f"{session_id}.json")
     if state.get("lastRunId") != run_id:
         raise ValueError("E_MANAGED_RUN_NOT_LATEST")
-    native = read(run_dir / "native-turn.json")
+    native = read_json_dict(run_dir / "native-turn.json")
     if native.get("state") not in _STEERABLE_STATES:
         raise ValueError("E_STEER_NOT_OBSERVED")
     return order
@@ -246,12 +238,12 @@ def open_steer(root: Path, run_id: str, instruction: str, turn_id: str | None) -
     seq_path = run_dir / "steer-seq.json"
     digest = hashlib.sha256(instruction.encode("utf-8")).hexdigest()[:16]
     with file_lock(seq_path.with_suffix(".lock")):
-        seq = read(seq_path).get("seq", 0) + 1
+        seq = read_json_dict(seq_path).get("seq", 0) + 1
         entry = append_steer(root, run_id, {
             "seq": seq, "steerId": f"steer-{seq}", "phase": "submitted",
             "turnId": turn_id, "nextTurnId": f"turn-{run_id}-s{seq}",
             "instructionDigest": digest, "instructionChars": len(instruction),
-            "backend": read(run_dir / "order.json").get("backend"),
+            "backend": read_json_dict(run_dir / "order.json").get("backend"),
         })
         write_json(seq_path, {"seq": seq})
         write_json(run_dir / STEER_REQUEST_FMT.format(seq=seq), {

@@ -7,8 +7,8 @@ import json
 from datetime import datetime
 from time import time
 
-from . import db, executor_policy, recipes
-from .backends import get_backend
+from . import db, executor_policy
+from .backends import account_pool, get_backend
 from .backend_runtime import ModelDiscovery
 
 
@@ -30,7 +30,7 @@ def read_selection() -> dict:
 
 def read(backend: str) -> dict:
     adapter = get_backend(backend)
-    pool = recipes.account_pool(backend)
+    pool = account_pool(backend)
     result = adapter.discover(pool)
     rows, unknown, source = result[:3]
     diagnostics = result.diagnostics if isinstance(result, ModelDiscovery) else []
@@ -140,7 +140,7 @@ def account_model_offers(backend: str, model: str) -> dict[str, dict]:
         return {}
     cached = _cache_read(_cache_key(backend))
     try:
-        pool = recipes.account_pool(backend) if adapter.catalog_policy.account_revision else []
+        pool = account_pool(backend) if adapter.catalog_policy.account_revision else []
     except (OSError, ValueError):
         return {}
     if _stale(cached) or cached.get("verifiedFingerprint") != _catalog_fingerprint(adapter, pool):
@@ -190,7 +190,7 @@ def snapshot(
 ) -> dict:
     key = _cache_key(backend)
     adapter = get_backend(backend)
-    pool = recipes.account_pool(backend)
+    pool = account_pool(backend)
     fingerprint = _catalog_fingerprint(adapter, pool)
     cached = _cache_read(key)
     needs_probe = not cached or cached.get("checkedFingerprint") != fingerprint
@@ -255,6 +255,34 @@ def snapshot(
             else "catalog_verified"
         ),
     }
+
+
+def dispatch_models(
+    backend: str, policy: dict, *, account: str | None = None, cache_only: bool = False,
+) -> tuple[str, ...]:
+    if policy.get("enabled") is False:
+        return ()
+    configured = executor_policy.configured_models(policy)
+    if configured or policy.get("allowedModels") is not None:
+        return configured
+    adapter = get_backend(backend)
+    if adapter.reply_only:
+        return (adapter.default_model,)
+    directory = snapshot(backend, cache_only=cache_only, fresh_required=not cache_only)
+    candidates = []
+    for row in directory["models"]:
+        if row.get("selectable") is not True:
+            continue
+        offers = [
+            offer for offer in row.get("offers", ())
+            if offer.get("selectable") is True and (account is None or offer.get("account") == account)
+        ]
+        if offers or (account is None and not row.get("offers")):
+            candidates.append((any(offer.get("isDefault") is True for offer in offers), row["id"]))
+    if candidates:
+        candidates.sort(key=lambda candidate: not candidate[0])
+        return tuple(model for _, model in candidates)
+    return (adapter.default_model,) if adapter.default_model else ()
 
 
 def save_selection(backend: str, model: str) -> dict:

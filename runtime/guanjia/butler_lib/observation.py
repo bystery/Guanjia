@@ -13,11 +13,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import managed_cli, runs_gc
+from .fs_safety import read_json_dict
+
+from . import runs_gc
 from .accounts import format_time
 from .dispatch_contract import (
-    FAILED, NOT_SENT, LATE_RESULT_SUFFIX,
-    WATCHDOG_TIMEOUT_CODES, settlement_state)
+    FAILED, NOT_SENT, settlement_state)
 from .path_security import scoped_file
 from .recovery import RUNNER_PID_FILENAME
 
@@ -53,7 +54,7 @@ QUEUE_HEARTBEAT_FRESH_SECONDS = 600.0
 def queue_wait(run_dir: Path, *, now: float | None = None) -> dict | None:
     """排队心跳证据（只读）：新鲜 → {"state","position","ageSeconds"}；缺失/过期/
     无时间证据 → None（调用方按既有 running/lost 语义继续判定）。"""
-    hb = managed_cli.read(Path(run_dir) / QUEUE_HEARTBEAT_FILENAME)
+    hb = read_json_dict(Path(run_dir) / QUEUE_HEARTBEAT_FILENAME)
     if not hb or hb.get("state") != "queued":
         return None
     now = time.time() if now is None else now
@@ -76,89 +77,6 @@ def queue_wait(run_dir: Path, *, now: float | None = None) -> dict | None:
     position = hb.get("position")
     return {"state": "queued", "position": int(position) if isinstance(position, int) else 0,
             "ageSeconds": int(age)}
-
-
-# ---------------------------------------------------------------------------
-# 迟到正常结果（.normal）只读解析：看门狗超时产物不是真实终态，合法
-# .normal 才是。全部只读，晋升落盘在 recovery.promote_late_normal。
-# ---------------------------------------------------------------------------
-
-def read_chain(run_dir) -> dict:
-    """读 chain-result.json（缺/坏 → {}；兼容 legacy chain-result-*.json）。"""
-    run_dir = Path(run_dir)
-    chain = managed_cli.read(run_dir / "chain-result.json")
-    if chain:
-        return chain
-    for legacy in sorted(run_dir.glob("chain-result-*.json")):
-        chain = managed_cli.read(legacy)
-        if chain:
-            return chain
-    return {}
-
-
-def read_late_chain(run_dir) -> dict:
-    """读迟到正常结果 chain-result.json.normal（缺/坏 → {}）。"""
-    return managed_cli.read(Path(run_dir) / ("chain-result.json" + LATE_RESULT_SUFFIX))
-
-
-def is_watchdog_timeout_chain(chain: dict) -> bool:
-    """chain 是否为看门狗超时产物（可被子集匹配，不要求完整 timeout 块）。"""
-    if not isinstance(chain, dict):
-        return False
-    codes = {chain.get("error"), chain.get("error_code"),
-             (chain.get("receipt") or {}).get("error_code")
-             if isinstance(chain.get("receipt"), dict) else None}
-    if any(code in WATCHDOG_TIMEOUT_CODES for code in codes):
-        return True
-    return isinstance(chain.get("timeout"), dict)
-
-
-def is_valid_late_chain(chain: dict) -> bool:
-    """迟到结果是否为合法终态：非空、有效 order+receipt、非坏损、确有终态。"""
-    if not isinstance(chain, dict) or not chain:
-        return False
-    if chain.get("needs_review") or chain.get("error") in (
-            "E_RUNNER_EXCEPTION", "E_RUNNER_BAD_CHAIN"):
-        return False
-    order = chain.get("order")
-    receipt = chain.get("receipt")
-    if not isinstance(order, dict) or not order.get("runId"):
-        return False
-    if not isinstance(receipt, dict) or not ("accepted" in receipt or "dispatchState" in receipt):
-        return False
-    return (receipt.get("accepted") is True
-            or settlement_state(receipt) is not None)
-
-
-def resolve_effective_chain(run_dir) -> dict:
-    """只读返回真实终态：合法 .normal 且当前链为看门狗超时（或缺失）时以
-    .normal 为准并附审计字段；否则原样返回当前链。永不写盘、完全幂等。"""
-    run_dir = Path(run_dir)
-    chain = read_chain(run_dir)
-    late = read_late_chain(run_dir)
-    if not is_valid_late_chain(late) or not (is_watchdog_timeout_chain(chain) or not chain):
-        return chain
-    timeout_at = (chain.get("finishedAt")
-                  or (chain.get("timeout") or {}).get("at")
-                  or (chain.get("processCleanup") or {}).get("at"))
-    if not timeout_at:
-        try:
-            timeout_at = time.strftime("%Y-%m-%dT%H:%M:%S",
-                                       time.localtime((run_dir / "chain-result.json").stat().st_mtime))
-        except OSError:
-            timeout_at = None
-    effective = {**late, "lateCompleted": True, "supersedesTimeout": True,
-                 "originalTimeoutAt": timeout_at}
-  # 续聊句柄从迟到结果显式恢复（continueFrom 读 chain.receipt / 顶层两种拼写）。
-    receipt = effective.get("receipt") or {}
-    sid = (effective.get("native_session_id") or receipt.get("native_session_id")
-           or receipt.get("nativeSessionId"))
-    if sid and not effective.get("nativeSessionId"):
-        effective["nativeSessionId"] = sid
-    for key in ("turnCount", "round"):
-        if key in receipt and key not in effective:
-            effective[key] = receipt[key]
-    return effective
 
 
 def stall_seconds(backend=None) -> float:
@@ -199,14 +117,14 @@ def runner_state(run_dir: Path, order: dict, chain_present: bool, *,
         return "finished"
     if queue_wait(run_dir, now=now) is not None:
         return "queued"
-    hb = managed_cli.read(Path(run_dir) / QUEUE_HEARTBEAT_FILENAME)
+    hb = read_json_dict(Path(run_dir) / QUEUE_HEARTBEAT_FILENAME)
     launched = bool(hb) and hb.get("state") == "running"
     if not log_path.is_file() and not launched:
         return "not_started"
     state = "running"
     if order.get("managedSession"):
         native_path = run_dir / "native-turn.json"
-        native_turn = managed_cli.read(native_path)
+        native_turn = read_json_dict(native_path)
         observed = native_path if native_turn else log_path
         grace = NATIVE_GRACE_SECONDS if native_turn else LOG_GRACE_SECONDS
         try:
@@ -221,7 +139,7 @@ def heartbeat(run_dir: Path, order: dict, *, now: float | None = None) -> dict:
     """原生心跳与 runner 日志的新鲜度证据（只读，缺失一律 None 不炸）。"""
     now = time.time() if now is None else now
     native_path = run_dir / "native-turn.json"
-    native = managed_cli.read(native_path)
+    native = read_json_dict(native_path)
     present = native_path.is_file()
     state = native.get("state")
     epoch = None
@@ -349,10 +267,10 @@ def in_flight_verdict(run_dir: Path, order: dict | None = None,
     if (run_dir / "chain-result.json").is_file():
         return {"inFlight": False, "reason": "stale", "grade": "settled"}
     if order is None:
-        order = managed_cli.read(run_dir / "order.json")
+        order = read_json_dict(run_dir / "order.json")
     order = order if isinstance(order, dict) else {}
     if receipt is None:
-        receipt = managed_cli.read(run_dir / "receipt.json")
+        receipt = read_json_dict(run_dir / "receipt.json")
     settled = settlement_state(receipt)
     if settled is not None:
         return {"inFlight": False, "grade": "settled",

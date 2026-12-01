@@ -106,7 +106,8 @@ _OWNER_AUTOFILL_TOOLS = frozenset({
 
 def _autofill_host_context(args: dict, tool: str | None = None) -> dict:
     want_owner = tool is None or tool in _OWNER_AUTOFILL_TOOLS
-    if args.get("cwd") and (args.get("ownerSessionId") or not want_owner):
+    skip_cwd = tool == "guanjia_dispatch" and bool(args.get("continueFrom"))
+    if (args.get("cwd") or skip_cwd) and (args.get("ownerSessionId") or not want_owner):
         return args
     try:
         hint = os.getcwd()
@@ -118,7 +119,7 @@ def _autofill_host_context(args: dict, tool: str | None = None) -> dict:
     filled = dict(args)
     if want_owner and not filled.get("ownerSessionId") and ctx.get("ownerSessionId"):
         filled["ownerSessionId"] = ctx["ownerSessionId"]
-    if not filled.get("cwd") and ctx.get("cwd") and Path(ctx["cwd"]).is_dir():
+    if not skip_cwd and not filled.get("cwd") and ctx.get("cwd") and Path(ctx["cwd"]).is_dir():
         filled["cwd"] = ctx["cwd"]
     return filled
 
@@ -233,7 +234,8 @@ def _tool_status_visible(args: dict) -> dict:
     mode = str(args.get("detail") or "brief").strip().lower() if isinstance(args, dict) else "brief"
     if mode == "full" or not isinstance(payload, dict) or "error" in payload:
         return payload
-    return {key: payload[key] for key in _STATUS_MINIMAL_FIELDS if key in payload}
+    fields = (*_STATUS_MINIMAL_FIELDS, "panelUrl") if "panelUrl" in payload else _STATUS_MINIMAL_FIELDS
+    return {key: payload[key] for key in fields if key in payload}
 
 
 _TOOL_HANDLERS = {
@@ -359,7 +361,7 @@ def _start_fixed_panel():
 
 def panel_main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
-    runtime_config.data_dir()
+    setup_probe.run(apply=True)
     picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context, None))
     print(f"管家面板已启动：{picker.url}" if not reused else f"复用管家面板：{picker.url}", flush=True)
     if not reused:

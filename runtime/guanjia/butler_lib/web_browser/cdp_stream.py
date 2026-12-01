@@ -1,4 +1,4 @@
-"""CDP transport + streaming monitor. Python 3.11+; no site-specific DOM claims.
+"""CDP transport + streaming monitor. Python 3.12+; no site-specific DOM claims.
 
 Protocol errors propagate; eval_js ALWAYS checks exceptionDetails (never silently
 swallowed); conditions must return bool; page mutations are never implicitly

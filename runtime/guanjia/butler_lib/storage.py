@@ -35,10 +35,14 @@ def iso_epoch(value) -> float | None:
 
 
 def write_json(path: Path, value: dict, *, indent: int = 2) -> None:
+    write_atomic_text(path, json.dumps(value, ensure_ascii=False, indent=indent))
+
+
+def write_atomic_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        tmp.write_text(json.dumps(value, ensure_ascii=False, indent=indent), encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
         for delay in (0.025, 0.05, 0.1, 0.2, None):
             try:
                 os.replace(tmp, path)

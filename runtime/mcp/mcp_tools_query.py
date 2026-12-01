@@ -8,13 +8,14 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from butler_lib.fs_safety import read_json_dict
+
 from butler_lib.backends import REGISTRY
 from butler_lib.path_security import normalized_path
 from butler_lib import readiness as executor_readiness
 from butler_lib import (
     catalog,
     dispatch_queue,
-    managed_cli,
     observation,
     orchestrator,
     recovery,
@@ -101,10 +102,10 @@ def _inflight_view(runs_root: Path) -> dict:
         if not child.is_dir() or child.name in _INFLIGHT_RESERVED_DIRS:
             continue
         try:
-            receipt = managed_cli.read(child / "receipt.json")
+            receipt = read_json_dict(child / "receipt.json")
             chain_receipt = {}
             if not receipt and (child / "chain-result.json").is_file():
-                chain_receipt = (managed_cli.read(child / "chain-result.json") or {}).get("receipt") or {}
+                chain_receipt = (read_json_dict(child / "chain-result.json") or {}).get("receipt") or {}
             native = receipt or chain_receipt
             if native:
                 state = native.get("dispatchState")
@@ -112,7 +113,7 @@ def _inflight_view(runs_root: Path) -> dict:
                     continue
             elif (child / "chain-result.json").is_file():
                 continue
-            order = managed_cli.read(child / "order.json")
+            order = read_json_dict(child / "order.json")
         except OSError:
             continue
         if not order:
@@ -184,6 +185,8 @@ def _tool_status(ctx: McpContext, args: dict) -> dict:
         _auto_gc_report(runs_root)
         snap = dispatch_queue.snapshot()
         minimal = {key: snap.get(key) for key in STATUS_MINIMAL_FIELDS}
+        if not snap.get("available"):
+            minimal["panelUrl"] = runtime_config.panel_url()
         return {**minimal, "detail": mode}
     return _full_status_payload(ctx, args, runs_root, settle_report)
 

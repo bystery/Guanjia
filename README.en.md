@@ -2,10 +2,13 @@
 
 [简体中文](README.md) · [Security](SECURITY.md)
 
-Guanjia is a Windows MCP server that delegates tasks to locally installed AI clients.
-It queues CLI work, routes jobs to the configured accounts and models, and tracks
-results so the host can fetch them by run ID. DeepSeek and Gemini web sessions
-support text consultations through a dedicated Chrome or Edge profile.
+Guanjia runs on Windows 10 and 11 and works with any standard stdio MCP host
+(including Qoder, ZCode, Codex, Cursor, Claude Desktop, and Antigravity). The web
+panel and runtime messages are currently in Chinese.
+The MCP server delegates tasks to locally installed AI clients.
+It queues CLI work, routes jobs to configured accounts and models (or a
+caller-specified executor), and tracks results by run ID. DeepSeek and Gemini
+web sessions support text consultations through a dedicated Chrome or Edge profile.
 
 ```mermaid
 flowchart LR
@@ -21,7 +24,7 @@ flowchart LR
 
 ## Get started
 
-1. Install Python 3.11+ and Node.js 18+ on Windows 10 or 11.
+1. Install Python 3.12+ and Node.js 18+ on Windows 10 or 11.
 2. Clone this repository, then run `python -X utf8 bin/launch_mcp.py --probe`
    and `python -X utf8 bin/launch_mcp.py --panel`.
 3. Open the panel at `http://127.0.0.1:18765/`. Add an account for an executor,

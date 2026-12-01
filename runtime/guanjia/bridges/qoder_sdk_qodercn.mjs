@@ -1,15 +1,11 @@
 // qoder_sdk_qodercn.mjs — Qoder CN product adapter over the shared SDK core.
 //
-// Product identity (Qoder CN 0.4.11): no standalone qoderclicn.exe is installed.
+// Product identity (Qoder CN): no standalone qoderclicn.exe is installed.
 // The real CLI/worker is the bundled worker runtime
 //   resources/app.asar.unpacked/node_modules/@qoder-ai/qoder-cn-agent-sdk/dist/_worker/qoder-worker-runtime.obf.mjs
-// (runtime-info.json: version 1.1.75-hotfix.1, site=cn, productName=qoderclicn).
-// It runs directly under node v22 (`node <runtime> --version` => 1.1.75-hotfix.1),
 // so this adapter spawns [node, runtimePath, ...sdkArgs] and cliPath has the shape
 // "nodeExe|runtimeMjs" (default: bundled node + GUANJIA_QCN_RUNTIME).
-// SDK: @ali/qodercn-agent-sdk-next 1.0.56-alpha.6 (QODER_AGENT_SDK_VERSION env).
-// Auth: %APPDATA%/com.qodercn.app.stable/auth.v1.dat (safeStorage v10,
-// token/refreshToken/expiresAt top-level). CLI config root: ~/.qoder-cn (untouched).
+// Auth: isolated authDir inside native-accounts. CLI config root: ~/.qoder-cn (untouched).
 //
 // Execution/session/protocol logic is the single shared copy in qoder_sdk_core.mjs:
 // NDJSON control protocol, request_id-matched handshakes, fetch_job_token callbacks,
@@ -28,7 +24,7 @@ const PROFILE = {
   defaultCli: DEFAULT_CLI,
   authProfile: 'qoder_cn',
   identityLabel: 'Qoder',
-  sdkVersion: '1.0.56-alpha.6', // Qoder CN 0.4.11 @ali/qodercn-agent-sdk-next
+  sdkVersion: '1.0.56-alpha.6',
 };
 
 export class QoderSDKAdapter extends QoderSDKCore {

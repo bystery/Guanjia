@@ -129,7 +129,13 @@ def execute(order: dict, timeout_s: int | None = None) -> dict:
         report += "；原生回复为流式累计残缺文本（replyComplete=false），回复须人工核对"
     elif accepted and integrity == "empty":
         report += "；原生无文本回复，回复完整性未证实"
-    report += f" 费用 cost_usd={usage['cost_usd']}，credits={usage['credits']}。"
+    usage_parts = [
+        f"{key}={usage[key]}"
+        for key in ("cost_usd", "credits")
+        if usage.get(key) not in (None, "") and not str(usage[key]).startswith("unknown")
+    ]
+    if usage_parts:
+        report += " 费用 " + "，".join(usage_parts) + "。"
     chain = {
         "schema": "butler-entry-execution/1",
         "order": order,

@@ -31,8 +31,7 @@ _SCOPES = (
     "https://www.googleapis.com/auth/aicode",
     "openid",
 )
-# Identify the installed desktop OAuth client and its paired material. The
-# values are loaded from the installed executable and never bundled or logged.
+# Identify the installed desktop OAuth client configuration at runtime.
 _CLIENT_HASH = "bf00c418024ba6bf606ccdc37120976e41bc429dd1d46ecf16a729aa532626ea"
 _PAIR_HASH = "1d2f041093fd95aa8995a038c711d50a7960da09a505381c09a745d6ad0ecc60"
 

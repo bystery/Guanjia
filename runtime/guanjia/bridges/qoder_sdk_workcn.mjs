@@ -1,10 +1,9 @@
 // qoder_sdk_workcn.mjs — QoderWork CN product adapter over the shared SDK core.
 //
 // Product identity (QoderWork CN 0.9.18): standalone CLI executable
-// (qoderclicn.exe 1.1.26, SDK NDJSON protocol), launched directly:
+// (qoderclicn.exe, SDK NDJSON protocol), launched directly:
 // spawn(cliPath, sdkArgs). Default cliPath comes from GUANJIA_QW_CLI.
-// SDK metadata: QODER_AGENT_SDK_VERSION=1.0.25 (QoderWork CN 0.9.18 bundled SDK).
-// Auth: %APPDATA%/QoderWork CN/auth-v2.dat (safeStorage v10: DPAPI + AES-256-GCM).
+// Auth: isolated authDir inside native-accounts.
 //
 // Execution/session/protocol logic is the single shared copy in qoder_sdk_core.mjs:
 // NDJSON control protocol, request_id-matched handshakes, fetch_job_token callbacks,
@@ -21,7 +20,7 @@ const PROFILE = {
   defaultCli: DEFAULT_CLI,
   authProfile: 'qoderwork_cn',
   identityLabel: 'QoderWork',
-  sdkVersion: '1.0.25', // QoderWork CN 0.9.18 bundled SDK metadata
+  sdkVersion: '1.0.25',
 };
 
 export class QoderSDKAdapter extends QoderSDKCore {

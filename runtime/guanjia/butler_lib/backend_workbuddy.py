@@ -42,7 +42,7 @@ def _credential_env() -> dict:
     return {key: value for key, value in os.environ.items() if key.upper() not in overrides}
 
 
-def dispatch_workbuddy_cli(prompt: str, cwd: Path, config_dir: Path, model: str = "hy3",
+def dispatch_workbuddy_cli(prompt: str, cwd: Path, config_dir: Path, model: str,
                            timeout_s: int | None = None, product_config_src: str | None = None,
                            cli: InstallPath = WB_CLI, *, access: str = "accept-edits",
                            effort: str = "product_default", context_window: int | None = None,
@@ -433,7 +433,7 @@ def _managed_run(config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
 
 def _backend(region: str, account: str, config: str | None, cli: InstallPath, order: int) -> Backend:
     return Backend(partial(_run, config, cli, region=region), partial(_models, region, cli=cli),
-                   (config,) if config else (), "hy3", _PERMISSION,
+                   (config,) if config else (), None, _PERMISSION,
                    permission_options=(("full", "bypassPermissions · -y"), ("accept-edits", "acceptEdits")),
                    display_name="WorkBuddy AI" if region == "global" else "WorkBuddy 国内版",
                    aliases=(r"workbuddy[\s.·\-]*ai",) if region == "global" else (r"workbuddy",),
@@ -446,7 +446,9 @@ def _backend(region: str, account: str, config: str | None, cli: InstallPath, or
                    browser_login=workbuddy_login.browser_login(region, cli),
                    catalog_policy=CatalogPolicy(cache_tag="cli-v5", offer_evidence="live"), can_set_context=True,
                    project_rule_files=("CODEBUDDY.md", "AGENTS.md"),
-                   managed_efforts=_EFFORTS)
+                   managed_efforts=_EFFORTS,
+                   temp_dir_prefixes=("wb-attempt-",),
+                   temp_log_prefixes=("workbuddy-cli",))
 
 
 BACKENDS = {

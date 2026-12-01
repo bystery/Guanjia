@@ -12,9 +12,13 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import os
 import struct
 from ctypes import wintypes
+from pathlib import Path
+
+from .path_security import normalized_path, within
 
 TH32CS_SNAPPROCESS = 0x00000002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -36,8 +40,21 @@ MAX_ENVIRONMENT_BYTES = 128 * 1024
 
 # 只对可能持有执行者档案的进程标记 unreadable：系统进程读不到与档案无关，
 # 若一并标记会让调用方把所有档案都按占用保留。
-PROFILE_HINTS = ("agy", "zcode", "qoder", "workbuddy", "codebuddy", "gemini",
-                 "chrome", "msedge", "electron", "claude", "node")
+_BACKEND_MARKERS = {
+    "antigravity": ("agy", "antigravity", "gemini"),
+    "zcode": ("zcode",),
+    "qoder": ("qoder",),
+    "qoder_cn": ("qoder",),
+    "qoderwork_cn": ("qoder",),
+    "codex": ("codex",),
+    "workbuddy": ("workbuddy", "codebuddy"),
+    "workbuddy_ai": ("workbuddy", "codebuddy"),
+}
+PROFILE_HINTS = (*{marker for group in _BACKEND_MARKERS.values() for marker in group},
+                 "chrome", "msedge", "electron", "claude", "node", "python")
+_COMMAND_NAMES = re.compile(r"(?<![\w.-])([\w.-]+\.(?:exe|mjs|cjs|js|py))\b", re.IGNORECASE)
+_PROFILE_ENV_KEYS = ("HOME", "USERPROFILE", "CODEX_HOME", "CODEBUDDY_CONFIG_DIR",
+                     "QODER_CONFIG_DIR", "APPDATA", "LOCALAPPDATA")
 
 _PROCESS_BASIC_INFORMATION = 0
 
@@ -70,33 +87,34 @@ class _PROCESS_BASIC_INFORMATION_STRUCT(ctypes.Structure):
                 ("InheritedFromUniqueProcessId", ctypes.c_size_t)]
 
 
-_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_ntdll = ctypes.WinDLL("ntdll")
+if os.name == "nt":
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _ntdll = ctypes.WinDLL("ntdll")
 
-_kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-_kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-_kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-_kernel32.Process32FirstW.restype = wintypes.BOOL
-_kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-_kernel32.Process32NextW.restype = wintypes.BOOL
-_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-_kernel32.OpenProcess.restype = wintypes.HANDLE
-_kernel32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
-                                        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
-_kernel32.ReadProcessMemory.restype = wintypes.BOOL
-_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-_kernel32.CloseHandle.restype = wintypes.BOOL
-_kernel32.IsWow64Process.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
-_kernel32.IsWow64Process.restype = wintypes.BOOL
-_ntdll.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
-                                             wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
-_ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32FirstW.restype = wintypes.BOOL
+    _kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32NextW.restype = wintypes.BOOL
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                                            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    _kernel32.ReadProcessMemory.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.IsWow64Process.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    _kernel32.IsWow64Process.restype = wintypes.BOOL
+    _ntdll.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                 wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+    _ntdll.NtQueryInformationProcess.restype = ctypes.c_long
 
-_IS_WOW64_PROCESS2 = getattr(_kernel32, "IsWow64Process2", None)
-if _IS_WOW64_PROCESS2 is not None:
-    _IS_WOW64_PROCESS2.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT),
-                                   ctypes.POINTER(wintypes.USHORT)]
-    _IS_WOW64_PROCESS2.restype = wintypes.BOOL
+    _IS_WOW64_PROCESS2 = getattr(_kernel32, "IsWow64Process2", None)
+    if _IS_WOW64_PROCESS2 is not None:
+        _IS_WOW64_PROCESS2.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT),
+                                       ctypes.POINTER(wintypes.USHORT)]
+        _IS_WOW64_PROCESS2.restype = wintypes.BOOL
 
 
 def _read_memory(handle, address: int, size: int) -> bytes | None:
@@ -201,8 +219,7 @@ def _record_from(handle, pid: int, name: str) -> dict:
     record["cmdline"] = cmdline
     record["cwd"] = cwd
     if environment is not None:
-        record["env"] = {"HOME": environment.get("HOME"),
-                         "USERPROFILE": environment.get("USERPROFILE")}
+        record["env"] = {key: environment.get(key) for key in _PROFILE_ENV_KEYS}
     record["unreadable"] = _is_profile_process(name, cmdline) and (
         not cmdline or cwd is None or environment is None)
     return record
@@ -253,3 +270,77 @@ def scan_processes() -> list[dict] | None:
     finally:
         _kernel32.CloseHandle(snapshot)
     return records
+
+
+def usage_snapshot() -> list[dict] | None:
+    """Collect path evidence from the running processes without retaining full environments."""
+    try:
+        import psutil
+    except ImportError:
+        snapshot = scan_processes()
+        if snapshot is None:
+            return None
+        return [
+            {**record, "error": "进程信息不可读（ctypes）"} if record["unreadable"] else record
+            for record in snapshot
+        ]
+
+    records = []
+    try:
+        for proc in psutil.process_iter(["pid", "name"]):
+            name = proc.info["name"] or ""
+            record = {"pid": proc.info["pid"], "name": name}
+            getters = [("cwd", proc.cwd), ("env", proc.environ), ("cmdline", proc.cmdline)]
+            if not name or _is_profile_process(name, ""):
+                getters.append(("openFiles", proc.open_files))
+            try:
+                for key, getter in getters:
+                    try:
+                        value = getter()
+                    except (psutil.AccessDenied, OSError):
+                        record["error"] = "进程信息不可读（psutil）"
+                        continue
+                    if key == "env":
+                        value = {key: value.get(key) for key in _PROFILE_ENV_KEYS}
+                    elif key == "cmdline":
+                        value = " ".join(value)
+                    elif key == "openFiles":
+                        value = [item.path for item in value]
+                    record[key] = value
+            except psutil.NoSuchProcess:
+                continue
+            records.append(record)
+    except (psutil.Error, OSError):
+        return None
+    return records
+
+
+def profile_usage(backend: str, profile: Path, snapshot) -> str | None:
+    """Positive path evidence wins for any process. Unreadable records protect their own executor family."""
+    if snapshot is None:
+        return "无法枚举进程，按占用保留"
+    markers = _BACKEND_MARKERS.get(backend)
+    if markers is None:
+        return f"未知档案执行者 {backend}，无法判断进程归属"
+    target = normalized_path(profile)
+    for record in snapshot:
+        if not isinstance(record, dict):
+            return "进程快照记录形状无效，无法判定"
+        env = record.get("env") or {}
+        values = (record.get("cwd"), *env.values(), *(record.get("openFiles") or ()))
+        pid = record.get("pid", "?")
+        for value in values:
+            if not isinstance(value, str) or not os.path.isabs(value):
+                continue
+            path = normalized_path(value)
+            if path and target and within(path, [target]):
+                return f"进程 {pid} 正在使用该档案"
+        cmdline = str(record.get("cmdline") or "")
+        normalized_cmdline = os.path.normcase(cmdline)
+        if target and target in normalized_cmdline:
+            return f"进程 {pid} 的命令行引用该档案"
+        if record.get("error"):
+            command_names = (str(record.get("name") or ""), *_COMMAND_NAMES.findall(cmdline))
+            if any(marker in name.casefold() for name in command_names for marker in markers):
+                return f"执行者进程 {pid} 的占用无法判定：{record['error']}"
+    return None

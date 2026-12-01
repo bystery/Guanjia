@@ -2,7 +2,7 @@
 
 协议层（帧收发、握手、服务端请求应答、通知状态机）与 guanjia 回执组装都在本模块；
 账号隔离环境由 ``env_for`` 构造，凭据只存在于账号自己的 CODEX_HOME，绝不回落宿主
-``~/.codex``。三条不变量（沿 guanjia-v2 验证过的实现）：
+``~/.codex``。三条不变量：
 - 任何坏帧、提前退出、超时都转成回执 dict，绝不向调用方抛异常；
 - 退场先关 stdin 等真实退出码（≤1s），超时才 terminate，stderr 另线程排空防互锁；
 - threadId 在每个结果上原样返回，续聊（continueFrom）靠它恢复会话。
@@ -23,6 +23,7 @@ from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NO_WIN
 from .dispatch_contract import (CANCELLED, COMPLETED, FAILED, NOT_SENT, QUOTA_EXHAUSTED,
                                 QUOTA_PROMPT_REPLY_WARNING, RATE_LIMITED, UNKNOWN,
                                 detect_quota_prompt_reply)
+from .backend_runtime import reply_fields
 from .storage import write_json
 
 CLIENT_INFO = {"name": "guanjia-codex", "title": "guanjia-codex", "version": "1.1.0"}
@@ -437,12 +438,10 @@ def _write_state(run_dir: Path, **fields) -> None:
         pass
 
 
-def _reply_contract(state: _TurnState, complete: bool) -> dict:
-    text = state.reply if state.reply.strip() else state.delta
-    full = bool(complete and text.strip())
-    return {"reply": text, "replyComplete": full,
-            "replySource": "native_final" if state.reply.strip() else ("stream" if text else "none"),
-            "partialReply": bool(text) and not full, "streamChars": len(text)}
+def _turn_reply(state: _TurnState, complete: bool) -> dict:
+    final = bool(state.reply.strip())
+    text = state.reply if final else state.delta
+    return reply_fields(text, "native_final" if final else "stream", complete and bool(text.strip()))
 
 
 def sandbox_for(access: str) -> str:
@@ -540,7 +539,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                      projectPath=project)
         if state.turn_status == "completed":
             out = _receipt(accepted=True, dispatchState=COMPLETED,
-                           **_reply_contract(state, True))
+                           **_turn_reply(state, True))
             if not out["reply"].strip():
                 # 终态已确认但回复缺位：execution completed 不改，验收由 error_code 如实承载。
                 out.update(accepted=False, error_code="E_NATIVE_REPLY_UNVERIFIED",
@@ -565,7 +564,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         return _receipt(accepted=False, dispatchState=FAILED,
                         error=redact(_error_message(state.turn_error)
                                      or f"turn ended with status {state.turn_status}"),
-                        **quota_fields, **_reply_contract(state, False))
+                        **quota_fields, **_turn_reply(state, False))
 
     def _start_native_turn() -> None:
         nonlocal session, sent
@@ -645,12 +644,12 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                     raise _Abort(_receipt(accepted=False, dispatchState=UNKNOWN,
                                           error_code="E_NATIVE_CANCEL_UNVERIFIED",
                                           error="停止请求已下发但原生取消终态未确认",
-                                          **_reply_contract(state, False)))
+                                          **_turn_reply(state, False)))
                 if state.turn_status == "interrupted":
                     raise _Abort(_receipt(accepted=False, dispatchState=CANCELLED,
                                           error_code="E_CANCELLED",
                                           error="已按停止请求转发原生 interrupt 并确认取消",
-                                          **_reply_contract(state, False)))
+                                          **_turn_reply(state, False)))
                 if state.turn_status == "completed":
                     raise _Abort(_terminal_receipt())
                 raise _Abort(_receipt(accepted=False,
@@ -658,7 +657,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                                       error_code=None if state.turn_status == "failed" else "E_NATIVE_CANCEL_UNVERIFIED",
                                       error=redact(_error_message(state.turn_error)
                                                    or f"停止请求已转发，原生终态为 {state.turn_status or 'unknown'}"),
-                                      **_reply_contract(state, False)))
+                                      **_turn_reply(state, False)))
             request = _steer_requested(run_dir, steer_seq + 1)
             if request is not None:
                 steer_seq += 1
@@ -687,14 +686,14 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         # 局部等待预算耗尽只说明本次观察未确认；终态保持 unknown，继续查询同一 runId。
         receipt = _receipt(accepted=False, dispatchState=UNKNOWN,
                            error_code=LOCAL_WAIT_UNCONFIRMED, error=redact(str(exc)),
-                           **_reply_contract(state, False))
+                           **_turn_reply(state, False))
     except SessionClosed as exc:
         _write_state(run_dir, state="unknown", nativeSessionId=state.thread_id,
                      cancelForwarded=sent_cancel, projectPath=project)
         receipt = _receipt(accepted=False, dispatchState=UNKNOWN,
                            error_code="E_NATIVE_SESSION_CLOSED", error=redact(str(exc)),
                            stderr_tail=redact("\n".join(session.stderr_tail)) if session else None,
-                           **_reply_contract(state, False))
+                           **_turn_reply(state, False))
     except SessionError as exc:
         _write_state(run_dir, state="unknown", nativeSessionId=state.thread_id,
                      cancelForwarded=sent_cancel, projectPath=project)
@@ -719,7 +718,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
             fields["dispatchState"] = UNKNOWN
         else:
             fields["dispatchState"] = NOT_SENT
-        receipt = _receipt(accepted=False, **fields, **_reply_contract(state, False))
+        receipt = _receipt(accepted=False, **fields, **_turn_reply(state, False))
     finally:
         if session is not None:
             exit_code = session.close()

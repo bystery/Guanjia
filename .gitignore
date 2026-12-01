@@ -7,9 +7,7 @@ __pycache__/
 runs/
 workcopies/
 
-# Vendored third-party runtimes (Node.js, embeddable CPython).
-# Injected from the release build tree and shipped inside the Release zip,
-# never tracked here — see the packaging RELEASE_PATHS list.
+# Optional local Node.js and CPython runtimes.
 runtime/node/
 runtime/python/
 

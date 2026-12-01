@@ -32,8 +32,8 @@ import time
 
 from .cdp_stream import CommandTimeout, ConditionContractError
 from .dom_input import (AttachmentUploadError, attachment_chip_remove_js,
-                        attachment_chip_texts_js, cdp_click, dispatch_file_events,
-                        file_input_info_js, match_chip_counts, require_accept_allows,
+                        cdp_click, dispatch_file_events,
+                        match_chip_counts, require_accept_allows,
                         set_input_files, tally, upload_defaults, wait_card_increment)
 from .reply_contract import Binding, ReplyFrame
 from .reply_extract import extract_reply
@@ -196,33 +196,10 @@ class GeminiAdapter(SiteAdapterBase):
             "var t=up.querySelector('[role=\"button\"],button')||up;t.click();return true;})()",
             read_only=False)
 
-    async def _file_input_info(self) -> dict:
-        raw = await self.s.eval_js(file_input_info_js(self.FILE_INPUT_SELECTOR))
-        return json.loads(raw) if isinstance(raw, str) else {}
-
     @staticmethod
     def _display_stem(name: str) -> str:
-        """附件卡只渲染文件名 stem（attach_test.txt → attach_test，实测）。
-        同 stem 的多文件（重名/同名不同扩展名）在卡层不可区分——期望值与
-        成功判定都在 stem 维度计数合并（dom_input.tally），杜绝去重后的
-        静默减量假成功。"""
+        """附件卡只渲染文件名 stem（attach_test.txt → attach_test，实测）。"""
         return re.sub(r"\.[^.]*$", "", name) or name
-
-    async def _attachment_chip_texts(self) -> list:
-        raw = await self.s.eval_js(
-            attachment_chip_texts_js(exclude_selectors=self.CHIP_EXCLUDE_SELECTORS),
-            read_only=True, timeout_s=15)
-        try:
-            d = json.loads(raw) if isinstance(raw, str) else raw
-        except json.JSONDecodeError:
-            d = None
-        return [str(t) for t in d] if isinstance(d, list) else []
-
-    async def _attachment_chip_counts(self, stems: list) -> dict:
-        """按 stem 计数 composer 附件卡：文本收集走 dom_input 的广选择器，
-        边界判定走共享的 match_chip_counts（全等/全文件名/截断前缀，m01 不会
-        误计 m012 的卡）。"""
-        return match_chip_counts(await self._attachment_chip_texts(), stems)
 
     async def clear_attachments(self) -> bool:
         """清空 composer 附件卡（上传失败→正文内联兜底前的唯一放行条件）。

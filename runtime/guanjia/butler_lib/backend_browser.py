@@ -412,7 +412,7 @@ def _close_decision(status, opened: bool, journal) -> bool:
 
 
 def _reply_integrity(text: str | None, *, complete: bool, source: str = "dom") -> dict:
-    """统一回复完整性契约（result_view 白名单字段的单一出口）。
+    """统一回复完整性契约（结果投影白名单字段的单一出口）。
 
     partialReply 严格布尔、streamChars 严格整数；正文完整（STATUS_FINISHED 且
     DOM 正文/终态证据成立）才 replyComplete=True，中断/截断如实标残缺。"""
@@ -511,6 +511,73 @@ def _receipt(result, evidence: EvidenceStore, journal_path: Path) -> DispatchRec
             "error_code": result.error_code or "E_BROWSER_BLOCKED",
             "error": result.error or "网页咨询被拒绝",
             "diagnostics": str(evidence.path("diagnostics.log")), **common}
+
+
+def _exception_receipt(
+    evidence: EvidenceStore,
+    journal_path: Path,
+    stage: str,
+    exc: Exception,
+    *,
+    recovered: bool = False,
+    include_partial: bool = False,
+) -> tuple[str, DispatchReceipt]:
+    diag_path = _write_diag(evidence, stage, exc)
+    journal = SendJournal.load(journal_path)
+    sent = journal is not None and journal.may_have_sent
+    terminal = journal is not None and journal.state in TERMINAL_STATES
+    partial = evidence.read_reply() if include_partial else None
+    extra = _reply_integrity(partial, complete=False) if partial else {}
+    if sent and not terminal:
+        accepted_flag = bool(
+            journal.data.get("acceptedAt")
+            or journal.data.get("state") in ("native_accepted", "observing", "observed")
+        )
+        receipt: DispatchReceipt = {
+            "accepted": False,
+            "dispatchState": UNKNOWN,
+            "requestAccepted": accepted_flag,
+            "error_code": _classify(exc),
+            "error": _safe_error(stage, exc),
+            "diagnostics": diag_path,
+            "native_session_id": (journal.data.get("identity") or {}).get("chatUrl"),
+            "browserEvidenceDir": str(evidence.dir),
+            **extra,
+        }
+        status = STATUS_OBSERVATION_UNKNOWN
+    else:
+        receipt = {
+            "accepted": False,
+            "dispatchState": NOT_SENT,
+            "requestAccepted": False,
+            "error_code": _classify(exc),
+            "error": _safe_error(stage, exc),
+            "diagnostics": diag_path,
+            "browserEvidenceDir": str(evidence.dir),
+            **extra,
+        }
+        status = STATUS_BLOCKED
+    if recovered:
+        receipt["recovered"] = True
+    return status, receipt
+
+
+def _cleanup_temp_tab(
+    port: int | None,
+    tab_info: dict,
+    final_status,
+    journal_path: Path,
+    evidence: EvidenceStore,
+) -> None:
+    target_id = tab_info.get("target_id")
+    if port is not None and target_id and _close_decision(
+        final_status, tab_info.get("opened", False), SendJournal.load(journal_path)
+    ):
+        try:
+            transport.close_tab(port, target_id)
+            evidence.log("temporary tab %s closed (terminal outcome)" % target_id)
+        except (OSError, HTTPException) as exc:
+            evidence.log("close_tab failed stage=cleanup error=%s: %s" % (type(exc).__name__, exc))
 
 
 # ---------------------------------------------------------------------------
@@ -630,45 +697,18 @@ def _run(adapter_class, url: str, prompt: str, _cwd: Path, run_dir: Path,
         return _receipt(result, evidence, journal_path)
 
     except Exception as exc:  # ⑧ never `pass`: classify type + stage, sanitize, record path
-        diag_path = _write_diag(evidence, stage, exc)
         try:
-  # best-effort: keep recovery reconnectable (port + tab actually used)
             _record_port(journal_path, port, tab_info.get("target_id"))
         except OSError as port_exc:
             evidence.log("record port failed (recovery falls back to env port): %s: %s"
                          % (type(port_exc).__name__, port_exc))
-        journal = SendJournal.load(journal_path)
-        sent = journal is not None and journal.may_have_sent
-        terminal = journal is not None and journal.state in TERMINAL_STATES
-  # 异常前已落盘的回复随错误一并返回，不丢弃部分成果。
-        partial = evidence.read_reply()
-        extra = _reply_integrity(partial, complete=False) if partial else {}
-        if sent and not terminal:
-  # The message may already have reached the site: preserve the tab,
-  # never claim not_sent, never resend. A later resume reconciles.
-            final_status = STATUS_OBSERVATION_UNKNOWN
-            accepted_flag = bool(journal.data.get("acceptedAt") or journal.data.get("state") in ("native_accepted", "observing", "observed"))
-            return {"accepted": False, "dispatchState": UNKNOWN, "requestAccepted": accepted_flag,
-                    "error_code": _classify(exc), "error": _safe_error(stage, exc),
-                    "diagnostics": diag_path,
-                    "native_session_id": (journal.data.get("identity") or {}).get("chatUrl"),
-                    "browserEvidenceDir": str(evidence.dir), **extra}
-        final_status = STATUS_BLOCKED
-        return {"accepted": False, "dispatchState": NOT_SENT, "requestAccepted": False,
-                "error_code": _classify(exc), "error": _safe_error(stage, exc),
-                "diagnostics": diag_path, "browserEvidenceDir": str(evidence.dir), **extra}
+        final_status, receipt = _exception_receipt(
+            evidence, journal_path, stage, exc, include_partial=True
+        )
+        return receipt
 
     finally:
-  # ① conditional cleanup — NOT an unconditional close_tab. Only a temporary
-  # tab we opened, and only on a real terminal outcome, is released.
-        target_id = tab_info.get("target_id")
-        if port is not None and target_id and _close_decision(final_status, tab_info.get("opened", False),
-                                                              SendJournal.load(journal_path)):
-            try:
-                transport.close_tab(port, target_id)
-                evidence.log("temporary tab %s closed (terminal outcome)" % target_id)
-            except (OSError, HTTPException) as exc:
-                evidence.log("close_tab failed stage=cleanup error=%s: %s" % (type(exc).__name__, exc))
+        _cleanup_temp_tab(port, tab_info, final_status, journal_path, evidence)
 
 
 def recover_run(run_dir: Path, *, timeout_s=None, reconcile=False) -> DispatchReceipt:
@@ -805,64 +845,36 @@ def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
     except RecoverError:
         raise  # precondition failure stays an explicit error (never a receipt)
     except Exception as exc:  # ⑧ classify type + stage, sanitize, record path
-        diag_path = _write_diag(evidence, stage, exc)
-        journal = SendJournal.load(journal_path)
-        sent = journal is not None and journal.may_have_sent
-        terminal = journal is not None and journal.state in TERMINAL_STATES
-        if sent and not terminal:
-  # The message may already have reached the site: preserve the tab,
-  # never claim not_sent, never resend. A later recover reconciles.
-            final_status = STATUS_OBSERVATION_UNKNOWN
-            accepted_flag = bool(journal.data.get("acceptedAt") or journal.data.get("state") in ("native_accepted", "observing", "observed"))
-            return {"accepted": False, "dispatchState": UNKNOWN, "requestAccepted": accepted_flag,
-                    "error_code": _classify(exc), "error": _safe_error(stage, exc),
-                    "diagnostics": diag_path,
-                    "native_session_id": (journal.data.get("identity") or {}).get("chatUrl"),
-                    "browserEvidenceDir": str(evidence.dir), "recovered": True}
-        final_status = STATUS_BLOCKED
-        return {"accepted": False, "dispatchState": NOT_SENT, "requestAccepted": False,
-                "error_code": _classify(exc), "error": _safe_error(stage, exc),
-                "diagnostics": diag_path, "browserEvidenceDir": str(evidence.dir), "recovered": True}
+        final_status, receipt = _exception_receipt(
+            evidence, journal_path, stage, exc, recovered=True
+        )
+        return receipt
 
     finally:
-  # ① same conditional cleanup as a normal run: only a TEMPORARY tab we
-  # opened (dead-tab fallback) on a real terminal outcome is released;
-  # the reconnected ORIGINAL tab is never ours to close.
-        target_id = tab_info.get("target_id")
-        if port is not None and target_id and _close_decision(final_status, tab_info.get("opened", False),
-                                                              SendJournal.load(journal_path)):
-            try:
-                transport.close_tab(port, target_id)
-                evidence.log("temporary tab %s closed (terminal outcome)" % target_id)
-            except (OSError, HTTPException) as exc:
-                evidence.log("close_tab failed stage=cleanup error=%s: %s" % (type(exc).__name__, exc))
+        _cleanup_temp_tab(port, tab_info, final_status, journal_path, evidence)
 
 
 def _settle_recovered(run_dir: Path, receipt: DispatchReceipt, evidence: EvidenceStore) -> None:
-    """atomic settlement after recovery: receipt.json and chain-result.json
-    must show ONE consistent terminal, derived from Orchestrator.public_result
-    (the single authority). Until that method lands, the chain mirrors the
-    recovered receipt facts and is flagged publicResultPending — no invented
-    terminal, no silent divergence."""
+    """Atomic settlement after recovery: receipt.json and chain-result.json
+    share one terminal derived from orchestrator.derive_public_result."""
     receipt_path = run_dir / "receipt.json"
     if read_json(receipt_path) != receipt:
         write_json(receipt_path, receipt)
-    public = None
-    try:
-        from .orchestrator import Orchestrator
-        orch = Orchestrator({"tasks": []}, run_dir.parent, runs_root=run_dir.parent)
-        public = orch.public_result(run_dir.name)
-    except Exception as exc:
-        evidence.log("public_result unavailable (%s: %s); chain mirrors recovered receipt"
-                     % (type(exc).__name__, exc))
     chain_path = run_dir / "chain-result.json"
     chain = read_json(chain_path) or {}
+    order = read_json(run_dir / "order.json") or chain.get("order")
+    public = None
+    try:
+        from .run_results import derive_public_result
+        public = derive_public_result(receipt, chain, order)
+    except Exception as exc:
+        evidence.log("derive_public_result unavailable (%s: %s); chain mirrors recovered receipt"
+                     % (type(exc).__name__, exc))
     updated = {**chain, "schema": chain.get("schema") or "butler-entry-execution/1",
                "runId": run_dir.name, "receipt": receipt,
                "reply": receipt.get("reply", chain.get("reply")),
                "native_session_id": receipt.get("native_session_id") or chain.get("native_session_id"),
                "recovered": True}
-    order = read_json(run_dir / "order.json") or chain.get("order")
     if order:
         updated["order"] = order
     if isinstance(public, dict):

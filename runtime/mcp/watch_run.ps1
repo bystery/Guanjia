@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$ResultFile,
     [Parameter(Mandatory = $true)][string]$RunId,
     [string]$RequestId,
@@ -31,7 +31,7 @@ function Write-WatchdogEvent {
 # 宿主契约不改 guanjia.completed 事件名；payload 顶层用 outcome 强显式标注成败：
 # completed 且验收通过=succeeded；completed 但 accepted=false=uncertain（产物
 # 验收没过）；deliveryUncertain=true（配额假完成检出）也=uncertain——否则唤醒
-# 事件顶层写 succeeded 会和 result_view 的"疑似配额假完成"headline 正面冲突
+# 事件顶层写 succeeded 会和 result_presenter 的"疑似配额假完成"headline 正面冲突
 # ；failed/cancelled/not_sent 原样如实；其余（unknown 等）=uncertain。
 function Resolve-GuanjiaOutcome {
     param([object]$State, [object]$Accepted, [object]$DeliveryUncertain)

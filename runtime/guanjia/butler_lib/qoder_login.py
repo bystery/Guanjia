@@ -11,7 +11,7 @@ AUTH_OVERRIDES = (
 )
 
 # 站点/环境覆写变量：宿主环境一旦携带就会劫持隔离子进程的 CLI 站点与环境选择，
-# 一律显式剥离。依据国际版 qoder-worker-runtime.obf.mjs 1.1.79-hotfix.18 对
+# 一律显式剥离。依据国际版 qoder-worker-runtime.obf.mjs 对
 # process.env 的直读证据：
 #   QODERCLI_SITE    — 启动期站点选择（"cn"===env.QODERCLI_SITE?"cn":"global"，
 #                      命中 cn 时按 QODERCN_CONFIG_DIR_NAME 解析配置目录）；

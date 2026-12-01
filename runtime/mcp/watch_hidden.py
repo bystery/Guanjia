@@ -1,26 +1,64 @@
-"""Launch the Windows filesystem watcher without a console and relay its events.
+"""Watch a single Guanjia dispatch run without spawning a nested PowerShell process.
 
-活性检查职责：daemon 线程按 observation.CHECK_INTERVAL_SECONDS 轮询
-observation.liveness，原生心跳静默超窗且未落终态时经 monitor.mark_stalled
-落盘 stalled-event.json，并向宿主转发一行 guanjia.stalled 事件。
-stalled 只是提醒不是失败——不改判结果、不触发取消/重派；ps1 的 7200s
-watchdog 仍是最终兜底，其事件行原样转发。
+Monitors ``chain-result.json`` (and terminal ``receipt.json`` fallback after a 5s
+grace window), tracks liveness via ``observation.liveness`` when ``order.json`` is
+present, and emits newline-delimited JSON events for the host completion monitor.
 """
+from __future__ import annotations
+
 import json
-import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
+_GUANJIA_ROOT = str(Path(__file__).resolve().parents[1] / "guanjia")
+if _GUANJIA_ROOT not in sys.path:
+    sys.path.insert(0, _GUANJIA_ROOT)
 
-def _liveness_loop(run_dir: Path, run_id: str, request_id: str, order: dict,
-                   stop: threading.Event) -> None:
-    """活性轮询：单次提醒纪律——同一静默段只落盘/转发一次，liveness 报
-    真实进展（非 stalled）后重置静默段；终态文件出现即退出，不打扰已定态 run。"""
+from butler_lib.fs_safety import read_json_dict  # noqa: E402
+
+_POLL_INTERVAL_S = 0.5
+_RECEIPT_GRACE_S = 5.0
+_DEFAULT_WATCHDOG_S = 7200
+
+
+def _emit(event: dict) -> None:
+    line = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+
+
+def _resolve_outcome(state: str | None, accepted: bool, delivery_uncertain: bool) -> str:
+    if delivery_uncertain:
+        return "uncertain"
+    if state == "completed":
+        return "succeeded" if accepted else "uncertain"
+    if state in ("failed", "cancelled", "not_sent"):
+        return state
+    return "uncertain"
+
+
+def _read_json(path: Path) -> dict | None:
+    data = read_json_dict(path)
+    return data or None
+
+
+def _matches_run(record: dict, run_id: str, request_id: str) -> bool:
+    order = record.get("order") if isinstance(record.get("order"), dict) else {}
+    rid_ok = record.get("runId") == run_id or order.get("runId") == run_id
+    if not rid_ok:
+        return False
+    if not request_id:
+        return True
+    return record.get("requestId") == request_id or order.get("requestId") == request_id
+
+
+def _liveness_loop(run_dir: Path, run_id: str, request_id: str, order: dict, stop: threading.Event) -> None:
     try:
         from butler_lib import monitor, observation
     except ImportError:
-        return  # 活性模块缺失时退化为纯 ps1 兜底，转发职责不受影响
+        return
     fired = False
     while not stop.wait(observation.CHECK_INTERVAL_SECONDS):
         if (run_dir / "chain-result.json").is_file() or (run_dir / "receipt.json").is_file():
@@ -28,11 +66,11 @@ def _liveness_loop(run_dir: Path, run_id: str, request_id: str, order: dict,
         try:
             live = observation.liveness(run_dir, order)
         except Exception:
-            continue  # 观察异常宁可少提醒一轮，也不让线程崩溃带走活性检查
+            continue
         if live is None:
             continue
         if not live.get("stalled"):
-            fired = False  # 真实进展重置静默段
+            fired = False
             continue
         if fired:
             continue
@@ -40,58 +78,155 @@ def _liveness_loop(run_dir: Path, run_id: str, request_id: str, order: dict,
         try:
             monitor.mark_stalled(run_dir, run_id, request_id, evidence)
         except OSError:
-            continue  # 落盘失败不置 fired，下一轮重试
-        event = {"type": "guanjia.stalled", "runId": run_id,
-                 "requestId": request_id, **evidence}
-  # 与 ps1 事件行同一字节通道输出，避免文本/二进制双层缓冲交错断行
-        sys.stdout.buffer.write((json.dumps(event, ensure_ascii=False,
-                                            separators=(",", ":")) + "\n").encode("utf-8"))
-        sys.stdout.buffer.flush()
+            continue
+        _emit({"type": "guanjia.stalled", "runId": run_id, "requestId": request_id, **evidence})
         fired = True
 
 
-def main(result_file: str, run_id: str, request_id: str) -> int:
+def _write_watchdog_event(run_dir: Path, run_id: str, request_id: str, seconds: int) -> None:
+    from butler_lib.storage import now_iso, write_json
+
+    write_json(
+        run_dir / "watchdog-event.json",
+        {
+            "schema": "butler-monitor/1",
+            "type": "guanjia.watchdog",
+            "runId": run_id,
+            "requestId": request_id,
+            "firedAt": now_iso(),
+            "watchdogSeconds": seconds,
+            "acked": False,
+        },
+        indent=None,
+    )
+
+
+def main(result_file: str, run_id: str, request_id: str = "") -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "guanjia"))
     from butler_lib import monitor
 
     run_dir = Path(result_file).parent
-    if not run_dir.is_dir():
-        # 派工回执路径与 runner 实际落盘根可能分叉（legacy 数据目录环境变量）；
-        # 原路径不存在时回退到规范数据根下的同名 run 目录。
+    waited = 0.0
+    while not run_dir.is_dir() and waited < 120.0:
         from butler_lib import runtime_config
+
         canonical = runtime_config.data_dir() / "runs" / run_id / "chain-result.json"
         if canonical.parent.is_dir():
             run_dir = canonical.parent
             result_file = str(canonical)
+            break
+        time.sleep(0.5)
+        waited += 0.5
+
+    if not run_dir.is_dir():
+        _emit({
+            "type": "guanjia.monitor.error",
+            "runId": run_id,
+            "requestId": request_id,
+            "error": "E_WATCH_DIR_MISSING",
+            "resultFile": result_file,
+        })
+        return 1
+
+    expected = monitor.read_expected(run_dir)
+    if expected and expected.get("requestId") == request_id:
+        try:
+            monitor.confirm(run_dir, run_id)
+        except (OSError, ValueError):
+            pass
+
     stop = threading.Event()
-  # order.json 提供 managedSession/产物声明等活性检查输入；缺失或损坏
-  # 不起线程——ps1 watchdog 仍兜底，转发职责不因辅助输入失效而中断。
-    try:
-        order = json.loads((run_dir / "order.json").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        order = None
+    order = _read_json(run_dir / "order.json")
     if isinstance(order, dict):
-        threading.Thread(target=_liveness_loop,
-                         args=(run_dir, run_id, request_id, order, stop),
-                         daemon=True).start()
-    cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
-           str(Path(__file__).with_name("watch_run.ps1")), "-ResultFile", result_file,
-           "-RunId", run_id, "-RequestId", request_id, "-SignalReady"]
+        threading.Thread(
+            target=_liveness_loop,
+            args=(run_dir, run_id, request_id, order, stop),
+            daemon=True,
+        ).start()
+
+    result_path = Path(result_file)
+    receipt_path = run_dir / "receipt.json"
+    watchdog_s = int(getattr(monitor, "DEFAULT_WATCHDOG_SECONDS", _DEFAULT_WATCHDOG_S))
+    last_activity = time.monotonic()
+    last_mtime = 0.0
+    watchdog_fired = False
+    receipt_seen_at = None
+    receipt_notified = False
+
     try:
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                              creationflags=subprocess.CREATE_NO_WINDOW) as watcher:
-            for line in watcher.stdout:
-                if line.strip() == b"guanjia.monitor.ready":
-                    record = monitor.read_expected(run_dir)
-                    if record and record.get("requestId") == request_id:
-                        try:
-                            monitor.confirm(run_dir, run_id)
-                        except (OSError, ValueError):
-                            pass
-                else:
-                    sys.stdout.buffer.write(line)
-                    sys.stdout.buffer.flush()
-            return watcher.wait()
+        while True:
+            chain = _read_json(result_path)
+            if chain and _matches_run(chain, run_id, request_id):
+                receipt_in_chain = chain.get("receipt") if isinstance(chain.get("receipt"), dict) else {}
+                notice = chain.get("notification") if isinstance(chain.get("notification"), dict) else {}
+                state = receipt_in_chain.get("dispatchState")
+                accepted = chain.get("accepted") is True
+                uncertain = (
+                    receipt_in_chain.get("deliveryUncertain") is True
+                    or chain.get("deliveryUncertain") is True
+                )
+                _emit({
+                    "type": "guanjia.completed",
+                    "runId": run_id,
+                    "requestId": request_id,
+                    "eventId": notice.get("eventId"),
+                    "dispatchState": state,
+                    "accepted": accepted,
+                    "outcome": _resolve_outcome(state, accepted, uncertain),
+                    "error": chain.get("error"),
+                })
+                return 0
+
+            receipt = _read_json(receipt_path)
+            if (
+                receipt
+                and _matches_run(receipt, run_id, request_id)
+                and receipt.get("dispatchState") in ("completed", "failed", "cancelled", "not_sent")
+            ):
+                now_mono = time.monotonic()
+                if receipt_seen_at is None:
+                    receipt_seen_at = now_mono
+                elif now_mono - receipt_seen_at >= _RECEIPT_GRACE_S:
+                    state = receipt.get("dispatchState")
+                    if not receipt_notified:
+                        accepted = receipt.get("accepted") is True
+                        uncertain = receipt.get("deliveryUncertain") is True
+                        _emit({
+                            "type": "guanjia.completed",
+                            "runId": run_id,
+                            "requestId": request_id,
+                            "eventId": f"turn-{run_id}",
+                            "dispatchState": state,
+                            "accepted": accepted,
+                            "outcome": _resolve_outcome(state, accepted, uncertain),
+                            "error": receipt.get("error"),
+                            "partial": True,
+                            "source": "receipt",
+                        })
+                        receipt_notified = True
+                    if state != "completed":
+                        return 0
+            else:
+                receipt_seen_at = None
+                receipt_notified = False
+
+            try:
+                dir_mtime = run_dir.stat().st_mtime
+            except OSError:
+                dir_mtime = last_mtime
+            if dir_mtime > last_mtime:
+                last_mtime = dir_mtime
+                last_activity = time.monotonic()
+                watchdog_fired = False
+            elif not watchdog_fired and time.monotonic() - last_activity >= watchdog_s:
+                watchdog_fired = True
+                try:
+                    _write_watchdog_event(run_dir, run_id, request_id, watchdog_s)
+                except OSError:
+                    pass
+                _emit({"type": "guanjia.watchdog", "runId": run_id, "requestId": request_id})
+
+            time.sleep(_POLL_INTERVAL_S)
     finally:
         stop.set()
 

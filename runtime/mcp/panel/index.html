@@ -117,7 +117,7 @@
             <div id="model-policy" hidden>
               <div id="model-add-list" class="model-add-list" hidden></div><select id="model" class="input" hidden disabled><option value="">添加模型</option></select>
               <ol id="model-order" class="model-order" aria-label="配置模型顺序"></ol>
-              <div id="executor-permissions" class="settings-row" hidden><label for="executor-access">权限</label><select id="executor-access" class="input"></select></div>
+                <div id="executor-permissions" class="settings-row" hidden><label for="executor-access">执行权限（默认全自动）</label><select id="executor-access" class="input" aria-describedby="executor-access-hint"></select><p id="executor-access-hint" class="quiet">需要限制时，为当前执行者选择「允许编辑」。</p></div>
               <p id="model-status" class="quiet" role="status"></p>
             </div>
             <button id="refresh" type="button" hidden disabled>刷新目录</button>

@@ -7,9 +7,11 @@
 
 ## 这是什么
 
-一个 Qoder CN / ZCode 宿主的 MCP 插件。主代理通过 `guanjia_dispatch`（单任务）
+一个面向 Windows 本地多执行者的通用 MCP 调度插件（兼容 Qoder CN / ZCode / Codex /
+Cursor / Antigravity 等支持 stdio MCP 的宿主）。主代理通过 `guanjia_dispatch`（单任务）
 或 `guanjia_workflow`（DAG 多任务编排）把任务交给统一队列；执行者、模型、账号
-由队列自动分配。插件负责账号轮转、在途纠偏与终止、结果验收与完成唤醒。
+由队列自动分配（也支持在需要时显式指定执行者）。插件负责账号轮转、在途纠偏与终止、
+结果验收与完成唤醒。
 
 支持的执行者：
 
@@ -19,20 +21,20 @@
 
 ## 重要：这是本地高权限自动化工具
 
-- 派发的任务以你本机已登录账号身份，在项目目录里真实读写、跑命令；默认权限档
-  full（等价 CLI 跳过确认模式），产物直接写进项目目录。
+- **默认使用 `full` 全自动执行权限。** 任务以本机已登录账号身份读写项目和运行命令。
+  如需限制权限，在面板选中对应执行者，将执行权限切换为「允许编辑」(`accept-edits`)。
 - 并发工作流需要隔离同一项目时，优先使用 Git worktree。非 Git 项目或无法创建
   worktree 时使用过滤后的目录副本，跳过 `.env`、`*.pem`、`*.key` 等常见凭据。
   执行者仍拥有当前用户权限，详情见 [安全说明](SECURITY.md)。
 
 ## 环境要求
 
-- **仅支持 Windows 10/11**。源码运行需要 Python 3.11+ 和 Node.js 18+。
+- **仅支持 Windows 10/11**。源码运行需要 Python 3.12+ 和 Node.js 18+。
 - 想用哪个 CLI 执行者，就装好并登录哪个官方客户端；网页执行者需要本机 Chrome 或 Edge。
 
 ## 安装与快速开始
 
-1. 安装：宿主插件市场安装，或下载 Release 的 zip 本地安装。
+1. 克隆或下载本仓库源码，按宿主的 MCP 设置配置下方启动命令。
 2. 打开管家面板 `http://127.0.0.1:18765/`（对话激活插件即可打开；也可在
    仓库根目录执行 `python -X utf8 bin/launch_mcp.py --panel` 脱机启动，端口可用
    `GUANJIA_PICKER_PORT` 覆盖），登录账号、勾选各脚手架的模型顺序。
@@ -77,7 +79,7 @@
 - 上下文隔离：主对话只见 `runId` 与最终结果，中间过程不进入主对话上下文。
 - 结果验收：支持产物/回复内容 `acceptance`；网页"配额提示当任务产出"的假完成会
   标 `deliveryUncertain`，不当成功验收。
-- 本地数据：运行记录在 `guanjia/runs/`（回执、编排状态、工作副本）；可弃临时产物
+- 本地数据：运行记录在数据目录的 `runs/`；可弃临时产物
   2 小时后清理，回执/会话骨架一天后由内置 GC 分批回收；执行者写出的项目文件不受影响。
 
 ## 7 个核心工具
@@ -85,8 +87,8 @@
 | 工具 | 用途 |
 | --- | --- |
 | `guanjia_status` | 查统一队列水位与可用性（available/maxConcurrency/idleSlots/queuedTasks/directWebBackends/reason）。 |
-| `guanjia_dispatch` | 派发单任务，立即返回 `runId`；不指定执行者/模型/账号。 |
-| `guanjia_workflow` | 用 `plan.tasks` + `deps` 编排有依赖的多任务。 |
+| `guanjia_dispatch` | 派发单任务，立即返回 `runId`；留空 `backend` 由队列自动分配，也可显式指定执行者。 |
+| `guanjia_workflow` | 用 `plan.tasks` + `deps` 编排有依赖的多任务（不强求填写产物声明）。 |
 | `guanjia_result` | 按 `runId` 查状态、原生回复与验收结果。 |
 | `guanjia_wait` | 对同一 `runId` 做一次限时查询等待（0–25s），未到终态继续查、不重派。 |
 | `guanjia_workflow_resume` | 从既有工作流 stateDir 续跑未完成任务。 |
@@ -106,22 +108,34 @@ runtime/guanjia/        butler_lib 脚手架就绪态、派工与 SQLite 状态
 runtime/mcp/            MCP 工具实现与模块化工控面板（panel/）
 ```
 
-`runtime/node/` 与 `runtime/python/` 可由发布包注入。从源码运行需要本机
-Python 3.11+ 和 Node.js 18+。`.mcp.json` 与 `hooks/hooks.json` 供 Qoder 插件宿主读取。
+从源码运行需要本机 Python 3.12+ 和 Node.js 18+。`.mcp.json` 与 `hooks/hooks.json`
+供 Qoder 插件宿主读取。
 
 Qoder 插件和独立 MCP 默认使用 `~/.guanjia`。如果该目录不存在或为空，而
 `~/.qoder-cn/guanjia` 有数据，则继续读取旧目录。可用 `GUANJIA_DATA_DIR`
 显式选择数据目录。SQLite 会导入所选目录的旧版 JSON 配置。运行目录默认是
 数据目录下的 `runs`，可用 `GUANJIA_RUNS_ROOT` 单独指定。
 
+## 常见排障与日志
+
+- **面板无法打开**。确认本机端口可用，或设置 `GUANJIA_PICKER_PORT` 后重启面板。
+  浏览器直接打开面板地址即可。
+- **模型不可用**。确认执行者已安装、账号已登录，在面板刷新目录并选择可用模型。
+- **工作目录被拒绝**。检查数据目录的 `mcp-allowed-roots.json` 和
+  `GUANJIA_ALLOWED_ROOTS`。启动入口统一优先读取文件中的非空路径列表。
+- **任务未完成或产物未通过**。按 `runId` 查询 `~/.guanjia/runs/<runId>/`。
+  `order.json` 是任务及验收要求，`dispatch-runner.log` 是派工进程日志，
+  `receipt.json` 是执行者回执，`chain-result.json` 是综合结果，
+  `acceptance-diagnostics.json` 记录验收失败条件，`browser/` 保存网页派工的证据和诊断。
+
 ## 从源码开发与运行测试
 
-- 使用 `python -m pip install -e .` 安装源码模块。需要额外的进程检查能力时，可安装 `python -m pip install -e ".[process-inspection]"`。
+- 使用 `python -m pip install -e ".[dev]"` 安装开发依赖。需要额外的进程检查能力时，可安装 `python -m pip install -e ".[process-inspection]"`。
 
 - 离线回归测试（无需安装任何外部商业 CLI 客户端）：
   ```bash
   python -m unittest discover -s tests -v
-  # 或安装了 pytest 时直接运行：
+  # 也可以运行：
   pytest
   ```
 

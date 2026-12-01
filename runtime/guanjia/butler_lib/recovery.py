@@ -23,8 +23,9 @@ import os
 import time
 from pathlib import Path
 
-from . import process_identity, runtime_config
-from .dispatch_contract import settlement_state as _settlement_state
+from . import process_identity, run_results, runtime_config
+from .dispatch_contract import TIMEOUT_BACKUP_SUFFIX, settlement_state as _settlement_state
+from .fs_safety import read_json_dict
 from .path_security import scoped_file
 from .storage import (STATE_FILENAME, file_lock, iso_epoch,
                       read_journal as _read_journal, write_json as _write_json)
@@ -68,15 +69,6 @@ def _receipt(runs_root: Path, run_id: str):
 def _item(tid: str, run_id: str, request_id: str, detail: str) -> dict:
     return {"taskId": tid, "runId": run_id, "requestId": request_id, "detail": detail}
 
-def _managed_read(path: Path) -> dict:
-    """读 run 目录 JSON 文件（缺/坏 → {}，语义同 managed_cli.read，就地内联
-    避免 recovery ↔ managed_cli 相互依赖）。"""
-    try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
 # ---------------------------------------------------------------------------
 # 迟到正常结果晋升（唯一写入口，幂等）
 # ---------------------------------------------------------------------------
@@ -86,30 +78,29 @@ def promote_late_normal(run_dir: Path) -> dict:
     .timeout.bak 并附审计字段。仅当前链是看门狗超时产物（或缺失）才晋升；
     已晋升/真实回执在案/迟到结果坏损一律不动。查询侧可安全反复调用。"""
     run_dir = Path(run_dir)
-    from . import observation as _obs  # 晚绑定避免 observation ↔ recovery 循环导入
     run_id = run_dir.name
     chain_path = run_dir / "chain-result.json"
-    late = _obs.read_late_chain(run_dir)
+    late = run_results.read_late_chain(run_dir)
     if not late:
         return {"runId": run_id, "state": "no_late"}
-    chain = _managed_read(chain_path)
+    chain = read_json_dict(chain_path)
     if chain.get("lateCompleted") is True:
         return {"runId": run_id, "state": "already_promoted"}
-    if not _obs.is_valid_late_chain(late):
+    if not run_results.is_valid_late_chain(late):
         return {"runId": run_id, "state": "invalid_late"}
-    if not (chain and _obs.is_watchdog_timeout_chain(chain)) and chain:
+    if not (chain and run_results.is_watchdog_timeout_chain(chain)) and chain:
         return {"runId": run_id, "state": "kept_settled"}
     with file_lock(run_dir / TERMINAL_LOCK_FILENAME):
-        chain_now = _managed_read(chain_path)
+        chain_now = read_json_dict(chain_path)
         if chain_now.get("lateCompleted") is True:
             return {"runId": run_id, "state": "already_promoted"}
-        if chain_now and not _obs.is_watchdog_timeout_chain(chain_now):
+        if chain_now and not run_results.is_watchdog_timeout_chain(chain_now):
             return {"runId": run_id, "state": "kept_settled"}
-        effective = _obs.resolve_effective_chain(run_dir)
-        if not _obs.is_valid_late_chain(effective):
+        effective = run_results.resolve_effective_chain(run_dir)
+        if not run_results.is_valid_late_chain(effective):
             return {"runId": run_id, "state": "invalid_late"}
         if chain_now:
-            _write_json(run_dir / ("chain-result.json" + _obs.TIMEOUT_BACKUP_SUFFIX),
+            _write_json(run_dir / ("chain-result.json" + TIMEOUT_BACKUP_SUFFIX),
                         chain_now)
         _write_json(chain_path, effective)
     return {"runId": run_id, "state": "promoted", "chainFile": str(chain_path),
@@ -338,7 +329,7 @@ def _recovery_advice(order: dict, pid_alive, run_dir: Path | None = None) -> lis
     web_journal = Path(run_dir) / "browser" / "journal.json" if run_dir is not None else None
     is_web = web_journal is not None and web_journal.is_file()
     if is_web:
-        ident = (_managed_read(web_journal).get("identity") or {})
+        ident = (read_json_dict(web_journal).get("identity") or {})
         params = {"backend": order.get("backend"), "cwd": order.get("cwd")}
         if ident.get("chatUrl"):
             params["conversationId"] = ident["chatUrl"]
@@ -447,7 +438,7 @@ def observe_lost(runs_root: Path, run_id: str, *,
     与任何失败证据永不被本函数触碰）。"""
     runs_root = Path(runs_root)
     run_dir = runs_root / str(run_id)
-    order = _managed_read(run_dir / "order.json")
+    order = read_json_dict(run_dir / "order.json")
     if not order or order.get("runId") != str(run_id):
         return {"ok": False, "runId": str(run_id), "error": "E_RUN_NOT_FOUND",
                 "detail": "runs/%s/order.json 缺失或 runId 不匹配" % run_id}
@@ -512,7 +503,7 @@ def cancel_request_info(run_dir: Path, *,
     request_path = Path(run_dir) / CANCEL_REQUEST_FILENAME
     if not request_path.is_file():
         return None
-    request = _managed_read(request_path)
+    request = read_json_dict(request_path)
     requested = iso_epoch(request.get("requestedAt"))
     if requested is None:
         try:
@@ -557,7 +548,7 @@ def repair_cancelled_terminal(run_dir: Path, run_id: str, *,
     if not request_path.is_file():
         return {"runId": run_id, "state": "not_requested",
                 "detail": "无 cancel-request.json（未请求停止）"}
-    request = _managed_read(request_path)
+    request = read_json_dict(request_path)
     requested = iso_epoch(request.get("requestedAt"))
     if requested is None:
         try:
@@ -570,7 +561,7 @@ def repair_cancelled_terminal(run_dir: Path, run_id: str, *,
         return {"runId": run_id, "state": "cancel_pending",
                 "ageSeconds": round(age, 1), "graceSeconds": grace_seconds,
                 "detail": "取消请求未过宽限，先等原生停止写回执"}
-    order = _managed_read(run_dir / "order.json")
+    order = read_json_dict(run_dir / "order.json")
     pid, create_time = process_identity.read_runner_identity(run_dir / RUNNER_PID_FILENAME)
     if pid is None:
         return {"runId": run_id, "state": "cancel_unknown_pid",
@@ -691,7 +682,7 @@ def reap_stale_run(run_dir: Path, run_id: str, *,
     run_id = str(run_id)
     if (run_dir / "receipt.json").is_file() or (run_dir / "chain-result.json").is_file():
         return {"runId": run_id, "state": "kept_settled"}
-    order = _managed_read(run_dir / "order.json")
+    order = read_json_dict(run_dir / "order.json")
     if not order or order.get("runId") != run_id:
         return {"runId": run_id, "state": "kept_no_order"}
     pid, _create_time = process_identity.read_runner_identity(run_dir / RUNNER_PID_FILENAME)
@@ -703,7 +694,7 @@ def reap_stale_run(run_dir: Path, run_id: str, *,
         return {"runId": run_id, "state": "kept_fresh"}
     request_path = run_dir / CANCEL_REQUEST_FILENAME
     has_cancel = request_path.is_file()
-    request = _managed_read(request_path) if has_cancel else {}
+    request = read_json_dict(request_path) if has_cancel else {}
     repaired_at = _iso_now()
     if has_cancel:
         stop_requested_at = (request.get("requestedAt")
@@ -815,7 +806,7 @@ def repair_dead_runner_terminal(run_dir: Path, run_id: str, *,
     if (run_dir / CANCEL_REQUEST_FILENAME).is_file():
         return {"runId": run_id, "state": "kept_cancel",
                 "detail": "存在取消请求：按取消语义收口，不走死 runner 通道"}
-    order = _managed_read(run_dir / "order.json")
+    order = read_json_dict(run_dir / "order.json")
     if not order or str(order.get("runId") or "") != run_id:
         return {"runId": run_id, "state": "kept_no_order",
                 "detail": "order.json 缺失或 runId 不匹配"}
@@ -872,9 +863,9 @@ REAP_STATE_SCHEMA = "butler-reap/1"
 def _effective_receipt(run_dir: Path) -> dict:
     """生效回执：receipt.json 优先、chain-result.receipt 兜底（与查询/stop
     读盘口径同源）；两份都缺或坏 → {}。"""
-    receipt = _managed_read(Path(run_dir) / "receipt.json")
+    receipt = read_json_dict(Path(run_dir) / "receipt.json")
     if not receipt:
-        receipt = _managed_read(Path(run_dir) / "chain-result.json").get("receipt")
+        receipt = read_json_dict(Path(run_dir) / "chain-result.json").get("receipt")
     return receipt if isinstance(receipt, dict) else {}
 
 
@@ -932,7 +923,7 @@ def terminal_verdict(run_dir: Path, *, run_id: str | None = None,
         return {"terminal": False, "state": None, "action": "cancel_complete",
                 "reason": "cancel_dead_pid"}
 
-    order = _managed_read(run_dir / "order.json")
+    order = read_json_dict(run_dir / "order.json")
     if not order or str(order.get("runId") or "") != run_id:
         return {"terminal": False, "state": None, "action": "none",
                 "reason": "no_order"}
@@ -1043,7 +1034,7 @@ def maybe_settle_runs(runs_root: Path, *, now: float | None = None,
         return None
     now = time.time() if now is None else now
     state_path = runtime_config.data_dir() / REAP_STATE_FILENAME
-    state = _managed_read(state_path)
+    state = read_json_dict(state_path)
     last = state.get("lastTriggerAt")
     if isinstance(last, (int, float)) and now - last < REAP_MIN_INTERVAL_SECONDS:
         return None

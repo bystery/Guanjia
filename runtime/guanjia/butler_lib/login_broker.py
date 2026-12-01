@@ -110,7 +110,7 @@ def serve():
         except account_login.LoginNotFound:
             return {"id": reference, "state": "lost"}
 
-    server = LocalPicker(None, {"login": action})
+    server = LocalPicker(None, {"login": action}, port=0)
     try:
         write_json(_endpoint(), {"url": f"{server.url}#{server.key}"})
         while time.monotonic() - last_use < 60 or not jobs.idle():

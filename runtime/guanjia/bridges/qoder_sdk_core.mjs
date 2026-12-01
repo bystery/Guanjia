@@ -45,8 +45,7 @@
 //     "system context" and answered with "I don't see a task". 25s ceiling covers
 //     the observed delay; after it, send anyway (late is better than never).
 //
-// Auth: the adapter profile names the credential store; decryption lives in
-// qoder_auth.mjs (Electron safeStorage v10: DPAPI + AES-256-GCM). Expired device
+// Auth: the adapter profile names the isolated credential store. Expired device
 // tokens refresh via Qoder openapi (native fetch — no shell, no temp file).
 //
 
@@ -61,7 +60,6 @@ import { StringDecoder } from 'string_decoder';
 // (catalog-v6) is encrypted, so no multiplier is readable locally and this constant is
 // an unverified fallback only — the free-first gate must resolve the model before the
 // adapter will run (worker_daemon throws E_MODEL_NOT_RESOLVED otherwise).
-const DEFAULT_MODEL = 'qfmodel'; // UNVERIFIED price class: unknown
 
 // Refresh expired device token via Qoder openapi (native fetch: refresh_token
 // never lands in a temp file or shell command line). apiBase comes from the
@@ -100,7 +98,8 @@ export class QoderSDKCore {
   constructor(config, profile) {
     this._profile = profile;
     this.cliPath = config.cliPath || profile.defaultCli;
-    this.modelId = config.modelId || DEFAULT_MODEL;
+    if (typeof config.modelId !== 'string' || !config.modelId.trim()) throw new Error('modelId is required');
+    this.modelId = config.modelId;
     // spawn 期模型：profile 可指定安全默认（如 intl 的 Auto）。CLI 启动校验在
     // 目录同步完成前执行，app 专属槽位（免费模型等）此时不可见，直接 --model
     // 会被 "Invalid model" 硬拒；先以商业默认过校验，sendTurn 前再 set_model
@@ -351,7 +350,7 @@ export class QoderSDKCore {
   }
 
   // 目录行是否命中目标模型：原生 key（modelId/value）或显示名（displayName，
-  // 大小写不敏感——目录 id 与配置口径都可能是显示名，如 HungerG/GLM-5.4）。
+  // 大小写不敏感——目录 id 与配置口径都可能是显示名，）。
   _matchesTarget(model, target) {
     if (model == null || typeof target !== 'string') return false;
     const key = model.modelId ?? model.value;

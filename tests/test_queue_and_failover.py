@@ -266,7 +266,7 @@ class QueueAndRotationTests(unittest.TestCase):
         with self._isolated_pool(entries), \
                 mock.patch.object(dispatch_runner, "_pool_entry", side_effect=lambda _b, a: {"account": a, "enabled": True}), \
                 mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=list(receipts)), \
-                mock.patch.object(executor_policy, "read", return_value={}):
+                mock.patch.object(executor_policy, "read", return_value={"allowedModels": ["test-model"]}):
             result = dispatch_runner.orchestrate_order(order, run_dir, "do task")
 
         self.assertTrue(result["accepted"])
@@ -329,14 +329,14 @@ class QueueAndRotationTests(unittest.TestCase):
         X=1 + 单账号时，若 orchestrate_order 再走 rotation.pick，会把当前 run
         自己算成在飞 → E_ACCOUNT_CONCURRENCY 死等（自锁）。把 pick 打桩为抛
         AssertionError，证明首轮不再重选号，整链仍能完成；只打桩最外层外部调用
-        （recipes.dispatch / check_availability / catalog.account_model_offers）
+        （dispatch_runner.run_order / Backend.availability / catalog.account_model_offers）
         与本地环境依赖，其余全部走真实实现。
         """
         import threading
         import uuid
 
         from butler_lib import execution
-        from butler_lib import accounts, backend_runtime, catalog, recipes
+        from butler_lib import accounts, backend_runtime, catalog, executor_policy
         from butler_lib.backends import REGISTRY, get_backend
 
         run_id = "w-butler-" + uuid.uuid4().hex
@@ -359,6 +359,7 @@ class QueueAndRotationTests(unittest.TestCase):
             add=True,
         )
 
+        executor_policy.update(scaffold, {"allowedModels": ["test-model"]})
         dispatch_queue.set_config({
             "scaffolds": {scaffold: {"maxAccountInFlight": 1}},
         })
@@ -401,11 +402,11 @@ class QueueAndRotationTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(
                     dispatch_queue, "repick_slot", side_effect=_no_repick))
                 dispatch_mock = stack.enter_context(mock.patch.object(
-                    recipes, "dispatch",
+                    dispatch_runner, "run_order",
                     return_value={"accepted": True, "dispatchState": "completed",
                                   "reply": "ok"}))
                 stack.enter_context(mock.patch.object(
-                    recipes, "check_availability", return_value={"available": True}))
+                    backend_runtime.Backend, "availability", return_value={"available": True}))
                 stack.enter_context(mock.patch.object(
                     catalog, "account_model_offers", return_value={}))
 
@@ -418,7 +419,7 @@ class QueueAndRotationTests(unittest.TestCase):
                 if thread_errors:
                     raise thread_errors[0]
 
-                self.assertGreaterEqual(dispatch_mock.call_count, 1)
+                self.assertGreaterEqual(dispatch_mock.call_count, 1, chain_box["chain"])
                 self.assertTrue(chain_box["chain"]["accepted"])
         finally:
             dispatch_queue.cancel(run_id)

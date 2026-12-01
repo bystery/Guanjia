@@ -24,14 +24,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import db, fs_safety
+from . import db, fs_safety, process_usage
 from .dispatch_contract import settlement_state
 from .storage import RESERVED_RUNS_NAMES, now_iso
-
-try:  # 本机常态可用；缺失时进程占用判定按"无法判定 → 保留"处理
-    import psutil
-except ImportError:  # pragma: no cover - 环境能力探测，不构成业务分支
-    psutil = None
 
 RETRY_KEY = "gc.session_retry"
 RETRY_SCHEMA = "butler-session-gc-retry/1"
@@ -42,19 +37,6 @@ NATIVE_ACCOUNT_BACKENDS = frozenset({
     "antigravity", "zcode", "qoder", "qoder_cn", "qoderwork_cn",
     "codex", "workbuddy", "workbuddy_ai",
 })
-
-# 只有可能持有某个档案的进程才值得读环境/打开文件：按执行者二进制标记预筛，
-# 避免对所有系统进程逐个 open_files（慢且大面积权限不足）。
-PROCESS_MARKERS = {
-    "antigravity": ("agy",),
-    "zcode": ("zcode",),
-    "qoder": ("qoder",),
-    "qoder_cn": ("qoder",),
-    "qoderwork_cn": ("qoder",),
-    "codex": ("codex",),
-    "workbuddy": ("workbuddy", "codebuddy"),
-    "workbuddy_ai": ("workbuddy", "codebuddy"),
-}
 
 AGY_CLI = Path(".gemini") / "antigravity-cli"
 # 文件存储 marker 是 Antigravity 登录态的一部分（存在才免 keyring），不可当缓存删。
@@ -91,87 +73,6 @@ def _iter_files(directory: Path) -> list:
         return []
 
 
-def _same_dir(value, profile: Path) -> bool:
-    try:
-        return Path(value).resolve() == profile.resolve()
-    except (OSError, RuntimeError, TypeError):
-        return False
-
-
-def _ctypes_processes() -> list | None:
-    """psutil 缺失时的回退：ctypes 读 PEB；读不到的命令行/环境按 unknown 保留。"""
-    from . import process_usage
-
-    snapshot = process_usage.scan_processes()
-    if snapshot is None:
-        return None
-    markers = tuple(marker for group in PROCESS_MARKERS.values() for marker in group)
-    records = []
-    for record in snapshot:
-        cmdline = str(record.get("cmdline") or "")
-        name = str(record.get("name") or "").casefold()
-        lowered = cmdline.casefold()
-        if not any(marker in name or marker in lowered for marker in markers):
-            continue
-        environment = record.get("env") or {}
-        records.append({"pid": record.get("pid"), "name": name, "cmdline": cmdline,
-                        "home": environment.get("HOME"),
-                        "userprofile": environment.get("USERPROFILE"),
-                        "openPaths": [], "unknown": bool(record.get("unreadable"))})
-    return records
-
-
-def _system_processes() -> list | None:
-    """枚举可能持有执行者档案的进程；返回 [{pid, cmdline, home, userprofile,
-    openPaths, unknown}]，进程表不可得返回 None（按无法判定处理）。
-
-    unknown=True 表示该类进程确属执行者、但环境/打开文件读不到（权限/僵尸）：
-    无法证明它没在用档案，调用方必须保留。"""
-    if psutil is None:
-        return _ctypes_processes()
-    try:
-        pids = psutil.pids()
-    except (psutil.Error, OSError):
-        return None
-    markers = tuple(marker for group in PROCESS_MARKERS.values() for marker in group)
-    records = []
-    for pid in pids:
-        try:
-            proc = psutil.Process(pid)
-            cmdline = " ".join(proc.cmdline())
-        except (psutil.Error, OSError):
-            continue
-        lowered = cmdline.casefold()
-        if not cmdline or not any(marker in lowered for marker in markers):
-            continue
-        record = {"pid": pid, "cmdline": cmdline, "home": None,
-                  "userprofile": None, "openPaths": [], "unknown": False}
-        try:
-            record["name"] = proc.name()
-        except (psutil.Error, OSError):
-            record["name"] = ""
-        try:
-            environment = proc.environ()
-            record["home"] = environment.get("HOME")
-            record["userprofile"] = environment.get("USERPROFILE")
-        except psutil.AccessDenied:
-            record["unknown"] = True
-        except (psutil.NoSuchProcess, psutil.ZombieProcess):
-            continue
-        except OSError:
-            record["unknown"] = True
-        try:
-            record["openPaths"] = [item.path for item in proc.open_files()]
-        except psutil.AccessDenied:
-            record["unknown"] = True
-        except (psutil.NoSuchProcess, psutil.ZombieProcess):
-            continue
-        except OSError:
-            pass
-        records.append(record)
-    return records
-
-
 class _Context:
     def __init__(self, data_dir: Path, runs_root: Path, *, older_than_days: float,
                  dry_run: bool, now: float, pid_source):
@@ -189,6 +90,7 @@ class _Context:
         self.refs = _References()
         self.ledger = []
         self._processes = None
+        self._processes_loaded = False
         self._busy_cache = {}
         self._notes = []
 
@@ -198,57 +100,22 @@ class _Context:
         self._notes.extend(self.refs.notes)
 
     def processes(self) -> list | None:
-        if self._processes is None:
-            records = (list(self.pid_source()) if self.pid_source is not None
-                       else _system_processes())
-            if records is None and psutil is None:
-                self.note("进程表不可得（psutil 缺失且 ctypes 枚举失败），"
-                          "档案占用按无法判定保留")
-            self._processes = records
+        if not self._processes_loaded:
+            source = self.pid_source if self.pid_source is not None else process_usage.usage_snapshot
+            self._processes = source()
+            self._processes_loaded = True
+            if self._processes is None:
+                self.note("Process snapshot unavailable")
         return self._processes
 
     def profile_busy(self, profile: Path, backend_dir: str) -> bool:
         key = (backend_dir, str(profile))
-        if key in self._busy_cache:
-            return self._busy_cache[key]
-        records = self.processes()
-        busy = False
-        if records is None:
-            busy = True  # 进程表不可得：无法证明档案空闲，按保留处理
-        else:
-            profile_text = str(profile).casefold()
-            markers = PROCESS_MARKERS.get(backend_dir, ())
-            for record in records:
-                cmdline = str(record.get("cmdline") or "").casefold()
-                name = str(record.get("name") or "").casefold()
-                relevant = (any(marker in name or marker in cmdline for marker in markers)
-                            or profile_text in cmdline)
-                if not relevant:
-                    continue
-                if profile_text in cmdline:
-                    busy = True
-                    break
-                if record.get("unknown"):
-                    busy = True
-                    break
-                if (_same_dir(record.get("home"), profile)
-                        or _same_dir(record.get("userprofile"), profile)):
-                    busy = True
-                    break
-                for opened in record.get("openPaths") or []:
-                    try:
-                        if Path(opened).resolve().is_relative_to(profile.resolve()):
-                            busy = True
-                            break
-                    except (OSError, RuntimeError):
-                        busy = True
-                        break
-                if busy:
-                    break
-        self._busy_cache[key] = busy
-        return busy
+        if key not in self._busy_cache:
+            self._busy_cache[key] = process_usage.profile_usage(
+                backend_dir, profile, self.processes()
+            ) is not None
+        return self._busy_cache[key]
 
-    # -- 统计与示例 ---------------------------------------------------------
     def stats(self, backend: str) -> dict:
         return self.report["backends"].setdefault(
             backend, {"examined": 0, "removed": 0, "kept": 0, "errors": 0})

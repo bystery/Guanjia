@@ -66,13 +66,6 @@ def _norm_outputs_to_expected(outputs) -> list:
     return [o if isinstance(o, dict) else {"path": str(o)} for o in (outputs or [])]
 
 
-def task_missing_deliverable(task: dict) -> bool:
-    expected = task.get("expectedArtifacts")
-    if expected is None:
-        expected = _norm_outputs_to_expected(task.get("outputs"))
-    return not (expected or task.get("acceptance") or task.get("expectedReply"))
-
-
 def _new_ledger() -> dict:
     return {"lock": threading.Lock(), "results": {}, "completed_at": {}}
 
@@ -154,6 +147,11 @@ def build_task_order(
     order["requestId"] = "req-mcpwf-" + uuid.uuid4().hex[:8]
     order["goal"] = goal
     order["taskId"] = task.get("id")
+    if task.get("pinnedBackend"):
+        pinned = backend_name(task.get("pinnedBackend"))
+        if pinned is None:
+            raise ValueError(f"E_UNKNOWN_BACKEND: {task.get('pinnedBackend')}")
+        order["pinnedBackend"] = pinned
     if plan.get("sessionScope"):
         order["sessionScope"] = plan["sessionScope"]
     if plan.get("ownerSessionId"):
@@ -173,13 +171,15 @@ def build_task_order(
     if backend is None:
         if task.get("account") is not None:
             raise ValueError(f"E_QUEUE_ACCOUNT_FORBIDDEN: task[{task.get('id')}] 队列任务不支持指定 account")
-        if task.get("model") is not None or task.get("effort") is not None:
+        if not order.get("pinnedBackend") and (task.get("model") is not None or task.get("effort") is not None):
             fields = "、".join(k for k in ("model", "effort") if task.get(k) is not None)
             raise ValueError(f"E_QUEUE_MODEL_EFFORT_FORBIDDEN: task[{task.get('id')}] 队列任务不支持指定 {fields}")
 
     order_keys = ("acceptance", "expectedReply", "projectContext", "contextWindow", "access")
     if backend is not None:
         order_keys += ("account", "model", "effort")
+    elif order.get("pinnedBackend"):
+        order_keys += ("model", "effort")
     for key in order_keys:
         if task.get(key) is not None:
             order[key] = task[key]
@@ -209,11 +209,6 @@ def build_task_order(
     valid, errors = orders.validate_order_contract(order)
     if not valid:
         raise ValueError(errors[0]["code"])
-    if goal.strip() and (backend is None or not get_backend(backend).reply_only) and task_missing_deliverable(task):
-        raise ValueError(
-            f"E_NO_EXPECTED_ARTIFACTS: task[{task.get('id')}] 未声明任何可验收交付"
-            "（outputs / acceptance / expectedReply 至少其一）。"
-        )
     if order.get("managedSession"):
         managed_cli.reserve(runs_root(), order)
 

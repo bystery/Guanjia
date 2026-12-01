@@ -43,7 +43,9 @@ import sys
 import time
 from pathlib import Path
 
-from . import (db, dispatch_contract, fs_safety, housekeeping, managed_cli,
+from .fs_safety import read_json_dict
+
+from . import (db, dispatch_contract, fs_safety, housekeeping,
                notifications, process_identity, runtime_config, workflow_index)
 from .dispatch_contract import TERMINAL_DISPATCH_STATES as _TERMINAL_DISPATCH_STATES
 from .dispatch_contract import dispatch_state as _derive_dispatch_state
@@ -72,9 +74,17 @@ _ORPHAN_SWEEP_MIN_AGE_S = 3600
 GC_DELETE_CAP_PER_TRIGGER = 100
 # 第一层回收（run 目录内临时产物）：只修剪已知可弃的中间态，证据文件与
 # 整个 run 目录的删除不在这里（后者由上面的定态判定负责）。
-_RUN_TEMP_DIR_PREFIXES = ("wb-attempt-",)  # 单轮 workbuddy 在 run 内建的临时 home
-_RUN_TEMP_LOG_PREFIXES = ("workbuddy-cli", "antigravity-cli")  # 原始 CLI 日志前缀
 _RUN_TEMP_LOG_SUFFIXES = (".stdout.log", ".stderr.log")  # 原始 CLI 标准输出/错误日志
+
+
+def _temp_prefixes() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    from .backends import REGISTRY
+
+    dirs, logs = [], []
+    for adapter in REGISTRY.values():
+        dirs.extend(getattr(adapter, "temp_dir_prefixes", ()) or ())
+        logs.extend(getattr(adapter, "temp_log_prefixes", ()) or ())
+    return tuple(dict.fromkeys(dirs)), tuple(dict.fromkeys(logs))
 # 证据文件：任何回收路径都绕开（Qoder 续聊身份核验读 native-io.log，steer-* 是
 # 转向账本；其余是回执/验收/监视证据）。按名字前缀判定，避免未来变体被误删。
 _RUN_EVIDENCE_NAMES = frozenset({
@@ -166,7 +176,7 @@ def _cancel_pending(run_dir: Path) -> bool:
     request_path = run_dir / CANCEL_REQUEST_FILENAME
     if not request_path.is_file():
         return False
-    request = managed_cli.read(request_path)
+    request = read_json_dict(request_path)
     requested = iso_epoch(request.get("requestedAt"))
     if requested is None:
         try:
@@ -217,13 +227,13 @@ def _gc_candidate(run_dir: Path, cutoff: float, pid_source=None,
     候选——删的是证据，dispatchState 仍如实标 unknown。无失败证据的 unknown
     在 orphan_cutoff（僵尸兜底窗）之外且无活进程/无法证死时才进候选，evidence
     标注 orphan-timeout。无显式终态且带未决取消的 run 一律保留到 recovery 定案。"""
-    receipt = managed_cli.read(run_dir / "receipt.json")
+    receipt = read_json_dict(run_dir / "receipt.json")
   # chain-result 是全量大文件（含回复正文），只在 receipt 缺失时才读——receipt
   # 在案而非终态（unknown/not_sent）的 run 本来就必须保留，读 chain 也改变不了
   # 判定，白付大文件读会把每次触发拖到秒级以上。
     chain = None
     if not receipt:
-        chain = managed_cli.read(run_dir / "chain-result.json")
+        chain = read_json_dict(run_dir / "chain-result.json")
     state = _terminal_state(receipt)
     if state is None and chain is not None:
         state = (_terminal_state(chain.get("receipt")) if isinstance(chain, dict) else None) \
@@ -411,7 +421,7 @@ def _remove_session_entry(runs_root: Path, run_id: str, out: dict, dry_run: bool
         # 与刚回收的这个 runId 无关，本就没有要删的东西。
 
     def _pointer_active() -> bool:
-        state = managed_cli.read(session_file) if session_file.is_file() else None
+        state = read_json_dict(session_file) if session_file.is_file() else None
         last_run = (state or {}).get("lastRunId")
         return (isinstance(last_run, str) and last_run and last_run != run_id
                 and (runs_root / last_run).is_dir())
@@ -470,7 +480,7 @@ def _gc_orphan_sessions(runs_root: Path, out: dict, dry_run: bool) -> None:
                     continue  # 指针刚动过：可能在建立中，绝不当孤儿
             except OSError:
                 pass  # mtime 读不了按老指针处理，交给指针本身的判定
-            state = managed_cli.read(state_file)
+            state = read_json_dict(state_file)
             last_run = (state or {}).get("lastRunId")
             if not isinstance(last_run, str) or not last_run:
                 continue
@@ -511,13 +521,14 @@ def _resolved_within(path: Path, root: Path) -> bool:
 
 def _run_temp_targets(run_dir: Path):
     """run 目录内已知可弃的临时条目（只枚举；年龄与边界由调用方判）。"""
+    dir_prefixes, log_prefixes = _temp_prefixes()
     for entry in run_dir.iterdir():
         name = entry.name
         if _is_evidence_name(name) or entry.is_symlink():
             continue  # 证据不碰；链接不跟随（删链接会误伤工作区外目标）
-        if entry.is_dir() and name.startswith(_RUN_TEMP_DIR_PREFIXES):
+        if entry.is_dir() and dir_prefixes and name.startswith(dir_prefixes):
             yield entry
-        elif entry.is_file() and (name.startswith(_RUN_TEMP_LOG_PREFIXES)
+        elif entry.is_file() and ((log_prefixes and name.startswith(log_prefixes))
                                   or name.endswith(_RUN_TEMP_LOG_SUFFIXES)):
             yield entry
     browser = run_dir / "browser"
@@ -613,7 +624,7 @@ def _workspace_cwds(children) -> list:
     for child in children:
         if not child.is_dir() or child.name in RESERVED_NAMES:
             continue
-        raw = managed_cli.read(child / "order.json").get("cwd")
+        raw = read_json_dict(child / "order.json").get("cwd")
         if not isinstance(raw, str) or not raw.strip():
             continue
         if not os.path.isabs(raw):
@@ -647,7 +658,7 @@ def _workflow_index_drop_reason(entry: dict, cutoff: float) -> str | None:
     state_dir = Path(raw)
     if not state_dir.is_dir():
         return "stateDir-missing"
-    summary = managed_cli.read(state_dir / "workflow-summary.json")
+    summary = read_json_dict(state_dir / "workflow-summary.json")
     if not summary or not _summary_terminal(summary):
         return None
     finished = iso_epoch(summary.get("finished_at"))
@@ -793,7 +804,7 @@ def _sweep_workflow_copies(cwds, cutoff: float, out: dict, dry_run: bool) -> Non
                 _example_bucket(report, {"stateDir": state_dir.name,
                                          "reason": "scan-failed", "detail": str(exc)})
                 continue
-            summary = managed_cli.read(state_dir / "workflow-summary.json")
+            summary = read_json_dict(state_dir / "workflow-summary.json")
             final = summary.get("final_delivery") if summary else None
             delivered = str((final or {}).get("delivered_path") or "").strip() \
                 if isinstance(final, dict) else ""
@@ -868,7 +879,7 @@ def _gc_notifications(runs_root: Path, cutoff: float, out: dict, dry_run: bool) 
         except FileNotFoundError:
             report["kept"] += 1
             continue
-        ack_data = managed_cli.read(ack)
+        ack_data = read_json_dict(ack)
         if ack_data.get("acknowledged") is not True or ack_data.get("eventId") != notif["eventId"]:
             report["kept"] += 1
             continue

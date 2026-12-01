@@ -16,9 +16,10 @@ import time
 from pathlib import Path
 
 from .backend_runtime import NO_WINDOW, redact, same_path
+from .executor_contract import model_scoped_only
 from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED, model_config_fact
 from .process_identity import end_process
-from .storage import write_json
+from .storage import write_atomic_text, write_json
 from .workbuddy_account import identity, token_from_config
 from . import workbuddy_context
 
@@ -31,17 +32,6 @@ INTERRUPT_REQUEST_ID = "guanjia-interrupt"
 CANCEL_SUBTYPES = frozenset(("cancelled", "canceled", "interrupted"))
 
 # 单模型限额/该模型未开通只认上游错误结构体的显式标记，不读自由文本、无全局正则层。
-_MODEL_SCOPE_FLAGS = ("modelScopedLimit", "modelScoped", "perModelLimit")
-_MODEL_SCOPE_CODES = frozenset({"model_rate_limited", "model_quota_exceeded",
-                                "model_not_available", "e_model_not_allowed",
-                                "e_account_model_unavailable"})
-
-
-def _model_scoped_only(data: dict) -> bool:
-    return (any(data.get(key) is True for key in _MODEL_SCOPE_FLAGS)
-            or any(str(data.get(key) or "").casefold() in _MODEL_SCOPE_CODES
-                   for key in ("code", "providerCode", "reason")))
-
 
 def _cancel_terminal(subtype) -> bool:
     return isinstance(subtype, str) and subtype.strip().lower() in CANCEL_SUBTYPES
@@ -104,23 +94,6 @@ def _message_text(message: dict) -> str:
     return "".join(block["text"] for block in content
                    if isinstance(block, dict) and block.get("type") == "text"
                    and isinstance(block.get("text"), str))
-
-
-def _write_atomic_text(path: Path, text: str) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        for delay in (0.025, 0.05, 0.1, 0.2, None):
-            try:
-                os.replace(tmp, path)
-                break
-            except OSError as error:
-  # Windows 读取方可能短暂占用目标文件，重试后仍失败才抛出。
-                if delay is None or getattr(error, "winerror", None) not in (5, 32, 33):
-                    raise
-                time.sleep(delay)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 class _StreamReply:
@@ -244,7 +217,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     def persist_reply():
       # 过程中文本先落盘，终态缺失/进程被截断时仍可回读，写失败不打断轮次。
         try:
-            _write_atomic_text(run_dir / "native-reply.txt", redact(stream.text()))
+            write_atomic_text(run_dir / "native-reply.txt", redact(stream.text()))
         except OSError:
             pass
 
@@ -425,7 +398,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                     receipt[key] = structured[key]
       # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable），
       # 不再用全局正则文本层改写自由文本；上游给出的 retryAt 已在上方原样透传。
-            if _model_scoped_only(structured):
+            if model_scoped_only(structured):
                 receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
                                modelScopedLimit=True)
       # Only the provider's explicit refusal can establish that no work was accepted.

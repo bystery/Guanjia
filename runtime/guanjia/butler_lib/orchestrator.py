@@ -61,7 +61,9 @@ import json
 import time
 from pathlib import Path
 
-from . import dispatch_contract
+from . import recovery
+from .fs_safety import read_json_dict
+from .run_results import derive_public_result
 from .runtime_config import runs_root
 from .storage import STATE_FILENAME as ORCHESTRATOR_STATE_FILENAME, write_json
 
@@ -92,161 +94,8 @@ def task_buckets(tasks: dict) -> dict:
     }
 
 # ---------------------------------------------------------------------------
-# 权威终态派生（单一权威）：receipt+facts → status/accepted/facts/configCompliant。
-# receipt.json / chain-result / guanjia_result / 面板全部消费本派生，禁止各处独立
-# 发明终态。execution+artifact 决定完成/产物结论；config 单独标注，不抹掉已验证
-# 产物与完成状态（禁止一个过度严格布尔覆盖全部）。
+# 权威终态派生（单一权威，定义在 butler_lib.run_results，此处保留导出）。
 # ---------------------------------------------------------------------------
-
-_EXEC_STATES = ("completed", "failed", "unknown", "not_sent", "cancelled")
-_ARTIFACT_STATES = ("passed", "failed", "skipped")
-_CONFIG_STATES = ("match", "mismatch", "unverified")
-
-def _artifact_from_chain(chain: dict) -> str:
-    acceptance = chain.get("acceptance")
-    if not isinstance(acceptance, dict) or not acceptance:
-  # 无独立验收记录：不得用业务 accepted 反推产物结论（循环污染：
-  # 上一次 unknown 落账的 accepted=False 会把后续恢复抹成 failed）。
-  # 完成以原生执行终态为准（skipped 分支）。
-        return "skipped"
-    verified = acceptance.get("verified")
-    if verified is True:
-        return "passed"
-    if verified is False:
-        return "failed"
-    return "skipped"
-
-def _config_fact(receipt: dict, order: dict | None) -> dict:
-    requested = None
-    if isinstance(order, dict):
-        requested = order.get("model") or (order.get("butler") or {}).get("model")
-    requested = requested or receipt.get("requestedModel")
-    effective = receipt.get("effectiveModel") or (receipt.get("effectiveConfig") or {}).get("modelId")
-    if not requested or not effective:
-        return {"status": "unverified",
-                "detail": "缺少请求模型或生效模型回读，无法确认配置符合性（不吞成执行失败）"}
-    if dispatch_contract.normalize_model_id(requested) == dispatch_contract.normalize_model_id(effective):
-        return {"status": "match", "detail": "模型符合（%s ≡ %s）" % (requested, effective)}
-    return {"status": "mismatch",
-            "detail": "配置不符合要求：请求 %s，生效 %s（单独标注，不抹掉执行/产物结论）"
-                      % (requested, effective)}
-
-def _receipt_facts(receipt: dict, chain: dict, order: dict | None) -> dict:
-    raw = receipt.get("facts")
-    if isinstance(raw, dict):
-        execution = raw.get("execution") if isinstance(raw.get("execution"), dict) else {}
-        artifact = raw.get("artifact") if isinstance(raw.get("artifact"), dict) else {}
-        config = raw.get("config") if isinstance(raw.get("config"), dict) else {}
-        exec_status = execution.get("status")
-        if exec_status not in _EXEC_STATES:
-            exec_status = dispatch_contract.dispatch_state(receipt)
-        art_status = artifact.get("status")
-        if art_status not in _ARTIFACT_STATES:
-            art_status = _artifact_from_chain(chain)
-        cfg_status = config.get("status")
-        if cfg_status not in _CONFIG_STATES:
-            cfg_status = "unverified"
-        return _prune_success_details({
-            "execution": {"status": exec_status, "detail": str(execution.get("detail") or "")},
-            "artifact": {"status": art_status, "detail": str(artifact.get("detail") or "")},
-            "config": {"status": cfg_status, "detail": str(config.get("detail") or "")},
-        })
-  # 旧 receipt 无 facts：用 dispatch_state/verification_status 现有语义兼容推导，不崩。
-  # 站点终态失败（unknown + 终态错误码）如实派生 failed，不冒充"可能仍在执行"。
-    execution = ("failed" if dispatch_contract.site_terminal_failure(receipt)
-                 else dispatch_contract.dispatch_state(receipt))
-    cfg = _config_fact(receipt, order)
-  # 成功态的 detail 是写给人的开发注释（如"match"配一段解释），
-  # 每次工具返回都烧宿主 token——成功/正常态直接不带 detail，异常态才说话。
-    return _prune_success_details({
-        "execution": {"status": execution,
-                      "detail": str(receipt.get("error") or "")},
-        "artifact": {"status": _artifact_from_chain(chain), "detail": ""},
-        "config": cfg,
-    })
-
-
-# 成功/正常态的 detail 是开发注释式文案，每次工具返回都烧宿主
-# token——成功态不带 detail，异常态才说话。词表与上方三事实权威词表同源：
-# execution 成功=completed、artifact 成功=passed、config 成功=match。
-_OK_FACT_STATES = frozenset({"completed", "passed", "match"})
-
-
-def _prune_success_details(facts: dict) -> dict:
-    for value in facts.values():
-        if isinstance(value, dict) and value.get("status") in _OK_FACT_STATES:
-            value.pop("detail", None)
-    return facts
-
-
-def _artifact_details(chain: dict, receipt: dict) -> list:
-    out = []
-    for a in ((chain.get("acceptance") or {}).get("artifacts") or []):
-        if isinstance(a, dict) and a.get("path"):
-            out.append({"path": a["path"]})
-    if not out:
-        for a in (receipt.get("artifacts") or []):
-            if isinstance(a, dict) and a.get("path"):
-                out.append({"path": a["path"]})
-            elif isinstance(a, str) and a:
-                out.append({"path": a})
-    return out
-
-def _reply_summary(reply: str) -> str:
-  # 仅展示预览；完整 reply 原样保留在 result["reply"]，不静默截断用户回复。
-    text = " ".join(str(reply or "").split())
-    return text[:200] + ("…" if len(text) > 200 else "")
-
-def derive_public_result(receipt, chain, order=None) -> dict:
-    """唯一权威终态派生（纯函数，可离线单测）。receipt/chain 缺失按 {} 处理。
-
-    status ∈ completed/failed/not_sent/cancelled/unknown；accepted=业务验收
-    （execution 完成/未知 且 artifact 通过；config 不符不取消 accepted）。
-    facts 三事实各自保留真实结论，config 单独经 configCompliant 标注。"""
-    receipt = receipt if isinstance(receipt, dict) else {}
-    chain = chain if isinstance(chain, dict) else {}
-    facts = _receipt_facts(receipt, chain, order)
-    execution = facts["execution"]["status"]
-    artifact = facts["artifact"]["status"]
-    if execution in (dispatch_contract.COMPLETED, dispatch_contract.UNKNOWN):
-        if artifact == "passed":
-            accepted = True
-        elif artifact == "failed":
-            accepted = False
-        else:  # skipped：未声明产物验收，完成以原生执行终态为准
-            accepted = execution == dispatch_contract.COMPLETED
-    else:
-        accepted = False
-    if accepted:
-        status = dispatch_contract.COMPLETED
-    elif execution == dispatch_contract.NOT_SENT:
-        status = dispatch_contract.NOT_SENT
-    elif execution == dispatch_contract.CANCELLED:
-        status = dispatch_contract.CANCELLED
-    elif execution == dispatch_contract.UNKNOWN:
-        status = dispatch_contract.UNKNOWN
-    else:
-        status = "failed"
-    reply = receipt.get("reply") or chain.get("reply") or ""
-    reply = reply if isinstance(reply, str) else ""
-    details = _artifact_details(chain, receipt)
-  # 完成确认按 Backend 能力路由——managed ack 仅限 managed CLI 会话；
-  # 网页 reply_only（managedSession 恒 False）走原生回复确认，绝不强制 CLI-only managed ack。
-    managed = bool((order or {}).get("managedSession"))
-    return {
-        "status": status,
-        "accepted": accepted,
-        "facts": facts,
-        "configCompliant": {"match": True, "mismatch": False}.get(facts["config"]["status"]),
-        "dispatchState": execution,
-        "reply": reply,
-        "replySummary": _reply_summary(reply),
-        "artifacts": [a["path"] for a in details],
-        "artifactDetails": details,
-        "backend": receipt.get("backend") or (order or {}).get("backend"),
-        "confirmation": {"route": "managed_ack" if managed else "native_reply",
-                         "managedAckRequired": managed},
-    }
 
 class Orchestrator:
     SCHEMA = "butler-orchestrator/1"
@@ -401,9 +250,9 @@ class Orchestrator:
         run_dir = root / run_id
         receipt_p = run_dir / "receipt.json"
         chain_p = run_dir / "chain-result.json"
-        receipt = self._read_json_file(receipt_p)
-        chain = self._read_json_file(chain_p)
-        order = self._read_json_file(run_dir / "order.json")
+        receipt = read_json_dict(receipt_p)
+        chain = read_json_dict(chain_p)
+        order = read_json_dict(run_dir / "order.json")
         result = derive_public_result(receipt, chain, order)
         return {"runId": run_id, "found": receipt_p.is_file() or chain_p.is_file(), **result}
 
@@ -423,7 +272,7 @@ class Orchestrator:
             "attempt": state["tasks"][tid]["attempts"],
             "backend": task.get("backend", ""),
   # 授权附件随派工入参透传（executor 组单后以 keyword-only
-  # attachments=order.get("attachments") or [] 调 backend，见 rotation/recipes）。
+  # attachments=order.get("attachments") or [] 调 backend，见 backends）。
             "attachments": list(task.get("attachments") or []),
         }
         return task, ctx
@@ -635,24 +484,6 @@ class Orchestrator:
             rid = str(task["run_id"])
         return rid
 
-    @staticmethod
-    def _import_recovery():
-        """延迟 import recovery（防循环依赖；升级语义同样不静态 import）。"""
-        try:
-            from . import recovery as _recovery
-        except ImportError:  # 以 `python butler_lib/orchestrator.py` 直接运行时
-            import recovery as _recovery  # type: ignore
-        return _recovery
-
-    @staticmethod
-    def _read_json_file(p: Path):
-        """只读 helper：读 JSON 文件；缺失/损坏 → None（是否"文件在案"由调用方
-        用 is_file() 单独判定——损坏与缺失需要区分场景，不能混为一谈）。"""
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            return None
-
     def _dispatched_disposition(self, task: dict, state_dir: Path) -> dict:
         """对单个 dispatched 任务做证据门控判定（纯判定不改状态）。
 
@@ -686,7 +517,7 @@ class Orchestrator:
             chain_p = self.runs_root / str(rid) / "chain-result.json"
             receipt_p = self.runs_root / str(rid) / "receipt.json"
             if chain_p.is_file():
-                chain = self._read_json_file(chain_p)
+                chain = read_json_dict(chain_p)
                 if (isinstance(chain, dict) and isinstance(chain.get("accepted"), bool)
                         and not str(chain.get("error") or "").startswith("E_EXECUTION_UNKNOWN")):
                     accepted = bool(chain["accepted"])
@@ -717,7 +548,7 @@ class Orchestrator:
             return {"action": "needs_escalation", "run_id": rid,
                     "detail": "无 receipt/chain 且任务无 cwd 产物目录（无执行者证据）"
                               "→ 升级人工裁决，不自动重置"}
-        frozen = self._import_recovery().directory_frozen(Path(cwd), quiet_minutes=5)
+        frozen = recovery.directory_frozen(Path(cwd), quiet_minutes=5)
         if frozen:
             return {"action": "needs_escalation", "run_id": rid,
                     "detail": "无 receipt/chain 且产物目录 mtime 已静止（%s）——目录静止"

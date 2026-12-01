@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+from butler_lib.fs_safety import read_json_dict
+
 from butler_lib import readiness as executor_readiness
 from butler_lib import (
     dispatch_contract,
@@ -37,7 +39,7 @@ DISPATCH_INPUT_SCHEMA = {
         "goal": {"type": "string", "description": "任务目标"},
         "cwd": {"type": "string", "description": "工作目录"},
         "attachments": {"type": "array", "items": {"type": "string"}, "description": "已授权材料绝对路径"},
-        "backend": {"type": "string", "enum": ["deepseek_web", "gemini_web"], "description": "仅网页咨询；留空入队"},
+        "backend": {"type": "string", "description": "可选：指定执行者（如 deepseek_web/gemini_web/codex/qoder_cn）；留空由统一队列自动分配"},
         "access": {"type": "string", "enum": ["full", "accept-edits"], "description": "执行权限档"},
         "continueFrom": {"type": "string", "description": "续接的上一轮 runId"},
         "expectedArtifacts": {"type": "array", "items": {"type": "object"}, "description": "文件交付要求"},
@@ -64,14 +66,6 @@ _CANCEL_GRACE_NOTE = "请求已落盘，15 秒宽限后按进程证据收口；�
 _STOP_WAIT_DEFAULT_SECONDS = 10
 _STOP_WAIT_MAX_SECONDS = 25
 _STOP_POLL_SECONDS = 0.1
-
-
-def _queue_hint_detail() -> str:
-    return (
-        "无需指定 CLI 执行者：留空 backend 即由统一队列自动分配账号与模型"
-        "（网页咨询才显式传 deepseek_web / gemini_web）。"
-        f"账号/模型/并发均在面板 {runtime_config.panel_url()} 配置。"
-    )
 
 
 def _validate_attachments(value) -> list:
@@ -138,9 +132,11 @@ def _inherit_continue_from(ctx: McpContext, args: dict) -> tuple[dict, dict | No
         code = str(exc) if isinstance(exc, ValueError) else "E_BAD_MANAGED_RUN_ID"
         raise _continue_error(code) from exc
     explicit_backend = args.get("backend").strip() if isinstance(args.get("backend"), str) and args.get("backend").strip() else None
+    explicit_account = args.get("account")
+    explicit_cwd = args.get("cwd")
     if (
-        ("account" in args and args["account"] != previous.get("managedAccount"))
-        or ("cwd" in args and _realpath(args["cwd"]) != previous["cwd"])
+        (explicit_account is not None and explicit_account != previous.get("managedAccount"))
+        or (explicit_cwd is not None and _realpath(explicit_cwd) != previous["cwd"])
         or (explicit_backend is not None and backend_name(explicit_backend) != previous["backend"])
     ):
         raise _continue_error("E_MANAGED_SCOPE_MISMATCH", args=args, previous=previous)
@@ -204,7 +200,7 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
     if args.get("account") is not None:
         return {
             "accepted": False, "error": "E_BACKEND_QUEUE_HINT", "isError": True,
-            "detail": f"账号由统一队列自动分配，请在配置面板配置账号。{_queue_hint_detail()}",
+            "detail": f"账号由统一队列自动分配，请在配置面板 {runtime_config.panel_url()} 配置账号。",
         }
 
     scope = ctx.session_scope(args)
@@ -214,9 +210,10 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
         return {"accepted": False, "error": "E_BAD_BACKEND", "detail": "backend 必须是字符串；留空即由统一队列自动分配", "isError": True}
     requested_backend = raw_backend.strip() if isinstance(raw_backend, str) else ""
     backend = backend_name(requested_backend) if requested_backend else None
-    if requested_backend and backend not in _WEB_DIRECT_BACKENDS:
-        return {"accepted": False, "error": "E_BACKEND_QUEUE_HINT", "detail": _queue_hint_detail(), "isError": True}
-    web_direct = backend is not None
+    if requested_backend and backend is None:
+        return {"accepted": False, "error": "E_BAD_BACKEND", "detail": f"未知执行者 {requested_backend!r}；留空即由统一队列自动分配", "isError": True}
+    web_direct = backend in _WEB_DIRECT_BACKENDS if backend is not None else False
+    pinned_cli_backend = backend if (backend is not None and not web_direct) else None
     goal = require(args, "goal")
     if not isinstance(goal, str):
         raise _ToolError("E_BAD_GOAL", "任务目标必须是文字")
@@ -258,6 +255,9 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
         return {"accepted": False, "error": "E_BAD_CWD", "detail": f"工作目录无法解析（路径无效或断链）: {cwd_raw}", "isError": True}
     cwd = Path(resolved_cwd).resolve()
     order = orders.build_order(backend, goal, cwd) if web_direct else orders.build_order(None, goal, cwd, mode="queue_auto")
+    if pinned_cli_backend:
+        check_session_access(pinned_cli_backend)
+        order["pinnedBackend"] = pinned_cli_backend
     order["sessionScope"] = scope or ctx.connection_scope
     if args.get("ownerSessionId"):
         order["ownerSessionId"] = args["ownerSessionId"]
@@ -321,7 +321,8 @@ def _submit_dispatch(ctx: McpContext, order: dict, previous: dict | None, *,
     queue_verdict = None
     admitted = False
     if not web_direct:
-        pinned_backend = pinned_account = None
+        pinned_backend = backend_name(order.get("pinnedBackend"))
+        pinned_account = None
         if previous is not None:
             pinned_backend = backend_name(previous.get("backend"))
             if pinned_backend is None:
@@ -532,7 +533,7 @@ def _tool_stop(ctx: McpContext, args: dict) -> dict:
     if receipt is not None:
         _record_cancel_request(run_dir, run_id)
         return _await_cancel(run_dir, run_id, wait_s, note="已请求停止")
-    order = managed_cli.read(run_dir / "order.json")
+    order = read_json_dict(run_dir / "order.json")
     if order.get("managedSession"):
         _record_cancel_request(run_dir, run_id)
         return _await_cancel(run_dir, run_id, wait_s, note="已请求原生停止（已生成内容保留）")

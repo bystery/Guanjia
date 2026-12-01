@@ -14,8 +14,7 @@ description: 派工、唤醒、收结果。
 有依赖用 `guanjia_workflow` 的 `plan.tasks[].deps`。
 
 ## 挂唤醒
-回执带 `completionMonitor`：把 program+args 挂成后台任务，
-工作流挂 `watch_workflow.py <stateDir>`；不挂不唤醒。
+回执带 `completionMonitor`：把 program+args 挂成后台任务（单任务 `watch_hidden.py`，工作流 `watch_workflow.py`）；不挂不唤醒。
 
 ## 收结果
 `guanjia_result(runId)` 取结果或读失败原因；非终态继续查，别重派。

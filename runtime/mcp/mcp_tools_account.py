@@ -33,6 +33,9 @@ _BROWSER_READY_POLL_SECONDS = 0.25
 
 PICKER_ACTION_NAMES = (
     "init",
+    "models",
+    "select",
+    "probe",
     "session-access",
     "account",
     "login",
@@ -347,11 +350,11 @@ def _tool_picker(ctx: McpContext, args: dict) -> dict:
         else:
             ctx.local_pickers[scope] = fresh
         picker = fresh
-    panel_url = picker.url + ("#" + picker.key if picker.key else "")
     return {
         **_picker_state(scope),
-        "panelUrl": panel_url,
-        "openHint": "在本机浏览器打开此链接（裸链接亦可，key 已注入页面）。",
+        "panelUrl": picker.url,
+        **({"panelKey": picker.key} if picker.key else {}),
+        "openHint": "在本机浏览器打开面板。",
     }
 
 

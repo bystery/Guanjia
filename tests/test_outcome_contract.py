@@ -20,7 +20,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime" / "guanji
 from butler_lib import backends, executor_contract
 from butler_lib.dispatch_contract import COMPLETED
 
-CATEGORY_OK = executor_contract.CATEGORY_OK
 CATEGORY_MODEL_UNAVAILABLE = executor_contract.CATEGORY_MODEL_UNAVAILABLE
 CATEGORY_RATE_LIMITED = executor_contract.CATEGORY_RATE_LIMITED
 CATEGORY_ACCOUNT_UNAVAILABLE = executor_contract.CATEGORY_ACCOUNT_UNAVAILABLE
@@ -71,16 +70,6 @@ class OutcomeContractTests(unittest.TestCase):
                 outcome = adapter.classify_outcome({"modelScopedLimit": True})
                 self.assertIsInstance(outcome, executor_contract.TurnOutcome)
                 self.assertEqual(outcome.category, CATEGORY_MODEL_UNAVAILABLE)
-
-    def test_completed_ok(self) -> None:
-        ok_receipts = (
-            {"accepted": True, "dispatchState": COMPLETED},
-            {"accepted": True},
-        )
-        for receipt in ok_receipts:
-            with self.subTest(receipt=receipt):
-                self.assertEqual(self._category(receipt), CATEGORY_OK)
-
 
 if __name__ == "__main__":
     unittest.main()

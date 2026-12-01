@@ -16,7 +16,6 @@
 """
 from __future__ import annotations
 
-import getpass
 import json
 import os
 import re
@@ -24,7 +23,7 @@ import stat
 import time
 from pathlib import Path
 
-from . import db, fs_safety
+from . import db, fs_safety, process_usage
 from .path_security import normalized_path, within
 from .storage import RESERVED_RUNS_NAMES, now_iso
 
@@ -103,17 +102,6 @@ class _References:
         return self._by_key.get((backend, ref)) or self._by_key.get((None, ref))
 
 
-def _load(path: Path):
-    """读 JSON；缺失返回 None，空文件按空对象。损坏/不可读抛给调用方记账。"""
-    try:
-        raw = path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        return None
-    if not raw.strip():
-        return {}
-    return json.loads(raw)
-
-
 def _ref(value) -> str | None:
     if isinstance(value, str):
         candidate = value.strip().casefold()
@@ -161,7 +149,7 @@ def _collect(value, backend, refs: _References, source: str) -> None:
 
 def _collect_file(path: Path, backend, refs: _References, source: str) -> None:
     try:
-        document = _load(path)
+        document = fs_safety.read_json_dict(path, strict=True)
     except (OSError, ValueError) as exc:
         refs.failures.append("%s: %s" % (path.name, exc))
         return
@@ -185,7 +173,7 @@ def _reference_index(data_dir: Path) -> _References:
         except Exception as exc:
             refs.failures.append(f"guanjia.db: {exc}")
     try:
-        pools = _load(data_dir / "account-pools.json")
+        pools = fs_safety.read_json_dict(data_dir / "account-pools.json", strict=True)
     except (OSError, ValueError) as exc:
         refs.failures.append("account-pools.json: %s" % exc)
         pools = None
@@ -206,7 +194,7 @@ def _reference_index(data_dir: Path) -> _References:
         for path in files:
             ref = _ref(path.stem)
             try:
-                record = _load(path)
+                record = fs_safety.read_json_dict(path, strict=True)
             except (OSError, ValueError) as exc:
                 # 损坏的登记仍按文件名（nativeProfile 引用）保护；文件名不是档案
                 # 引用时无法定位保护对象，按引用证据不可读整体保留本轮。
@@ -241,98 +229,6 @@ def _reference_index(data_dir: Path) -> _References:
 # 进程占用（psutil；pid_source 供测试注入）
 # ---------------------------------------------------------------------------
 
-def _short_user(value) -> str:
-    return str(value or "").replace("/", "\\").split("\\")[-1].strip().casefold()
-
-
-# 可能持有账号档案句柄的进程名（CLI 运行时、浏览器、Electron 壳）。open_files
-# 每次全表枚举约 30s，只对这类进程做句柄检查；cwd/HOME 仍对全部进程检查。
-_OPENFILE_HINTS = ("node", "qoder", "zcode", "agy", "workbuddy", "codebuddy",
-                   "gemini", "chrome", "msedge", "electron", "claude")
-
-
-def _may_hold_open_files(name: str) -> bool:
-    lowered = str(name or "").casefold()
-    return not lowered or any(hint in lowered for hint in _OPENFILE_HINTS)
-
-
-def _ctypes_records():
-    """psutil 缺失时的回退：ctypes 快照只提供 cwd/env（无 openFiles 通道）。
-
-    只保留本用户可达或名称/命令行属执行者家族的进程：读不到的系统组件与档案
-    无关，若一并保留会让整轮扫描被当成"占用"而永不回收。"""
-    from . import process_usage
-
-    snapshot = process_usage.scan_processes()
-    if snapshot is None:
-        return None
-    records = []
-    for record in snapshot:
-        name = str(record.get("name") or "")
-        cmdline = str(record.get("cmdline") or "")
-        environment = record.get("env") or {}
-        hinted = any(hint in (name + " " + cmdline).casefold() for hint in _OPENFILE_HINTS)
-        # 跨用户/跨会话进程在 OpenProcess 阶段即被拒绝，能读到环境即同一用户。
-        readable = bool(cmdline) or bool(record.get("cwd")) or bool(
-            environment.get("HOME") or environment.get("USERPROFILE"))
-        if not hinted and not readable:
-            continue
-        item = {"pid": record.get("pid"), "name": name, "cmdline": cmdline,
-                "cwd": record.get("cwd"), "env": environment}
-        if record.get("unreadable"):
-            item["error"] = "进程信息不可读（ctypes 回退）"
-        records.append(item)
-    return records
-
-
-def _psutil_records():
-    """当前用户进程的 cwd/env/openFiles 快照；通道不可用返回 None（无法判定）。"""
-    try:
-        import psutil
-    except ImportError:
-        return _ctypes_records()
-    try:
-        me = _short_user(getpass.getuser())
-        records = []
-        seen = False
-        for proc in psutil.process_iter(["pid"]):
-            seen = True
-            try:
-                user = _short_user(proc.username())
-            except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
-                continue
-            if me and user and user != me:
-                continue
-            try:
-                name = proc.name()
-            except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
-                name = ""
-            record = {"pid": proc.info.get("pid"), "name": name}
-            unreadable = False
-            gone = False
-            getters = [("cwd", proc.cwd), ("env", proc.environ)]
-            if _may_hold_open_files(name):
-                getters.append(("openFiles", proc.open_files))
-            for key, getter in getters:
-                try:
-                    record[key] = getter()
-                except psutil.NoSuchProcess:
-                    gone = True
-                    break
-                except (psutil.AccessDenied, OSError):
-                    unreadable = True
-            if gone:
-                continue
-            if unreadable and not any(key in record for key in ("cwd", "env", "openFiles")):
-                # 三项全不可读的多为 ctfmon 之类系统组件，无法持有隔离档案的 HOME；
-                # 整张表都不可读才由上面的异常分支按"无法判定"保留。
-                continue
-            records.append(record)
-        return records if records or not seen else None
-    except Exception:
-        return None  # 进程表异常：调用方保留并记录原因（fail-closed）
-
-
 class _LazyRecords:
     """单轮扫描只取一次进程快照（psutil 全表遍历是秒级开销）。"""
 
@@ -346,37 +242,6 @@ class _LazyRecords:
             self._records = self._source()
             self._loaded = True
         return self._records
-
-
-def _probe_usage(path: Path, records) -> tuple[bool, str | None]:
-    """(是否被占用, 无法判定/占用原因)。快照整体不可用 → 视为占用（保留）。"""
-    snapshot = records()
-    if snapshot is None:
-        return True, "无法枚举进程（psutil 不可用或进程表不可读），按占用保留"
-    target = normalized_path(path)
-    for record in snapshot:
-        if not isinstance(record, dict):
-            return True, "进程快照记录形状无效，无法判定"
-        if record.get("error"):
-            return True, "进程占用无法判定：%s" % record["error"]
-        values = []
-        if record.get("cwd"):
-            values.append(record["cwd"])
-        env = record.get("env")
-        if isinstance(env, dict):
-            values.extend(env.get(key) for key in ("HOME", "USERPROFILE"))
-        for item in record.get("openFiles") or ():
-            values.append(getattr(item, "path", item))
-        for value in values:
-            candidate = normalized_path(value)
-            if candidate and target and within(candidate, [target]):
-                return True, "进程 %s 正在使用该档案" % record.get("pid", "?")
-        cmdline = record.get("cmdline")
-        if isinstance(cmdline, str) and cmdline and target:
-            text = os.path.normcase(cmdline).replace("/", "\\")
-            if target in text:
-                return True, "进程 %s 的命令行引用该档案" % record.get("pid", "?")
-    return False, None
 
 
 # ---------------------------------------------------------------------------
@@ -412,9 +277,9 @@ def _evaluate(backend: str, ref: str, path: Path, backend_root: Path,
     if latest > cutoff:
         verdict["reason"] = "子树最新写入未过保留窗（%.2f 天）" % verdict["ageDays"]
         return verdict
-    in_use, why = _probe_usage(path, records)
-    if in_use:
-        verdict["reason"] = why or "进程占用，无法证实空闲"
+    why = process_usage.profile_usage(backend, path, records())
+    if why is not None:
+        verdict["reason"] = why
         verdict["queue"] = True
         return verdict
     verdict["action"] = "remove"
@@ -475,7 +340,7 @@ def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = Fal
            "removedBytes": 0, "examples": [], "dryRun": bool(dry_run)}
     current = time.time() if now is None else float(now)
     cutoff = current - float(older_than_days) * 86400
-    records = _LazyRecords(pid_source if pid_source is not None else _psutil_records)
+    records = _LazyRecords(pid_source if pid_source is not None else process_usage.usage_snapshot)
     if not root.is_dir() or _is_link(root):
         if not dry_run and _read_retry(data):
             _write_retry(data, [])  # 归档根已不存在：台账项全部失效

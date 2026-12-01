@@ -36,10 +36,10 @@
     const removeAccount = $("#remove-account");
     const modelPolicy = $("#model-policy");
     const isLocal = location.protocol === "http:" && location.hostname === "127.0.0.1";
-    const reopenHint = "请从当前 Qoder 会话重新打开「管家设置」。";
+    const reopenHint = "请从当前会话或 MCP 面板重新打开「管家设置」。";
 
     window.__GUANJIA_PANEL_KEY__ = "__GUANJIA_PANEL_KEY__";
-    const localKey = isLocal ? (window.__GUANJIA_PANEL_KEY__ || location.hash.slice(1)) : "";
+    const localKey = isLocal ? window.__GUANJIA_PANEL_KEY__ : "";
     const pending = new Map();
     let nextId = 0, generation = 0;
     let rows = [], selection = {}, settings = {}, currentPolicy = null;
@@ -174,7 +174,7 @@
       for (const row of result.executors || []) names[row.id] = row.label || row.id;
       host.textContent = names[result.host] || result.host || "本机";
       host.title = "当前宿主";
-      if (!isLocal && result.panelUrl) embeddedKey = new URL(result.panelUrl).hash.slice(1);
+      if (!isLocal) embeddedKey = result.panelKey || "";
       backend.replaceChildren();
       for (const value of result.backends) backend.add(new Option(names[value] || value, value));
       if (isLocal || embeddedKey) {

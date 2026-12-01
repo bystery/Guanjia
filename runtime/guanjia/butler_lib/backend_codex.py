@@ -33,12 +33,7 @@ CODEX_EXE = InstallPath(
     candidate_globs=((_LOCAL / "OpenAI" / "Codex" / "bin", "*/codex.exe"),
                      (Path.home() / ".codex" / ".sandbox-bin", "codex.exe")),
     commands=("codex",))
-DEFAULT_MODEL = "gpt-6.2-sol"  # 已登录账号目录实测 isDefault=true 的当前默认模型
-_PERMISSION = "workspace-write"  # accept-edits 档的原生 sandbox 默认值
-# model/list 实测支持的思考档（gpt-6.1-sol/gpt-6-astra/gpt-6-sol/
-# gpt-5.6-sol/gpt-6.1-terra/gpt-5.6-terra 为 low..ultra；gpt-6-luna/gpt-5.6-luna
-# 为 low..max；gpt-5.5 为 low..high——闸按全集放行，档位不被某模型支持时由原生
-# turn 报错如实呈现）。
+_PERMISSION = "workspace-write"
 _EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 _PERMISSIONS = (("full", "完全访问"), ("accept-edits", "接受编辑"))
 
@@ -213,6 +208,7 @@ def _models(pool: list) -> ModelDiscovery:
                                                 "offers": []})
             row["offers"].append({"account": entry["account"], "creditMultiplier": None,
                                   "nativeId": model["id"], "selectable": model["enabled"],
+                                  "isDefault": model["isDefault"],
                                   "efforts": model["efforts"], "evidence": "native_app_server"})
     for row in rows.values():
         row["selectable"] = any(offer["selectable"] for offer in row["offers"])
@@ -294,7 +290,7 @@ def _browser_login() -> BrowserLogin:
 
 BACKENDS = {
     "codex": Backend(
-        _run, _models, (), DEFAULT_MODEL, _PERMISSION,
+        _run, _models, (), None, _PERMISSION,
         permission_options=_PERMISSIONS,
         display_name="Codex",
         aliases=(r"codex",),

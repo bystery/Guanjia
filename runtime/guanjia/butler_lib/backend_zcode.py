@@ -1,9 +1,6 @@
 """ZCode app-server adapter and isolated data root."""
 from __future__ import annotations
 
-import base64
-import binascii
-import ctypes
 import hashlib
 import json
 import re
@@ -19,13 +16,15 @@ from functools import partial
 from pathlib import Path
 
 from .account_login import BrowserLogin, LoginFailure, profile_directory
+from .executor_contract import model_scoped_only
 from .dispatch_contract import AccountBinding, DispatchReceipt, ExecutionProfile
 from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, ModelDiscovery, NODE, NO_WINDOW,
-                              attach_facts, merge_attachments, run_driver,
+                              attach_facts, merge_attachments, reply_fields, run_driver,
                               same_path)
 from .dispatch_contract import (NOT_SENT, QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN, derive_facts,
                                 merge_config_facts, model_config_fact, normalize_model_id,
                                 not_sent_refusal)
+from .zcode_credentials import credential_secret_env, ensure_credential_secret, profile_file
 from .zcode_guard import guarded_run_driver
 
 from .install_paths import windows_file_version, windows_product_path
@@ -34,14 +33,8 @@ _ZCODE_CLI_REL = "resources/glm/zcode.cjs"
 ZCODE_CJS = windows_product_path("GUANJIA_ZCODE_CJS", "ZCode", _ZCODE_CLI_REL)
 ZCODE_ELECTRON = windows_product_path("GUANJIA_ZCODE_ELECTRON", "ZCode", "ZCode.exe",
                                       aliases=("ZCODE_ELECTRON_BIN",))
-# 仅一次性迁移脚本读取本机旧档使用；运行时绝不回落到此路径。
-ZCODE_LEGACY_HOME = os.environ.get("GUANJIA_ZCODE_SEED_DIR") or str(Path.home() / ".zcode/v2")
-ZCODE_SECRET_FILE = ".credential-secret"
-ZCODE_SECRET_ENV = "ZCODE_CREDENTIAL_SECRET"
-ZCODE_KEYRING_SERVICE = "ZCode Credential Encryption"
 ZCODE_SEED_FILES = ("provider_config.json", "config.json", "credentials.json", "onboarding-record.json")
 ZCODE_LOGIN_FILES = ("provider_config.json", "credentials.json")
-ZCODE_DEFAULT_MODEL = "GLM-5.2-sophnet"
 _PERMISSION = "yolo"
 _QUOTA_CODES = frozenset({"insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded",
                           "project_spend_limit_exceeded", "organization_usage_limit_exceeded",
@@ -49,17 +42,6 @@ _QUOTA_CODES = frozenset({"insufficient_quota", "credit_balance_exhausted", "org
                           "1319", "1320", "1321"})
 _RATE_CODES = frozenset({"1310", "rate_limit_error", "rate_limit_reached_error", "model_rate_limited"})
 # 单模型限额/该模型未开通只认上游错误结构体的显式标记，不读自由文本、无全局正则层。
-_MODEL_SCOPE_FLAGS = ("modelScopedLimit", "modelScoped", "perModelLimit")
-_MODEL_SCOPE_CODES = frozenset({"model_rate_limited", "model_quota_exceeded",
-                                "model_not_available", "e_model_not_allowed",
-                                "e_account_model_unavailable"})
-
-
-def _model_scoped_only(fields: dict) -> bool:
-    return (any(fields.get(key) is True for key in _MODEL_SCOPE_FLAGS)
-            or any(str(fields.get(key) or "").casefold() in _MODEL_SCOPE_CODES
-                   for key in ("code", "providerCode", "providerBusinessCode", "reason")))
-
 
 _START_PLAN_PROVIDERS = frozenset(f"account:{family}-start-plan" for family in ("bigmodel", "zai"))
 _SUBSCRIPTION_PROVIDER = re.compile(r"account:(?:bigmodel|zai)-(?:individual|team)-coding-plan")
@@ -91,49 +73,14 @@ def _native_home(entry: dict) -> Path | None:
     return profile_directory("zcode", reference) if reference else None
 
 
-def _profile_file(home: Path, name: str) -> Path:
-    return home / ".zcode" / "v2" / name
-
-
 def _usable_profile(home: Path) -> bool:
     return all(path.is_file() and path.resolve() == path and path.stat().st_size > 0
-               for path in (_profile_file(home, name) for name in ZCODE_LOGIN_FILES))
-
-
-def _secret_file(home: Path) -> Path:
-    return _profile_file(home, ZCODE_SECRET_FILE)
-
-
-def ensure_credential_secret(home: Path) -> str:
-    """每个隔离账号独享 >=32 字节随机 secret（0o600），enc:v1: 凭据统一用它。"""
-    path = _secret_file(home)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        existing = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        existing = ""
-    if len(existing) >= 32 and re.fullmatch(r"[A-Za-z0-9]+", existing):
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        return existing
-    value = secrets.token_hex(32)
-    temporary = path.with_name(path.name + ".tmp." + str(os.getpid()))
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(value + "\n")
-    os.replace(temporary, path)
-    return value
-
-
-def credential_secret_env(home: Path) -> dict:
-    return {ZCODE_SECRET_ENV: ensure_credential_secret(home)}
+               for path in (profile_file(home, name) for name in ZCODE_LOGIN_FILES))
 
 
 def ensure_isolated_telemetry(home: Path) -> Path:
     """隔离账号自持设备态，绝不从 ~/.zcode/v2 复制。"""
-    path = _profile_file(home, "telemetry-state.json")
+    path = profile_file(home, "telemetry-state.json")
     if path.is_file() and path.stat().st_size > 0:
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -158,7 +105,7 @@ def _login_launch(home: Path, *, family: str = "bigmodel") -> tuple[list[str], d
     builtin = _builtin_config()
     if not builtin:
         raise ValueError("本机 ZCode 缺少内置提供商配置")
-    personal = _profile_file(home, "provider_config.json")
+    personal = profile_file(home, "provider_config.json")
     personal.parent.mkdir(parents=True, exist_ok=True)
     # 空覆盖层阻止 ZCode 导入桌面用户旧配置；secret 与设备态全部隔离自持。
     personal.write_text(json.dumps({"schemaVersion": 1, "config": {
@@ -192,7 +139,7 @@ def _confirm_login(home: Path, output: str, *, family: str = "bigmodel") -> dict
                 if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
                     binding = {"nativeAuthFamily": family, "identityDigest": digest}
                     try:
-                        config = json.loads(_profile_file(home, "config.json").read_text(encoding="utf-8"))
+                        config = json.loads(profile_file(home, "config.json").read_text(encoding="utf-8"))
                     except (OSError, ValueError, AttributeError):
                         return binding
                     provider = canonical_provider(config.get("nativeProvider") or result.get("nativeProvider"))
@@ -204,8 +151,8 @@ def _confirm_login(home: Path, output: str, *, family: str = "bigmodel") -> dict
             identity = result["user"]["user_id"]
             if (result["status"] != "ready" or result["provider"] != family
                     or not all(isinstance(item, str) and item for item in (provider, model, identity))
-                    or Path(result["credentialsPath"]).resolve() != _profile_file(home, "credentials.json")
-                    or Path(result["configPath"]).resolve() != _profile_file(home, "provider_config.json")):
+                    or Path(result["credentialsPath"]).resolve() != profile_file(home, "credentials.json")
+                    or Path(result["configPath"]).resolve() != profile_file(home, "provider_config.json")):
                 continue
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
@@ -217,7 +164,7 @@ def _confirm_login(home: Path, output: str, *, family: str = "bigmodel") -> dict
 def _attach_native_profile(cfg: dict, home: Path, entry: dict) -> None:
     cfg.update(seedFiles=list(ZCODE_LOGIN_FILES if entry.get("nativeProvider") or entry.get("nativeAuthFamily")
                              else ZCODE_SEED_FILES),
-               personalProviderConfigFile=str(_profile_file(home, "provider_config.json")),
+               personalProviderConfigFile=str(profile_file(home, "provider_config.json")),
                requireNativeRoute=bool(entry.get("nativeAuthFamily")),
                identityDigest=entry.get("identityDigest"))
 
@@ -399,7 +346,7 @@ def _quota_receipt(result: dict) -> dict:
                "dispatchState": NOT_SENT if result.get("requestAccepted") is False else UNKNOWN}
   # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable），
   # 不再用全局正则文本层改写自由文本。
-    if _model_scoped_only(native) or _model_scoped_only(data):
+    if model_scoped_only(native) or model_scoped_only(data):
         receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
                        modelScopedLimit=True)
     return receipt
@@ -422,138 +369,6 @@ def _providers(seed: Path) -> dict:
             continue
         result.setdefault(canonical, row["models"])
     return result
-
-
-def _cred_read(target: str) -> tuple[bytes, str] | None:
-    """Windows CredReadW 读通用凭据；返回 (CredentialBlob, UserName)。"""
-    if os.name != "nt":
-        return None
-
-    class _Credential(ctypes.Structure):
-        _fields_ = [
-            ("Flags", ctypes.c_ulong),
-            ("Type", ctypes.c_ulong),
-            ("TargetName", ctypes.c_wchar_p),
-            ("Comment", ctypes.c_wchar_p),
-            ("LastWritten", ctypes.c_ulong * 2),
-            ("CredentialBlobSize", ctypes.c_ulong),
-            ("CredentialBlob", ctypes.POINTER(ctypes.c_byte)),
-            ("Persist", ctypes.c_ulong),
-            ("AttributeCount", ctypes.c_ulong),
-            ("Attributes", ctypes.c_void_p),
-            ("TargetAlias", ctypes.c_wchar_p),
-            ("UserName", ctypes.c_wchar_p),
-        ]
-
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    advapi32.CredReadW.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong,
-                                   ctypes.POINTER(ctypes.POINTER(_Credential))]
-    advapi32.CredReadW.restype = ctypes.c_int
-    advapi32.CredFree.argtypes = [ctypes.POINTER(_Credential)]
-    pointer = ctypes.POINTER(_Credential)()
-    if not advapi32.CredReadW(target, 1, 0, ctypes.byref(pointer)):
-        return None
-    try:
-        credential = pointer.contents
-        blob = ctypes.string_at(credential.CredentialBlob, credential.CredentialBlobSize)
-        return blob, credential.UserName or ""
-    finally:
-        advapi32.CredFree(pointer)
-
-
-def legacy_credential_key(credentials_path: Path) -> bytes | None:
-    """取 ZCode 4.0.0 旧 OS keyring 的 32 字节 AES 密钥（账号=凭据路径 sha256 十六进制）。"""
-    expected = hashlib.sha256(str(Path(credentials_path).resolve()).encode("utf-8")).hexdigest()
-    for target in (expected + "." + ZCODE_KEYRING_SERVICE,
-                   ZCODE_KEYRING_SERVICE + ":" + expected, ZCODE_KEYRING_SERVICE):
-        record = _cred_read(target)
-        if record is None:
-            continue
-        blob, account = record
-        if account and account.casefold() not in (expected.casefold(), ""):
-            continue
-      # keyring _blob 在 Windows 上是 UTF-16LE 的 base64url 文本；先还原再解码。
-        raw = blob.decode("utf-16-le", "replace").strip().encode("utf-8") if b"\x00" in blob else blob
-        try:
-            key = base64.urlsafe_b64decode(raw + b"=" * (-len(raw) % 4))
-        except (ValueError, binascii.Error):
-            continue
-        if len(key) == 32:
-            return key
-    return None
-
-
-def decode_os_credential(value: str, os_key: bytes) -> str | None:
-    """解 enc:v2:os:[<sha256(key)[:24]>:]<iv>.<tag>.<ciphertext>（AES-256-GCM）。
-    旧 OS keyring 格式带密钥指纹前缀（hex，冒号分隔）；纯 iv.tag.ct 亦兼容。失败返回 None。"""
-    prefix = "enc:v2:os:"
-    if not isinstance(value, str) or not value.startswith(prefix) or len(os_key) != 32:
-        return None
-    body = value[len(prefix):]
-    keyid, sep, payload = body.partition(":")
-    if sep:
-        if keyid != hashlib.sha256(os_key).hexdigest()[:24]:
-            return None
-        body = payload
-    parts = body.split(".")
-    if len(parts) != 3 or any(not re.fullmatch(r"[A-Za-z0-9_-]+", part) for part in parts):
-        return None
-    try:
-        iv, tag, ciphertext = (base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)) for part in parts)
-    except (ValueError, binascii.Error):
-        return None
-    if len(iv) != 12 or len(tag) != 16:
-        return None
-    from cryptography.exceptions import InvalidTag
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    try:
-        return AESGCM(os_key).decrypt(iv, ciphertext + tag, None).decode("utf-8")
-    except (InvalidTag, ValueError, UnicodeDecodeError):
-        return None
-
-
-def encode_isolated_credential(value: str, secret: str) -> str:
-    """与 bridges/zcode_credentials.mjs:encodeCredential 同构：sha256(secret)+aes-256-gcm。"""
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    iv = secrets.token_bytes(12)
-    key = hashlib.sha256(secret.encode("utf-8")).digest()
-    sealed = AESGCM(key).encrypt(iv, value.encode("utf-8"), None)
-    return "enc:v1:" + ".".join(
-        base64.urlsafe_b64encode(part).rstrip(b"=").decode("ascii")
-        for part in (iv, sealed[-16:], sealed[:-16])
-    )
-
-
-def migrate_legacy_credential_store(legacy_dir: Path, isolated_home: Path,
-                                    *, os_key: bytes | None = None) -> dict:
-    """一次性迁移能力：enc:v2:os: 解密后用隔离 secret 重加密为 enc:v1:。
-    主控迁移脚本调用；运行时绝不调用，也不写本机旧档。"""
-    source = Path(legacy_dir) / "credentials.json"
-    store = json.loads(source.read_text(encoding="utf-8"))
-    if not isinstance(store, dict):
-        raise ValueError("旧版 ZCode 凭据格式无效")
-    key = os_key if os_key is not None else legacy_credential_key(source)
-    if key is None:
-        raise ValueError("无法读取旧版 ZCode OS 凭据密钥")
-    secret = ensure_credential_secret(isolated_home)
-    target = _profile_file(isolated_home, "credentials.json")
-    migrated = {}
-    for name, value in store.items():
-        if not isinstance(value, str):
-            raise ValueError(f"旧版凭据 {name} 格式无效")
-        if value.startswith("enc:v2:os:"):
-            plain = decode_os_credential(value, key)
-            if plain is None:
-                raise ValueError(f"旧版凭据 {name} 解密失败")
-            migrated[name] = encode_isolated_credential(plain, secret)
-        else:
-            migrated[name] = value
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(migrated, handle, ensure_ascii=False)
-    os.chmod(target, 0o600)
-    return {"credentials": str(target), "count": len(migrated)}
 
 
 def _restore_model_mismatch(result: dict) -> dict:
@@ -644,27 +459,23 @@ def _drive_turn(run_dir: Path, cfg: dict, timeout_s: int | None, account: str) -
     ))
 
 
-def _reply_contract(result: dict) -> dict:
-    """统一回复完整性契约；partialReply 严格布尔，缺字段按原生证据补正。"""
+def _with_native_reply(result: dict) -> dict:
     reply = result.get("reply")
-    text = reply if isinstance(reply, str) else ""
-    complete = bool(result.get("replyComplete", result.get("accepted") is True and bool(text.strip())))
-    result["replyComplete"] = complete
-    result["partialReply"] = bool(result.get("partialReply", not complete and bool(text.strip())))
+    text_present = isinstance(reply, str) and bool(reply.strip())
+    complete = result.get("replyComplete", result.get("accepted") is True and text_present)
     source = result.get("replySource")
-    result["replySource"] = source if source in ("result", "stream", "dom", "none") else (
-        "result" if complete else "none")
-    chars = result.get("streamChars")
-    result["streamChars"] = chars if (isinstance(chars, int) and not isinstance(chars, bool)
-                                      and chars >= 0) else len(text)
-    return result
+    if source not in ("result", "stream", "dom", "none"):
+        source = "result" if complete else "none"
+    return {**result, **reply_fields(reply, source, complete,
+                                     partial=result.get("partialReply", not complete and text_present),
+                                     stream_chars=result.get("streamChars"))}
 
 
 def _zcode_receipt(result: dict, profile: dict, provider: str) -> DispatchReceipt:
     """_run/_managed_run 共用的回执收尾：app-server 不外揭成本时如实标注 + 三事实分离。"""
     if result.get("accepted") and not result.get("usage"):
         result["usage"] = {"cost_usd": "unknown_not_exposed_by_app_server", "credits": "unknown"}
-    return _finalize_facts(_quota_receipt(_reply_contract(result)), profile["model"], provider)
+    return _finalize_facts(_quota_receipt(_with_native_reply(result)), profile["model"], provider)
 
 
 def _run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeout_s: int | None,
@@ -858,7 +669,7 @@ def _credentials_path(entry: dict) -> Path:
     home = _native_home(entry)
     if home is None:
         raise FileNotFoundError("E_ACCOUNT_AUTH_REQUIRED：缺少隔离账号档案")
-    return _profile_file(home, "credentials.json")
+    return profile_file(home, "credentials.json")
 
 
 def _catalog_account_revision(entry: AccountBinding) -> tuple | None:
@@ -966,7 +777,7 @@ _LOGIN_CHOICES = tuple(
 
 BACKENDS = {
     "zcode": Backend(_run, _models, (),
-                         ZCODE_DEFAULT_MODEL, _PERMISSION, automatic_order=50,
+                         None, _PERMISSION, automatic_order=50,
                          stall_seconds=600,
                          install_paths=(NODE, ZCODE_CJS, ZCODE_ELECTRON),
                          managed_run=_managed_run, managed_account_selection=True, quota=_quota,
@@ -977,5 +788,6 @@ BACKENDS = {
                          permission_options=(("full", "完全访问 · --mode yolo"), ("accept-edits", "仅项目编辑 · --mode build")),
                          display_name="ZCode", aliases=(r"zcode",),
                          browser_login=_LOGIN_CHOICES[0][2], browser_login_choices=_LOGIN_CHOICES,
-                         model_selection=lambda model: (model.casefold(), None)),
+                         model_selection=lambda model: (model.casefold(), None),
+                         account_unavailable_codes=("E_ZCODE_PREVIOUS_TURN_UNVERIFIED", "E_ZCODE_405_COOLDOWN")),
 }

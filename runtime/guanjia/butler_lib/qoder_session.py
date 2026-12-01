@@ -7,6 +7,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from .fs_safety import read_json_dict
+
 from . import managed_cli
 from .backend_runtime import (DRIVERS_DIR, NODE, NO_WINDOW, driver_result_receipt,
                               parse_driver_output, redact, same_path, timeout_receipt)
@@ -58,7 +60,7 @@ def _previous_context(runs_root: Path, profile: dict, cwd: Path) -> tuple[dict |
     if not isinstance(prev_id, str) or not _RUN_ID.fullmatch(prev_id):
         return None, "E_MANAGED_RUN_NOT_FOUND"
     prev_dir = runs_root / prev_id
-    chain = managed_cli.read(prev_dir / "chain-result.json")
+    chain = read_json_dict(prev_dir / "chain-result.json")
     receipt = chain.get("receipt") or {}
     if receipt.get("dispatchState") == "not_sent":
         try:
@@ -67,7 +69,7 @@ def _previous_context(runs_root: Path, profile: dict, cwd: Path) -> tuple[dict |
         except ValueError:
             return None, "E_MANAGED_IDENTITY_UNVERIFIED"
         prev_dir = runs_root / confirmed_id
-        chain = managed_cli.read(prev_dir / "chain-result.json")
+        chain = read_json_dict(prev_dir / "chain-result.json")
     native = profile.get("nativeSessionId")
     if chain.get("native_session_id") != native:
         return None, "E_MANAGED_IDENTITY_UNVERIFIED"
@@ -110,7 +112,7 @@ def _spawn_driver(driver: str, cfg_path: Path, cfg: dict, run_dir: Path, timeout
             timed_out = True
             break
         if (run_dir / "cancel-request.json").is_file():
-            observed = managed_cli.read(run_dir / "native-turn.json")
+            observed = read_json_dict(run_dir / "native-turn.json")
   # The native turn can finish before the SDK driver drains its final receipt.
             if observed.get("state") != "completed" or not observed.get("nativeSessionId"):
                 cancel_at = now
@@ -130,7 +132,7 @@ def _spawn_driver(driver: str, cfg_path: Path, cfg: dict, run_dir: Path, timeout
             **timeout_receipt(started, timeout_s), "localStopEvidence": local_stop,
             "cancelForwarded": False, "nativeInterruptSupported": False})
     if cancel_at is not None:
-        observed = managed_cli.read(run_dir / "native-turn.json")
+        observed = read_json_dict(run_dir / "native-turn.json")
         stopped = local_stop in ("process_tree", "process_group", "exited")
         return attach_partial_receipt(run_dir, {
             "accepted": False, "dispatchState": "cancelled", "error_code": "E_CANCELLED",

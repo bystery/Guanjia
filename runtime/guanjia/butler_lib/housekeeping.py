@@ -25,14 +25,6 @@ _inside = fs_safety.is_within
 # 保留窗：超过 7 天未被动过的锁/旧版文件/缓存文件才进入清理范围。
 STALE_DAYS = 7
 
-# 旧版登录 broker 文件（v5 是当前版本，绝不在此列表内）。
-_LEGACY_BROKER_FILES = tuple(
-    "login-broker-%s.%s" % (version, extension)
-    for version in ("v1", "v2", "v3")
-    for extension in ("json", "lock")
-)
-
-# 已知 Electron 缓存目录：只有这些目录内部会被裁剪，其余一律不碰。
 _ELECTRON_CACHE_DIRS = (
     "Cache",
     "Code Cache",
@@ -118,19 +110,6 @@ def cleanup_stale_locks(data_dir, now=None, min_age_days: float = STALE_DAYS, *,
             continue
         for path in candidates:
             _unlink_stale(path, root, cutoff, out, dry_run)
-    return out
-
-
-def cleanup_legacy(data_dir, now=None, min_age_days: float = STALE_DAYS, *,
-                   dry_run: bool = False) -> dict:
-    """回收旧版登录 broker 的端点/锁文件：只枚举 v1~v3 的固定文件，v5 与
-    其他状态文件（blackbox-test、account-auth-status、pending-scan.json）
-    不进入扫描面，绝不误删。"""
-    data_dir = Path(data_dir)
-    cutoff = _cutoff(now, min_age_days)
-    out = _new_report(dry_run)
-    for name in _LEGACY_BROKER_FILES:
-        _unlink_stale(data_dir / name, data_dir, cutoff, out, dry_run)
     return out
 
 
@@ -262,7 +241,6 @@ def run_housekeeping(data_dir, runs_root, now=None, *, dry_run: bool = False) ->
     sections = (
         ("locks", lambda: cleanup_stale_locks(
             data_dir, now=now, runs_root=runs_root, dry_run=dry_run)),
-        ("legacy", lambda: cleanup_legacy(data_dir, now=now, dry_run=dry_run)),
         ("nativeProfiles", lambda: prune_native_profiles(
             data_dir, now=now, dry_run=dry_run)),
         ("sessionResidue", lambda: session_gc.collect_session_residue(

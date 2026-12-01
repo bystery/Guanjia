@@ -13,7 +13,9 @@ import os
 import time
 from pathlib import Path
 
-from . import db
+from . import db, executor_policy, session_access
+from .accounts import credential_ok
+from .backends import REGISTRY, account_pool, backend_name, get_backend
 from . import dispatch_contract as contract
 from . import queue_store as store
 from .runtime_config import panel_url
@@ -57,8 +59,6 @@ def _config_view(config: dict) -> dict:
 
 
 def _cli_backends() -> list:
-    from .backends import REGISTRY
-
     return sorted({
         name
         for name, adapter in REGISTRY.items()
@@ -67,8 +67,6 @@ def _cli_backends() -> list:
 
 
 def _require_backend(value) -> str:
-    from .backends import backend_name
-
     backend = backend_name(value)
     if backend is None:
         raise ValueError(f"未知执行者: {value!r}")
@@ -76,9 +74,7 @@ def _require_backend(value) -> str:
 
 
 def _pool(backend, *, include_disabled: bool = False) -> list:
-    from . import recipes
-
-    return recipes.account_pool(backend, include_disabled=include_disabled)
+    return account_pool(backend, include_disabled=include_disabled)
 
 
 def _pool_entries(backend, *, include_disabled: bool = False) -> list:
@@ -94,15 +90,11 @@ def _pool_entries(backend, *, include_disabled: bool = False) -> list:
 
 
 def _credential_ok(backend: str, entry: dict) -> bool:
-    from .accounts import credential_ok
-
     return credential_ok(backend, entry)
 
 
 def _configured_models(backend: str) -> tuple:
-    from . import executor_policy
-
-    return executor_policy.resolved_ordered_models(backend)
+    return executor_policy.configured_models(executor_policy.read(backend))
 
 
 def _admission(backend, account_entry: dict, astate: dict, now: float) -> str | None:
@@ -113,14 +105,10 @@ def _admission(backend, account_entry: dict, astate: dict, now: float) -> str | 
         return "账号条目无效（缺少有效 account）"
     if account_entry.get("enabled") is False:
         return "账号已停用"
-    from . import session_access
-
     denial = session_access.denial(backend)
     if denial is not None:
         return f"该执行者已在管家面板全局关闭（{denial}）"
     try:
-        from .backends import get_backend
-
         if not get_backend(backend).installed():
             return "脚手架未安装"
     except KeyError:
@@ -142,13 +130,12 @@ def tier1_refusal(backend, account_entry, astate, now=None) -> str | None:
     return _admission(backend, account_entry, astate or {}, now)
 
 
-def _pool_availability(conn, *, now: float | None = None) -> dict:
+def _pool_availability(conn, *, now: float | None = None, backend_filter: str | None = None) -> dict:
     now = time.time() if now is None else now
-    from . import session_access
-
     enabled = serviceable = busy = denied = skipped = 0
     busy_earliest = None
-    for backend in _cli_backends():
+    backends = [backend_filter] if backend_filter else _cli_backends()
+    for backend in backends:
         if session_access.denial(backend) is not None:
             denied += len(_pool_entries(backend))
             continue
@@ -190,9 +177,7 @@ def _availability_reason(avail: dict) -> tuple[bool, str | None]:
     return True, None
 
 
-def _candidates(conn, now: float, counts: dict, excluded: set) -> tuple[list, float | None, bool]:
-    from . import session_access
-
+def _candidates(conn, now: float, counts: dict, excluded: set, *, backend_filter: str | None = None) -> tuple[list, float | None, bool]:
     cfg = store.read_config(conn)
     if sum(counts.values()) >= store.max_concurrency(cfg):
         return [], None, True
@@ -204,7 +189,8 @@ def _candidates(conn, now: float, counts: dict, excluded: set) -> tuple[list, fl
     capacity = {}
     busy_untils = []
     capacity_blocked = False
-    for backend in _cli_backends():
+    backends = [backend_filter] if backend_filter else _cli_backends()
+    for backend in backends:
         if session_access.denial(backend) is not None:
             continue
         limit = store.scaffold_row(cfg, backend)["maxAccountInFlight"]
@@ -322,18 +308,27 @@ def _repick_wait(wait_until, retryable: bool) -> dict:
     }
 
 
-def repick_slot(run_id: str, *, excluded_accounts=None, acquire_if_absent: bool = False) -> dict:
+def repick_slot(
+    run_id: str,
+    *,
+    excluded_accounts=None,
+    acquire_if_absent: bool = False,
+    pinned_backend: str | None = None,
+) -> dict:
     """Transfer the active slot or queue for another eligible account atomically."""
     pid = os.getpid()
     created = create_time(pid)
     excluded = {(_require_backend(backend), store.require_str(account, "account"))
                 for backend, account in excluded_accounts or ()}
+    backend_only = _require_backend(pinned_backend) if pinned_backend else None
     with db.transaction() as conn:
         now = time.time()
         store.reap_dead(conn, is_alive, now - ORPHAN_PENDING_S)
         if store.active_slot(conn, run_id) is not None:
             counts = store.slot_counts(conn, excluding=run_id)
-            candidates, wait_until, capacity_blocked = _candidates(conn, now, counts, excluded)
+            candidates, wait_until, capacity_blocked = _candidates(
+                conn, now, counts, excluded, backend_filter=backend_only
+            )
             if candidates:
                 hit = candidates[0]
                 backend, account = hit[0]
@@ -343,14 +338,14 @@ def repick_slot(run_id: str, *, excluded_accounts=None, acquire_if_absent: bool 
             store.remove_slot(conn, run_id)
             retryable = wait_until is not None or capacity_blocked
             if retryable:
-                store.enqueue(conn, run_id, now, pid=pid, created=created)
+                store.enqueue(conn, run_id, now, backend_only, None, pid=pid, created=created)
             return _repick_wait(wait_until, retryable)
 
         entry = store.pending_entry(conn, run_id)
         if entry is None:
             if not acquire_if_absent:
                 return {"state": "absent"}
-            store.enqueue(conn, run_id, now, pid=pid, created=created)
+            store.enqueue(conn, run_id, now, backend_only, None, pid=pid, created=created)
             entry = store.pending_entry(conn, run_id)
         decision = _poll_pending(conn, entry, pid, created, now, excluded)
         if decision["state"] == "queued":
@@ -518,8 +513,6 @@ def snapshot() -> dict:
 
 
 def _snapshot(conn) -> dict:
-    from . import session_access
-
     now = time.time()
     avail = _pool_availability(conn, now=now)
     available, reason = _availability_reason(avail)
@@ -605,26 +598,30 @@ def admit(run_id: str, *, pinned_backend=None, pinned_account=None) -> dict:
         entry = store.pending_entry(conn, run_id)
         if entry is not None:
             return {"accepted": True, "queued": True, "position": store.pending_position(conn, entry)}
-        if pinned_backend or pinned_account:
-            if not (
-                isinstance(pinned_backend, str)
-                and pinned_backend.strip() in _cli_backends()
-                and isinstance(pinned_account, str)
-                and pinned_account.strip()
-            ):
+        pinned_b = pinned_backend.strip() if isinstance(pinned_backend, str) and pinned_backend.strip() else None
+        pinned_a = pinned_account.strip() if isinstance(pinned_account, str) and pinned_account.strip() else None
+        if pinned_a:
+            if not (pinned_b and pinned_b in _cli_backends()):
                 return {
                     "accepted": False,
                     "error_code": "E_CONTINUE_ACCOUNT_UNAVAILABLE",
                     "error": CONTINUE_UNAVAILABLE_TEXT,
                 }
-            issue = _pinned_continue_issue(conn, pinned_backend.strip(), pinned_account.strip(), now)
+            issue = _pinned_continue_issue(conn, pinned_b, pinned_a, now)
             if issue is not None:
                 return {
                     "accepted": False,
                     "error_code": "E_CONTINUE_ACCOUNT_UNAVAILABLE",
                     "error": issue,
                 }
-        avail = _pool_availability(conn, now=now)
+        elif pinned_b:
+            if pinned_b not in _cli_backends():
+                return {
+                    "accepted": False,
+                    "error_code": "E_UNKNOWN_BACKEND",
+                    "error": f"未知或不支持队列调度的执行者: {pinned_b}",
+                }
+        avail = _pool_availability(conn, now=now, backend_filter=pinned_b)
         if avail["serviceable"] == 0 and avail["busyEarliest"] is None:
             detail = (
                 f"管家面板全局配置未启用任何执行者，请打开 {panel_url()} 勾选"
@@ -759,24 +756,9 @@ def run_queued(
 
 
 def _prepare_order(order: dict, backend: str, account: str, run_dir: Path) -> None:
-    from . import dispatch_template, project_rules
+    from .runner_common import sync_runtime_order
 
-    order["backend"] = backend
-    order["account"] = account
-    cwd = Path(order.get("cwd") or ".")
-    rules = project_rules.path_for(cwd, backend)
-    if rules.is_file() and not rules.is_symlink():
-        order["projectInstructionsFile"] = rules.name
-    write_json(run_dir / "order.json", order)
-    goal = order.get("goal")
-    if isinstance(goal, str) and goal.strip() and order.get("promptFile"):
-        rendered = dispatch_template.render_dispatch_prompt(order)
-        if rendered:
-            Path(order["promptFile"]).write_text(rendered, encoding="utf-8")
-    write_json(
-        run_dir / "selected-account.json",
-        {"backend": backend, "account": account, "selectedAt": now_iso()},
-    )
+    sync_runtime_order(order, run_dir, backend, account)
 
 
 def _format_epoch(moment: float) -> str | None:

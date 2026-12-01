@@ -33,7 +33,9 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 ROOT = Path(__file__).resolve().parent.parent
-DRIVERS_DIR = ROOT / "drivers" if (ROOT / "drivers").is_dir() else ROOT / "runtime" / "guanjia" / "drivers"
+ASSETS_ROOT = ROOT if (ROOT / "drivers").is_dir() else ROOT / "runtime" / "guanjia"
+DRIVERS_DIR = ASSETS_ROOT / "drivers"
+BRIDGES_DIR = ASSETS_ROOT / "bridges"
 NODE = InstallPath("GUANJIA_NODE", os.environ.get("GUANJIA_BUNDLED_NODE")
                    or command_on_path("node") or "node",
                    windows_install_candidates("nodejs", "node.exe"), ("node",))
@@ -49,6 +51,7 @@ class ModelOffer(TypedDict):
     selectable: NotRequired[bool]
     dispatchReason: NotRequired[str]
     nativeId: NotRequired[str]
+    isDefault: NotRequired[bool]
     efforts: NotRequired[list[str] | tuple[str, ...]]
     contextWindows: NotRequired[list[int]]
     validUntil: NotRequired[float | None]
@@ -81,9 +84,6 @@ class CatalogPolicy:
 # 统一结局的结构化特例：只认上游错误结构体里的显式字段，绝不做自由文本正则猜测。
 # 单模型限额/该模型未开通 → E_ACCOUNT_MODEL_UNAVAILABLE（契约归类 model_unavailable）；
 # 401/凭据失效 → E_ACCOUNT_AUTH_REQUIRED（契约归类 account_unavailable）。
-_MODEL_SCOPE_FLAGS = ("modelScopedLimit", "modelScoped", "perModelLimit")
-_MODEL_SCOPE_CODES = frozenset({"model_rate_limited", "model_quota_exceeded",
-                                "model_not_available", "e_model_not_allowed"})
 _AUTH_STATES = frozenset({"authentication_required", "credential_invalid", "unauthorized",
                           "identity_unknown"})
 _AUTH_STATUS_KEYS = ("httpStatus", "statusCode", "httpStatusCode")
@@ -94,17 +94,14 @@ def _special_outcome_code(receipt: dict) -> str | None:
 
     只读识别，不改写原回执；其余分类一律交 executor_contract.outcome_from_receipt。
     """
-    if any(receipt.get(key) is True for key in _MODEL_SCOPE_FLAGS):
-        return "E_ACCOUNT_MODEL_UNAVAILABLE"
-    if str(receipt.get("error_code") or "").casefold() in _MODEL_SCOPE_CODES:
+    if executor_contract.model_scoped_only(receipt):
         return "E_ACCOUNT_MODEL_UNAVAILABLE"
     native = receipt.get("nativeError")
     if isinstance(native, dict):
         data = native.get("data")
-        if isinstance(data, dict) and any(data.get(key) is True for key in _MODEL_SCOPE_FLAGS):
-            return "E_ACCOUNT_MODEL_UNAVAILABLE"
-        if any(str(native.get(key) or "").casefold() in _MODEL_SCOPE_CODES
-               for key in ("code", "providerCode", "providerBusinessCode")):
+        if executor_contract.model_scoped_only(native) or (
+            isinstance(data, dict) and executor_contract.model_scoped_only(data)
+        ):
             return "E_ACCOUNT_MODEL_UNAVAILABLE"
     if any(receipt.get(key) in (401, "401") for key in _AUTH_STATUS_KEYS):
         return "E_ACCOUNT_AUTH_REQUIRED"
@@ -113,10 +110,22 @@ def _special_outcome_code(receipt: dict) -> str | None:
     return None
 
 
+def reply_fields(reply, source: str, complete: bool, *, partial=None, stream_chars=None) -> dict:
+    """Build the common reply fields from the caller's native completion evidence."""
+    text = reply if isinstance(reply, str) else ""
+    return {
+        "reply": text,
+        "replySource": source if text else "none",
+        "replyComplete": bool(complete),
+        "partialReply": bool(text) and not complete if partial is None else bool(partial),
+        "streamChars": stream_chars if type(stream_chars) is int and stream_chars >= 0 else len(text),
+    }
+
+
 class ExecutorAdapter(Protocol):
     """Formal adapter contract satisfied by all registered executors."""
 
-    default_model: str
+    default_model: str | None
     default_account: str
     reply_only: bool
     native_accounts_only: bool
@@ -137,7 +146,7 @@ class Backend:
     run: Run
     discover: Discover
     required_paths: tuple[str, ...]
-    default_model: str
+    default_model: str | None
     permission_mode: str
     automatic_order: int | None = None
     default_account: str = "default"
@@ -163,9 +172,11 @@ class Backend:
     permission_options: tuple[tuple[str, str], ...] = ()
     display_name: str = ""
     aliases: tuple[str, ...] = ()
-    legacy_gui_route: str | None = None
     availability_probe: Callable[[], dict] | None = None
     reply_only: bool = False
+    account_unavailable_codes: tuple[str, ...] = ()
+    temp_dir_prefixes: tuple[str, ...] = ()
+    temp_log_prefixes: tuple[str, ...] = ()
 
     def panel_permissions(self) -> list[dict]:
         return [{"id": mode, "label": label} for mode, label in self.permission_options]
@@ -174,7 +185,11 @@ class Backend:
         """单轮回执 → 统一结局分类：结构化特例折叠成统一错误码后交统一契约裁定。"""
         code = _special_outcome_code(receipt)
         folded = {**receipt, "error_code": code} if code else receipt
-        return executor_contract.outcome_from_receipt(folded, has_side_effect=has_side_effect)
+        return executor_contract.outcome_from_receipt(
+            folded,
+            has_side_effect=has_side_effect,
+            extra_account_codes=self.account_unavailable_codes,
+        )
 
     def parse_model(self, model: str) -> tuple[str, str | None]:
         return self.model_selection(model) if self.model_selection else (model, None)

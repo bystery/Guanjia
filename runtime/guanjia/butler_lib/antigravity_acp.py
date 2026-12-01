@@ -12,9 +12,11 @@ from pathlib import Path
 
 from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NO_WINDOW,
                               native_path, redact, same_path)
+from .executor_contract import model_scoped_only
 from .dispatch_contract import (COMPLETED, NOT_SENT, QUOTA_EXHAUSTED, QUOTA_PROMPT_REPLY_WARNING,
                                 RATE_LIMITED, UNKNOWN,
                                 detect_quota_prompt_reply, normalize_model_id)
+from .backend_runtime import reply_fields
 from .runtime_config import data_dir as _data_dir
 from .session_gate import DEFAULT_GATE_TIMEOUT_S, acquire as _acquire_setup_slot
 from .storage import write_json
@@ -31,17 +33,6 @@ E_ACCOUNT_MODEL_UNAVAILABLE = "E_ACCOUNT_MODEL_UNAVAILABLE"
 LOGGER = logging.getLogger(__name__)
 
 # 单模型限额/该模型未开通只认上游错误结构体的显式标记，不读自由文本、无全局正则层。
-_MODEL_SCOPE_FLAGS = ("modelScopedLimit", "modelScoped", "perModelLimit")
-_MODEL_SCOPE_CODES = frozenset({"model_rate_limited", "model_quota_exceeded",
-                                "model_not_available", "e_model_not_allowed",
-                                "e_account_model_unavailable"})
-
-
-def _model_scoped_only(data: dict) -> bool:
-    return (any(data.get(key) is True for key in _MODEL_SCOPE_FLAGS)
-            or any(str(data.get(key) or "").casefold() in _MODEL_SCOPE_CODES
-                   for key in ("code", "providerCode", "providerBusinessCode", "reason")))
-
 
 class AcpError(RuntimeError):
     def __init__(self, message: str, data=None):
@@ -79,7 +70,7 @@ def quota_fields(data: dict, *, before_send: bool = False, native_active: bool =
         fields["retryAt"] = data["retryAt"]
   # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable），
   # 不再用全局正则文本层改写自由文本；上游给出的 retryAt 已在上方原样透传。
-    if _model_scoped_only(data):
+    if model_scoped_only(data):
         fields.update(error_code=E_ACCOUNT_MODEL_UNAVAILABLE, quotaKind="exhausted",
                       modelScopedLimit=True)
     return fields
@@ -249,13 +240,10 @@ def split_model(model: str) -> tuple[str, str | None]:
     return (base, level) if base and level in EFFORTS else (model, None)
 
 
-def _reply_contract(receipt: dict) -> dict:
-    """流式累计回复统一四字段；仅 completed 且正文非空算完整回复。"""
+def _with_stream_reply(receipt: dict) -> dict:
     reply = receipt.get("reply") or ""
-    complete = receipt.get("dispatchState") == COMPLETED and bool(reply.strip())
-    return {**receipt, "replyComplete": complete,
-            "replySource": "stream" if reply else "none",
-            "partialReply": bool(reply) and not complete, "streamChars": len(reply)}
+    complete = receipt["dispatchState"] == COMPLETED and bool(reply.strip())
+    return {**receipt, **reply_fields(reply, "stream", complete)}
 
 
 def _native_model(session: dict, requested: str, effort: str) -> str | None:
@@ -473,7 +461,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         if (run_dir / "cancel-request.json").is_file():
             receipt.update(dispatchState="cancelled", error_code="E_CANCELLED_BEFORE_SEND")
             state("cancelled")
-            return _reply_contract(receipt)
+            return _with_stream_reply(receipt)
         gate.release()
         gate = None
         receipt["dispatchState"] = "unknown"
@@ -530,4 +518,4 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             receipt["deliveryUncertainty"] = uncertainty
             receipt["warnings"] = [*(receipt.get("warnings") or []),
                                    QUOTA_PROMPT_REPLY_WARNING]
-    return _reply_contract(receipt)
+    return _with_stream_reply(receipt)

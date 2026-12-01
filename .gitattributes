@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+AGENTS.md export-ignore
+.qoder/ export-ignore
+.pytest_cache/ export-ignore
+runtime/node/ export-ignore
+runtime/python/ export-ignore

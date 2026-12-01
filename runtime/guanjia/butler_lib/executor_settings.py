@@ -1,6 +1,6 @@
 """Executor policy and account settings shared by both picker transports."""
-from . import accounts, catalog, executor_policy, recipes, session_access
-from .backends import get_backend
+from . import accounts, catalog, executor_policy, session_access
+from .backends import account_pool, get_backend
 from .tool_errors import ToolError
 
 
@@ -11,7 +11,7 @@ def configure(backend: str, args: dict, *, session_scope: str | None = None) -> 
     if adapter.reply_only and any(key in args for key in
                                   ("allowedModels", "rankedModels", "defaultModel", "modelOptions", "model")):
         raise ToolError("E_WEB_DEFAULT_ONLY", "网页版使用网页当前设置，不提供模型或思考档配置")
-    pool = recipes.account_pool(backend, include_disabled=True)
+    pool = account_pool(backend, include_disabled=True)
     changes = {key: args[key] for key in ("enabled", "allowedModels", "defaultModel", "access",
                                           "preferredAccount", "autoRotate")
                if key in args}
@@ -103,7 +103,11 @@ def configure(backend: str, args: dict, *, session_scope: str | None = None) -> 
             selection = catalog.read_selection()
     except (OSError, ValueError, TypeError) as exc:
         raise ToolError("E_BAD_EXECUTOR_SETTINGS", str(exc)) from exc
-    model = adapter.default_model if adapter.reply_only else target or row.get("defaultModel") or adapter.default_model
+    if adapter.reply_only:
+        model = adapter.default_model
+    else:
+        models = catalog.dispatch_models(backend, row, cache_only=True)
+        model = target or next(iter(models), None)
     quota_account = args.get("quotaAccount")
     probe = None
     if quota_account is not None:
