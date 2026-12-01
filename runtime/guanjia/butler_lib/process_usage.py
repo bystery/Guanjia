@@ -104,6 +104,8 @@ if os.name == "nt":
     _kernel32.ReadProcessMemory.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    _kernel32.GetProcessTimes.restype = wintypes.BOOL
     _kernel32.IsWow64Process.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
     _kernel32.IsWow64Process.restype = wintypes.BOOL
     _ntdll.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
@@ -241,35 +243,73 @@ def _snapshot(pid: int, name: str) -> dict | None:
         _kernel32.CloseHandle(handle)
 
 
-def scan_processes() -> list[dict] | None:
-    """当前进程表快照；进程表本身不可用返回 None（调用方按无法判定保留）。
-
-    每条记录 {"pid", "name", "cmdline", "cwd", "env": {"HOME", "USERPROFILE"},
-    "unreadable"}；单个进程读不到只置空值，不影响其他条目。
-    """
-    if os.name != "nt" or ctypes.sizeof(ctypes.c_void_p) != 8:
-        return None  # 32 位解释器无法按 x64 偏移读取目标 PEB
+def _process_table() -> list[tuple[int, int, str]] | None:
     snapshot = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snapshot or snapshot == INVALID_HANDLE_VALUE:
         return None
-    records = []
+    entries = []
     try:
         entry = _PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
         if not _kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
             return None
         while True:
-            pid = int(entry.th32ProcessID)
-            if pid > 4:
-                record = _snapshot(pid, str(entry.szExeFile))
-                if record is not None:
-                    records.append(record)
-            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            entries.append((int(entry.th32ProcessID), int(entry.th32ParentProcessID), str(entry.szExeFile)))
             if not _kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
-                break
+                return entries
     finally:
         _kernel32.CloseHandle(snapshot)
-    return records
+
+
+def scan_processes() -> list[dict] | None:
+    """Read command and profile evidence for the current process table."""
+    if os.name != "nt" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None  # 32 位解释器无法按 x64 偏移读取目标 PEB
+    entries = _process_table()
+    if entries is None:
+        return None
+    return [record for pid, _, name in entries if pid > 4
+            and (record := _snapshot(pid, name)) is not None]
+
+
+def runner_tree_cpu_times(root_pid: int) -> dict[tuple[int, int], float] | None:
+    """Read CPU seconds by PID and creation FILETIME for a Windows runner tree."""
+    if os.name != "nt":
+        return None
+    entries = _process_table()
+    if entries is None or all(pid != root_pid for pid, _, _ in entries):
+        return None
+    children = {}
+    for pid, parent, _ in entries:
+        children.setdefault(parent, []).append(pid)
+    times = {}
+    visited = set()
+    todo = [root_pid]
+    while todo:
+        pid = todo.pop()
+        if pid in visited:
+            continue
+        visited.add(pid)
+        todo.extend(children.get(pid, ()))
+        handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            continue
+        try:
+            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if _kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                         ctypes.byref(kernel), ctypes.byref(user)):
+                identity = (pid, (created.dwHighDateTime << 32) | created.dwLowDateTime)
+                ticks = ((kernel.dwHighDateTime << 32) | kernel.dwLowDateTime)
+                ticks += ((user.dwHighDateTime << 32) | user.dwLowDateTime)
+                times[identity] = ticks / 10_000_000
+        finally:
+            _kernel32.CloseHandle(handle)
+    return times or None
+
+
+def runner_tree_cpu_time(root_pid: int) -> float | None:
+    times = runner_tree_cpu_times(root_pid)
+    return sum(times.values()) if times is not None else None
 
 
 def usage_snapshot() -> list[dict] | None:

@@ -11,8 +11,9 @@ import time
 import traceback
 from functools import partial
 from pathlib import Path
+from threading import Event, Thread
 
-from butler_lib import runtime_config, setup_probe
+from butler_lib import db, recovery, runs_gc, runtime_config, setup_probe
 from butler_lib.backends import REGISTRY
 from butler_lib.jsonrpc import response as _resp, serve
 from butler_lib.panel_assets import app_version, render_panel_html
@@ -275,14 +276,20 @@ _last_panel_check_at = 0.0
 
 def _ensure_fixed_panel() -> None:
     global _last_panel_check_at
-    current = _context.local_pickers.get(_context.connection_scope)
-    if current is None or getattr(current, "key", None) is not None:
+    if not _context.picker_start_lock.acquire(blocking=False):
         return
-    now = time.monotonic()
-    if now - _last_panel_check_at < _PANEL_FAILOVER_INTERVAL_S:
-        return
-    _last_panel_check_at = now
-    _start_fixed_panel()
+    try:
+        with _context.local_pickers_lock:
+            current = _context.local_pickers.get(_context.connection_scope)
+        if current is None or current.key is not None:
+            return
+        now = time.monotonic()
+        if now - _last_panel_check_at < _PANEL_FAILOVER_INTERVAL_S:
+            return
+        _last_panel_check_at = now
+        _start_fixed_panel()
+    finally:
+        _context.picker_start_lock.release()
 
 
 def _tools_call(params) -> dict:
@@ -306,8 +313,7 @@ def _tools_call(params) -> dict:
     except Exception as exc:
         traceback.print_exc(file=sys.stderr)
         payload = {"error": "E_TOOL_EXCEPTION", "detail": f"管家内部错误（{type(exc).__name__}），请重试一次。", "isError": True}
-    if not isinstance(payload, dict):
-        payload = {"payload": payload}
+    payload = dict(payload) if isinstance(payload, dict) else {"payload": payload}
     is_error = bool(payload.pop("isError", False))
     result = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": is_error}
     if name in ("guanjia_model_picker", "guanjia_picker_action"):
@@ -354,7 +360,8 @@ def _start_fixed_panel():
     except (OSError, RuntimeError) as exc:
         _log("配置面板未启动，MCP 工具仍可使用。可用 GUANJIA_PICKER_PORT 指定其他端口。", exc)
         return None
-    _context.local_pickers[_context.connection_scope] = picker
+    with _context.local_pickers_lock:
+        _context.local_pickers[_context.connection_scope] = picker
     _log(f"panel at {picker.url}{'（复用既有实例）' if reused else ''}")
     return picker.url
 
@@ -374,6 +381,16 @@ def panel_main() -> int:
     return 0
 
 
+def _maintain_runs(stop: Event) -> None:
+    while not stop.is_set():
+        root = _context.runs_root()
+        recovery.settle_runs(root)
+        recovery.reconcile_uncertain_web_runs(root)
+        runs_gc.maybe_auto_collect(root)
+        if stop.wait(10):
+            return
+
+
 def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
@@ -383,18 +400,29 @@ def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
         _context.runner_command = (*command, "--dispatch-worker")
         _context.workflow_runner_command = (*command, "--workflow-worker")
     _log(f"started base={BASE_DIR} runs={_context.runs_root()} pid={os.getpid()}")
+    stop_maintenance = Event()
+    maintenance = None
     try:
+        with db.connect():
+            pass
         try:
             setup_probe.run(apply=True)
         except OSError as exc:
             _log("installation probe:", type(exc).__name__)
         if start_panel:
             _start_fixed_panel()
+        maintenance = Thread(target=_maintain_runs, args=(stop_maintenance,), name="guanjia-recovery", daemon=True)
+        maintenance.start()
         return serve(_handle, _log)
     finally:
-        for picker in _context.local_pickers.values():
+        stop_maintenance.set()
+        if maintenance is not None:
+            maintenance.join()
+        with _context.local_pickers_lock:
+            pickers = tuple(_context.local_pickers.values())
+            _context.local_pickers.clear()
+        for picker in pickers:
             picker.close()
-        _context.local_pickers.clear()
 
 
 def cli_main() -> int:

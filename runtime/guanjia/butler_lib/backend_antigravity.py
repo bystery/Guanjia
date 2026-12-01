@@ -10,8 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import antigravity_acp, antigravity_network, antigravity_profile, antigravity_quota
-from .dispatch_contract import (NOT_SENT, QUOTA_PROMPT_REPLY_WARNING, DispatchReceipt,
-                                ExecutionProfile, detect_quota_prompt_reply,
+from .dispatch_contract import (NOT_SENT, DispatchReceipt,
+                                ExecutionProfile,
                                 derive_facts, merge_config_facts, model_config_fact,
                                 normalize_model_id, not_sent_refusal)
 from .backend_runtime import (Backend, ModelDiscovery, NO_WINDOW,
@@ -139,18 +139,6 @@ def dispatch_antigravity_cli(prompt: str, cwd: Path, run_dir: Path, model: str,
   # 状态码只能说明额度。只有原生回执另外明确拒绝接受请求，才可改派。
     if not accepted:
         result.update(antigravity_acp.quota_fields({**response, "status": status}))
-    else:
-  # 配额假完成检出（与 backend_browser._receipt 的 completed 分支同构）：
-  # 退出码 0 且原生 status=SUCCESS 即 completed，送达是事实——accepted 不改、
-  # 不新增 dispatchState；仅当回复是配额/订阅罐头提示时，标注 deliveryUncertain
-  # + deliveryUncertainty 并在 warnings 追加中文指引，交主控核对 reply 全文后
-  # 处置，不当成功验收。非 accepted 回执零额外开销（不进此分支）。
-        uncertainty = detect_quota_prompt_reply(result["reply"])
-        if uncertainty is not None:
-            result["deliveryUncertain"] = True
-            result["deliveryUncertainty"] = uncertainty
-            result["warnings"] = [*(result.get("warnings") or []),
-                                  QUOTA_PROMPT_REPLY_WARNING]
     result.update(write_io_logs(log_base, out, err))
     readback = response.get("model") or response.get("modelId")
     if isinstance(readback, str) and readback.strip():

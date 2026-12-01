@@ -10,14 +10,15 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 
 from butler_lib.fs_safety import read_json_dict
 
-from butler_lib import runtime_config, session_access
+from butler_lib import runs_store, runtime_config, session_access
 from butler_lib.backends import backend_name
 from butler_lib.login_broker import LoginBroker
 from butler_lib.path_security import realpath as _realpath, within as _within
-from butler_lib.storage import STATE_FILENAME, read_journal
+from butler_lib.storage import STATE_FILENAME
 from butler_lib.tool_errors import ToolError as _ToolError
 
 RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -36,6 +37,8 @@ class McpContext:
     workflow_runner_command: tuple[str, ...] = (sys.executable, "-m", "butler_lib.workflow_runner")
     connection_scope: str = field(default_factory=lambda: "connection:" + uuid.uuid4().hex)
     local_pickers: dict = field(default_factory=dict)
+    local_pickers_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    picker_start_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     login_jobs: LoginBroker = field(init=False)
 
     def __post_init__(self) -> None:
@@ -51,8 +54,9 @@ class McpContext:
             if not isinstance(owner, str) or not owner.strip() or len(owner) > 200:
                 raise _ToolError("E_BAD_MANAGED_OWNER", "ownerSessionId 必须是 1–200 字符的非空字符串")
             return "owner:" + owner
-        if picker or self.connection_scope in self.local_pickers:
-            return self.connection_scope
+        with self.local_pickers_lock:
+            if picker or self.connection_scope in self.local_pickers:
+                return self.connection_scope
         return None
 
     def run_visible(self, root: Path, run_id: str, scope: str | None) -> bool:
@@ -166,87 +170,37 @@ def _bad_run_id(run_id: str, **extra) -> dict:
 def _run_order(root: Path, run_id: str) -> dict | None:
     if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
         return None
-    directory = root / run_id
-    if directory.resolve() != root.resolve() / run_id:
-        return None
-    path = directory / "order.json"
-    if path.is_symlink():
-        return None
-    try:
-        order = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError):
-        return None
-    if not isinstance(order, dict) or order.get("runId", run_id) != run_id:
-        return None
-    return order
+    row = runs_store.get(run_id)
+    return runs_store.order_of(row) if row is not None else None
 
 
-def _recent_runs_brief(root: Path, *, limit: int = 5) -> list | None:
-    try:
-        tail = read_journal(Path(root))[-10:]
-    except Exception:
-        return None
-    out = []
-    for entry in reversed(tail):
-        run_id = entry.get("runId")
-        if not isinstance(run_id, str) or not run_id:
-            continue
-        brief = {"runId": run_id}
-        if isinstance(entry.get("goalSummary"), str) and entry["goalSummary"].strip():
-            brief["goalSummary"] = entry["goalSummary"]
-        if isinstance(entry.get("recorded_at"), str) and entry["recorded_at"].strip():
-            brief["recordedAt"] = entry["recorded_at"]
-        out.append(brief)
-        if len(out) == limit:
-            break
-    return out or None
+def _recent_runs_brief(root: Path, *, limit: int = 5) -> list:
+    from butler_lib.orders import goal_summary
+
+    return [{"runId": row["run_id"], "goalSummary": goal_summary(row["goal"])}
+            for row in runs_store.list_runs(limit=limit)]
 
 
 def resolve_run_id(root: Path, raw) -> tuple[str | None, dict | None, dict | None]:
     text = raw.strip() if isinstance(raw, str) else ""
     if not text or not RUN_ID_RE.fullmatch(text):
         return None, None, _bad_run_id(text or str(raw))
-    try:
-        if (Path(root) / text).is_dir() and (Path(root) / text).resolve() == Path(root).resolve() / text:
-            return text, (_run_order(root, text) or {}), None
-    except OSError:
-        pass
-    try:
-        base = Path(root).resolve()
-        names = sorted(
-            child.name
-            for child in Path(root).iterdir()
-            if child.name.startswith(text)
-            and RUN_ID_RE.fullmatch(child.name)
-            and child.is_dir()
-            and child.resolve() == base / child.name
-        )
-    except OSError:
-        names = []
-    if not names:
-        error = {
-            "runId": text,
-            "error": "E_RUN_NOT_FOUND",
-            "detail": "找不到该 runId 对应的管家轮次：请核对是否原样取自派工回执（支持唯一前缀）",
-            "isError": True,
-        }
-        recent = _recent_runs_brief(root)
-        if recent is not None:
-            error["recentRuns"] = recent
-            error["detail"] += "；请从下方 recentRuns 或派工回执原样复制"
-        return None, None, error
-    if len(names) > 1:
-        return None, None, {
-            "runId": text,
-            "error": "E_RUN_ID_AMBIGUOUS",
-            "detail": "runId 前缀同时匹配多个管家轮次：请改用完整 runId",
-            "candidates": names[:10],
-            "isError": True,
-        }
-    resolved = names[0]
-    return resolved, (_run_order(root, resolved) or {}), None
+    order = _run_order(root, text)
+    if order is not None:
+        return text, order, None
+    rows = runs_store.prefix(text)
+    if len(rows) == 1:
+        return rows[0]["run_id"], runs_store.order_of(rows[0]), None
+    if len(rows) > 1:
+        return None, None, {"runId": text, "error": "E_RUN_ID_AMBIGUOUS", "isError": True,
+                            "detail": "runId 前缀同时匹配多个管家轮次：请改用完整 runId",
+                            "candidates": [row["run_id"] for row in rows[:10]]}
+    error = {"runId": text, "error": "E_RUN_NOT_FOUND", "isError": True,
+             "detail": "找不到该 runId 对应的管家轮次：请核对是否原样取自派工回执（支持唯一前缀）"}
+    recent = _recent_runs_brief(root)
+    if recent:
+        error["recentRuns"] = recent
+    return None, None, error
 
 
 def owner_mismatch(order: dict, args: dict) -> dict | None:

@@ -52,6 +52,44 @@ export function observeQoder(file) {
   };
 }
 
+function errorFields(result) {
+  const sources = [result], fields = {}, codes = new Set();
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    for (const key of ['error_code', 'code', 'subCode']) {
+      if (['string', 'number'].includes(typeof source[key])) codes.add(String(source[key]));
+    }
+    for (const key of ['isQueued', 'serviceAvailable', 'queueCount', 'queueType',
+      'waitTime', 'retryAfterSeconds', 'retryAt', 'nextResetAt', 'resetsAt']) {
+      if (fields[key] === undefined && source[key] != null) fields[key] = source[key];
+    }
+    for (let value of [source.error, source.data, source.message, ...(Array.isArray(source.errors) ? source.errors : [])]) {
+      if (typeof value === 'string' && value.trim().startsWith('{')) {
+        try { value = JSON.parse(value); } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          continue; // Free text is not structured provider evidence.
+        }
+      }
+      if (value && typeof value === 'object') sources.push(value);
+    }
+  }
+  for (const [matches, code, error, evidence] of [
+    [fields.serviceAvailable === false && fields.queueCount === 0,
+      'E_BACKEND_TRANSIENT', 'Qoder 当前拒绝服务，排队人数为零', {}],
+    [fields.isQueued === true || codes.has('10605'),
+      'E_BACKEND_QUEUED', 'Qoder 请求等待上游排队', {}],
+    [codes.has('105'), 'E_ACCOUNT_AUTH_REQUIRED', 'Qoder 凭据已失效（105）', {}],
+    [codes.has('118'), 118, 'Qoder 额度门拒绝（118）', { quotaObserved: true }],
+    [codes.has('429') || codes.has('430') || codes.has('80411-100403')
+      || (codes.has('80411') && codes.has('100403')),
+      'E_RATE_LIMITED', 'Qoder 上游限流', { quotaObserved: true, quotaKind: 'rate_limit' }],
+    [codes.has('10404'), 'E_ACCOUNT_MODEL_UNAVAILABLE', 'Qoder 拒绝所选模型（10404）', {}],
+  ]) {
+    if (matches) return { ...fields, ...evidence, error_code: code, error, providerCode: [...codes].join('/') };
+  }
+  return {};
+}
+
 export function qoderReceipt(adapter) {
   const init = adapter.nativeInit;
   const result = adapter.nativeResult;
@@ -64,7 +102,7 @@ export function qoderReceipt(adapter) {
   const fields = {
     nativeInit: init ? Object.fromEntries(['cwd', 'model', 'session_id', 'permissionMode']
       .map(key => [key, init[key]])) : null,
-    effectiveConfig: { modelId: init?.model || null, permissionMode: init?.permissionMode || null,
+    effectiveConfig: { modelId: adapter.effectiveModel || init?.model || null, permissionMode: init?.permissionMode || null,
       reasoningRequested: adapter.effortLevel || 'product_default',
       reasoningInjected: adapter.effortLevel || null,
       contextWindowRequested: adapter.contextWindow || null,
@@ -75,34 +113,9 @@ export function qoderReceipt(adapter) {
     partialReply: !complete && !!streamText,
     streamChars: typeof streamText === 'string' ? streamText.length : 0,
   };
-  // 原生 result 的结构化错误码 → 统一契约错误码（只认字段，不猜自由文本）：
-  // 118=额度门；429=限流；10404=模型路由拒绝（模型不存在/不可用，见 SDK core
-  // 路由层注释）。映射后上层才能按 rate_limited / model_unavailable 流转。
-  const gate = result?.error_code;
-  const gateKind = (gate === 118 || gate === '118') ? 'quota'
-    : (gate === 429 || gate === '429') ? 'rate_limited'
-    : (gate === 10404 || gate === '10404') ? 'model_unavailable' : null;
-  if (gateKind) {
-    const unsent = !adapter.hasGeneratedOutput && !adapter.hasToolUse;
-    fields.accepted = false;
-    if (gateKind === 'quota') {
-      fields.error_code = 118;
-      fields.error = '原生额度门拒绝';
-      fields.quotaObserved = true;
-    } else if (gateKind === 'rate_limited') {
-      fields.error_code = 'E_RATE_LIMITED';
-      fields.error = '原生限流拒绝（429）';
-      fields.quotaObserved = true;
-      fields.quotaKind = 'rate_limit';
-    } else {
-      fields.error_code = 'E_ACCOUNT_MODEL_UNAVAILABLE';
-      fields.error = '原生模型路由拒绝（10404：模型不存在或不可用）';
-    }
-    if (unsent) {
-      fields.requestAccepted = false;
-      fields.dispatchState = 'not_sent';
-    }
-    else fields.dispatchState = 'unknown';
-  }
-  return fields;
+  const failure = errorFields(result);
+  if (!failure.error_code) return fields;
+  const unsent = !adapter.hasGeneratedOutput && !adapter.hasToolUse;
+  return { ...fields, ...failure, accepted: false,
+    ...(unsent ? { requestAccepted: false, dispatchState: 'not_sent' } : { dispatchState: 'unknown' }) };
 }

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .fs_safety import read_json_dict
 
-from . import managed_cli
+from . import managed_cli, runs_store
 from .backend_runtime import (DRIVERS_DIR, NODE, NO_WINDOW, driver_result_receipt,
                               parse_driver_output, redact, same_path, timeout_receipt)
 from .storage import read_native_reply, write_json
@@ -55,12 +55,12 @@ def auth_fingerprint(auth_dir: str, product: str) -> str:
 
 
 def _previous_context(runs_root: Path, profile: dict, cwd: Path) -> tuple[dict | None, str | None]:
-    """会话文件定位 + 身份核验：native session 三重校验（链上回执 + 同项目 + 本机 I/O 证据）。"""
+    """会话文件定位 + 身份核验：native session 三重校验（SQLite 链上回执 + 同项目 + 本机 I/O 证据）。"""
     prev_id = profile.get("managedPreviousRunId")
     if not isinstance(prev_id, str) or not _RUN_ID.fullmatch(prev_id):
         return None, "E_MANAGED_RUN_NOT_FOUND"
     prev_dir = runs_root / prev_id
-    chain = read_json_dict(prev_dir / "chain-result.json")
+    chain = runs_store.result_of(runs_store.get(prev_id)) or {}
     receipt = chain.get("receipt") or {}
     if receipt.get("dispatchState") == "not_sent":
         try:
@@ -69,7 +69,7 @@ def _previous_context(runs_root: Path, profile: dict, cwd: Path) -> tuple[dict |
         except ValueError:
             return None, "E_MANAGED_IDENTITY_UNVERIFIED"
         prev_dir = runs_root / confirmed_id
-        chain = read_json_dict(prev_dir / "chain-result.json")
+        chain = runs_store.result_of(runs_store.get(confirmed_id)) or {}
     native = profile.get("nativeSessionId")
     if chain.get("native_session_id") != native:
         return None, "E_MANAGED_IDENTITY_UNVERIFIED"

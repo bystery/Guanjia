@@ -4,19 +4,23 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import re
 import subprocess
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NO_WINDOW,
                               native_path, redact, same_path)
 from .executor_contract import model_scoped_only
 from .dispatch_contract import (COMPLETED, NOT_SENT, QUOTA_EXHAUSTED, QUOTA_PROMPT_REPLY_WARNING,
                                 RATE_LIMITED, UNKNOWN,
-                                detect_quota_prompt_reply, normalize_model_id)
+                                normalize_model_id)
 from .backend_runtime import reply_fields
+from .process_identity import end_process
 from .runtime_config import data_dir as _data_dir
 from .session_gate import DEFAULT_GATE_TIMEOUT_S, acquire as _acquire_setup_slot
 from .storage import write_json
@@ -53,26 +57,77 @@ def _auth_refused(exc: AcpError) -> bool:
     return "authentication" in text or "unauthorized" in text
 
 
+def _error_records(data: dict):
+    yield data
+    for name in ("error", "data", "details", "metadata"):
+        children = data.get(name)
+        for child in children if isinstance(children, list) else (children,):
+            if isinstance(child, dict):
+                yield from _error_records(child)
+
+
+def _delay_seconds(raw) -> float | None:
+    if type(raw) in (float, int):
+        return raw if 0 < raw < float("inf") else None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    unit_seconds = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
+    parts = re.findall(r"(\d+(?:\.\d+)?)(ms|[hms])", text)
+    if not parts or "".join(value + unit for value, unit in parts) != text:
+        return None
+    seconds = sum(float(value) * unit_seconds[unit] for value, unit in parts)
+    return seconds if 0 < seconds < float("inf") else None
+
+
+def account_restriction(data: dict) -> dict:
+    records = list(_error_records(data))
+    markers = {str(record.get(key) or "").casefold() for record in records
+               for key in ("reason", "code", "error_code", "status")}
+    if "validation_required" in markers or any(
+            key in record for record in records for key in ("validation_url", "validationUrl")):
+        fields = {"credentialStatus": "validation_required", "error_code": E_ACCOUNT_AUTH_REQUIRED,
+                  "error": "Antigravity 要求完成账号验证"}
+        for record in records:
+            url = record.get("validation_url") or record.get("validationUrl")
+            if isinstance(url, str):
+                parsed = urlsplit(url)
+                if parsed.scheme == "https" and parsed.hostname and not parsed.username:
+                    fields["validationUrl"] = url
+                    break
+        return fields
+    if markers & {"banned", "account_banned", "tos_violation", "account_disabled"}:
+        return {"credentialStatus": "banned", "error_code": E_ACCOUNT_AUTH_REQUIRED,
+                "error": "Antigravity 账号已被封禁"}
+    return {}
+
+
 def quota_fields(data: dict, *, before_send: bool = False, native_active: bool = False) -> dict:
-    status = data.get("status")
-    code = data.get("error_code", data.get("code"))
-    if status != "RESOURCE_EXHAUSTED" or code not in (429, "429"):
+    records = list(_error_records(data))
+    if not any(record.get("status") == "RESOURCE_EXHAUSTED"
+               and record.get("error_code", record.get("code")) in (429, "429") for record in records):
         return {}
     unsent = not native_active and (before_send or data.get("requestAccepted") is False)
-    rate_limited = data.get("reason") == "RATE_LIMIT_EXCEEDED"
-    fields = {"dispatchState": NOT_SENT if unsent else UNKNOWN,
+    rate_limited = any(record.get("reason") in ("RATE_LIMIT_EXCEEDED", "CONCURRENCY_LIMIT_EXCEEDED")
+                       for record in records)
+    fields = {"dispatchState": NOT_SENT if unsent else UNKNOWN, "httpStatus": 429,
               "error_code": RATE_LIMITED if rate_limited else QUOTA_EXHAUSTED,
-              "quotaObserved": True,
-              "quotaKind": "rate_limit" if rate_limited else "exhausted"}
-    if type(data.get("retryAfterSeconds")) in (int, float):
-        fields["retryAfterSeconds"] = data["retryAfterSeconds"]
-    if isinstance(data.get("retryAt"), str):
-        fields["retryAt"] = data["retryAt"]
-  # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable），
-  # 不再用全局正则文本层改写自由文本；上游给出的 retryAt 已在上方原样透传。
-    if model_scoped_only(data):
-        fields.update(error_code=E_ACCOUNT_MODEL_UNAVAILABLE, quotaKind="exhausted",
-                      modelScopedLimit=True)
+              "quotaObserved": True, "quotaKind": "rate_limit" if rate_limited else "exhausted"}
+    delays = []
+    for record in records:
+        for key in ("retryAt", "quotaResetTimeStamp", "nextResetAt", "resetsAt"):
+            value = record.get(key)
+            if type(value) in (str, int, float) and value:
+                fields.setdefault("retryAt" if key == "quotaResetTimeStamp" else key, value)
+        for key in ("retryAfterSeconds", "quotaResetDelay", "retryDelay"):
+            if (delay := _delay_seconds(record.get(key))) is not None:
+                delays.append(delay)
+    if delays:
+        fields["retryAfterSeconds"] = max(delays)
+    if any(model_scoped_only(record) for record in records):
+        fields["modelScopedLimit"] = True
+        if not rate_limited:
+            fields["error_code"] = E_ACCOUNT_MODEL_UNAVAILABLE
     return fields
 
 
@@ -80,7 +135,7 @@ class Acp:
     def __init__(self, command: list, cwd: Path, env: dict):
         self.child = subprocess.Popen(
             command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
             creationflags=NO_WINDOW,
         )
         self.pending = queue.Queue()
@@ -88,8 +143,23 @@ class Acp:
         # accept-edits 档被自动拒绝的权限请求留痕：end_turn 空回复的根因证据，
         # 没有它"命令被拒后 CLI 静默收轮"会被误诊成回复提取失败。
         self.denied_permissions: list = []
+        self._stderr_lines: deque[str] = deque(maxlen=64)
         self.reader = threading.Thread(target=self._read, daemon=True)
+        self.stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
         self.reader.start()
+        self.stderr_reader.start()
+
+    def _read_stderr(self):
+        if self.child.stderr is None:
+            return
+        try:
+            for line in self.child.stderr:
+                self._stderr_lines.append(redact(line.rstrip("\r\n")))
+        except (OSError, ValueError):
+            pass
+
+    def stderr_tail(self) -> str:
+        return "\n".join(self._stderr_lines).strip()
 
     def _read(self):
         try:
@@ -133,7 +203,8 @@ class Acp:
             except queue.Empty:
                 continue
             if msg is None:
-                raise AcpError("ACP 连接已断开")
+                tail = self.stderr_tail()
+                raise AcpError(f"ACP 连接已断开（stderr={tail[-300:]}）" if tail else "ACP 连接已断开")
             if "method" in msg:
                 if "id" in msg:
                     if msg["method"] == "session/request_permission":
@@ -173,16 +244,24 @@ class Acp:
 
     def close(self):
         try:
-            self.child.stdin.close()
-        except OSError:
+            if self.child.stdin is not None:
+                self.child.stdin.close()
+        except (OSError, ValueError):
             pass
         try:
             self.child.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            self.child.kill()  # Only the ACP process this runner spawned.
-            self.child.wait()
+            end_process(self.child)
+        except OSError:
+            pass
         self.reader.join(timeout=1)
-        self.child.stdout.close()
+        self.stderr_reader.join(timeout=1)
+        for pipe in (self.child.stdout, self.child.stderr):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except (OSError, ValueError):
+                pass
 
 
 def _project_path(client: Acp, native: str, cwd: Path) -> str | None:
@@ -436,15 +515,23 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         state(receipt["dispatchState"])
 
     try:
-        # 仅对会话建立握手做 2 槽并发限制；将 TimeoutError 转为 AcpWaitTimeout 以便归入 setup 超时
+        # 会话建立闸非阻塞试探：若 2 个握手槽全忙，立即返回 E_BACKEND_QUEUED
+        # 由上层队列释放 active_slots 后重排，避免占着并发槽位干等。
         try:
-            # 闸锁放 data_dir()/locks 而非 runs_root，避免干扰 runs 目录扫描
             gate = _acquire_setup_slot(
                 Path(_data_dir()) / "locks",
                 timeout_s=DEFAULT_GATE_TIMEOUT_S)
         except TimeoutError as exc:
-            raise AcpWaitTimeout("会话建立并发闸等待超时（槽位全忙）：%s" % exc,
-                                 method="session-gate") from exc
+            receipt.update(
+                accepted=False,
+                dispatchState=NOT_SENT,
+                error_code="E_BACKEND_QUEUED",
+                isQueued=True,
+                retryAfterSeconds=2,
+                error="Antigravity 会话建立并发槽位已满，释放槽位等待重排",
+            )
+            state(NOT_SENT)
+            return _with_stream_reply(receipt)
         client = Acp(command, cwd, env)
         client.permission_access = profile.get("access")
         args, model, mode, verified_effort, effective = _prepare_native_session()
@@ -460,6 +547,8 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         _archive_native_turn(result, args, model, mode, verified_effort, effective)
     except (AcpError, OSError, ValueError) as exc:
         receipt.update(error=redact(str(exc)), reply=redact("".join(chunks)))
+        if client and (tail := client.stderr_tail()):
+            receipt["stderrTail"] = tail[-600:]
         if isinstance(exc, AcpWaitTimeout):
             phase = getattr(exc, "method", None)
             if phase:
@@ -474,7 +563,10 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         elif isinstance(exc, AcpError) and not sent_cancel:
             receipt.update(quota_fields(exc.data, before_send=receipt["dispatchState"] == NOT_SENT,
                                         native_active=native_active))
-            if receipt["dispatchState"] == NOT_SENT and _auth_refused(exc):
+            restriction = account_restriction(exc.data)
+            if restriction:
+                receipt.update(restriction)
+            elif receipt["dispatchState"] == NOT_SENT and _auth_refused(exc):
                 receipt["error_code"] = E_ACCOUNT_AUTH_REQUIRED
         if sent_cancel and receipt["dispatchState"] == UNKNOWN:
             receipt.setdefault("error_code", "E_NATIVE_CANCEL_UNCONFIRMED")
@@ -489,12 +581,4 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                 client.close()
     if sent_cancel:
         receipt.update(cancelForwarded=True, cancelReason=cancel_reason)
-    # 若 completed 回复疑似配额/订阅罐头提示，仅追加 deliveryUncertain 与警告，不改终态
-    if receipt.get("dispatchState") == COMPLETED:
-        uncertainty = detect_quota_prompt_reply(receipt.get("reply"))
-        if uncertainty is not None:
-            receipt["deliveryUncertain"] = True
-            receipt["deliveryUncertainty"] = uncertainty
-            receipt["warnings"] = [*(receipt.get("warnings") or []),
-                                   QUOTA_PROMPT_REPLY_WARNING]
     return _with_stream_reply(receipt)

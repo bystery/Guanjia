@@ -237,7 +237,7 @@ def snapshot(
                     continue
                 row["selectable"] = any(offer.get("selectable") is True for offer in row["offers"])
             _model_capabilities(adapter, row)
-        if cached.get("verifiedFingerprint") != fingerprint:
+        if cached.get("verifiedFingerprint") != fingerprint and not cached.get("refreshFailed"):
             row["selectable"] = False
         models.append(row)
     return {
@@ -269,6 +269,12 @@ def dispatch_models(
     if adapter.reply_only:
         return (adapter.default_model,)
     directory = snapshot(backend, cache_only=cache_only, fresh_required=not cache_only)
+    selected = read_selection()
+    selected_model = (
+        selected.get("model", "").casefold()
+        if selected.get("backend") == backend and isinstance(selected.get("model"), str)
+        else None
+    )
     candidates = []
     for row in directory["models"]:
         if row.get("selectable") is not True:
@@ -278,10 +284,12 @@ def dispatch_models(
             if offer.get("selectable") is True and (account is None or offer.get("account") == account)
         ]
         if offers or (account is None and not row.get("offers")):
-            candidates.append((any(offer.get("isDefault") is True for offer in offers), row["id"]))
+            is_selected = selected_model is not None and row["id"].casefold() == selected_model
+            is_default = any(offer.get("isDefault") is True for offer in offers)
+            candidates.append((is_selected, is_default, row["id"]))
     if candidates:
-        candidates.sort(key=lambda candidate: not candidate[0])
-        return tuple(model for _, model in candidates)
+        candidates.sort(key=lambda candidate: (not candidate[0], not candidate[1]))
+        return tuple(model for _, _, model in candidates)
     return (adapter.default_model,) if adapter.default_model else ()
 
 

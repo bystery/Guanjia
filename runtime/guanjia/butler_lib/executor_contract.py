@@ -1,13 +1,10 @@
-"""统一执行结局数据契约：后端回执归一为五类 TurnOutcome（只分类，不改写回执）。
-ok=执行成功完成；model_unavailable=模型额度耗尽/不可用（硬失败）。
-rate_limited=429 限流，可带 retry_after_s 短喘息；account_unavailable=账号鉴权失效或不可用。
-task_failed=其余普通失败/取消/超时/路径错误。
-"""
+"""将原生回执归一为七类执行结局，保留上游恢复时间和原始证据。"""
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .dispatch_contract import (
     COMPLETED,
@@ -23,6 +20,8 @@ CATEGORY_MODEL_UNAVAILABLE = "model_unavailable"
 CATEGORY_RATE_LIMITED = "rate_limited"
 CATEGORY_ACCOUNT_UNAVAILABLE = "account_unavailable"
 CATEGORY_TASK_FAILED = "task_failed"
+CATEGORY_QUEUED = "queued"
+CATEGORY_TRANSIENT = "transient"
 
 _MODEL_SCOPE_FLAGS = ("modelScopedLimit", "modelScoped", "perModelLimit")
 _MODEL_SCOPE_CODES = frozenset({
@@ -45,6 +44,8 @@ ALL_CATEGORIES = frozenset({
     CATEGORY_RATE_LIMITED,
     CATEGORY_ACCOUNT_UNAVAILABLE,
     CATEGORY_TASK_FAILED,
+    CATEGORY_QUEUED,
+    CATEGORY_TRANSIENT,
 })
 
 # 明确判为"模型不可用"的原生错误码（额度/模型级拒绝，硬失败）。
@@ -63,7 +64,7 @@ _ACCOUNT_UNAVAILABLE_CODES = frozenset({
 })
 
 # 回执中明确的 429 限流标记值（HTTP 态码/错误码字面量）。
-_429_VALUES = frozenset({429, "429", "HTTP 429"})
+_429_VALUES = (429, "429", "HTTP 429")
 _429_STATUS_KEYS = ("httpStatus", "statusCode", "httpStatusCode", "status")
 _429_FLAG_KEYS = ("rateLimited", "isRateLimited", "rate_limited")
 # retry_after_s 提取顺序（首个可转 float 且 >0 者胜出）。retryAfterSeconds 是
@@ -84,14 +85,16 @@ class TurnOutcome:
     retry_after_s: float | None = None
     has_side_effect: bool = False
     reason: str = ""
+    reset_at: float | None = None
 
     def __post_init__(self) -> None:
         if self.category not in ALL_CATEGORIES:
             raise ValueError(f"unknown category: {self.category!r}")
-        value = self.retry_after_s
-        if value is not None and (isinstance(value, bool)
-                                  or not isinstance(value, (int, float)) or value <= 0):
-            raise ValueError(f"retry_after_s must be None or a positive number, got {value!r}")
+        for name in ("retry_after_s", "reset_at"):
+            value = getattr(self, name)
+            if value is not None and (type(value) not in (int, float)
+                                      or not math.isfinite(value) or value <= 0):
+                raise ValueError(f"{name} must be None or a finite positive number, got {value!r}")
 
 
 def _has_429_marker(receipt: dict) -> bool:
@@ -105,27 +108,48 @@ def _has_429_marker(receipt: dict) -> bool:
     return any(receipt.get(key) is True for key in _429_FLAG_KEYS)
 
 
-def _retry_after_seconds(receipt: dict) -> float | None:
-    """按约定顺序取首个可转 float 且 >0 的重试秒数；无秒数字段时回落解析
-    ISO 时间戳 retryAt（真实后端只透出 retryAt 时的唯一可用退避证据）。"""
-    for key in _RETRY_AFTER_KEYS:
-        if key not in receipt:
-            continue
-        try:
-            value = float(receipt[key])
-        except (TypeError, ValueError):
-            continue
-        if value > 0:
-            return value
-    retry_at = receipt.get("retryAt")
-    if not isinstance(retry_at, str) or not retry_at.strip():
+def _positive_number(raw) -> float | None:
+    if type(raw) not in (int, float, str):
         return None
     try:
-        moment = datetime.fromisoformat(retry_at.strip().replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None  # 与数值键同口径：不可解析的退避证据按缺失处理，不编造
-    remaining = moment - time.time()
-    return remaining if remaining > 0 else None
+        value = float(raw)
+    except (ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _retry_after_seconds(receipt: dict) -> float | None:
+    for key in (*_RETRY_AFTER_KEYS, "waitTime"):
+        if (value := _positive_number(receipt.get(key))) is not None:
+            return value
+    return None
+
+
+def valid_reset_epoch(value: float | None, now: float) -> bool:
+    return type(value) in (float, int) and now < value <= now + 366 * 86400
+
+
+def _reset_epoch(receipt: dict, now: float | None = None) -> float | None:
+    now = time.time() if now is None else now
+    for key in ("retryAt", "nextResetAt", "resetsAt"):
+        raw = receipt.get(key)
+        if raw is None or raw == "":
+            continue
+        moment = _positive_number(raw)
+        if moment is not None:
+            if moment > 1e12:
+                moment /= 1000
+        elif isinstance(raw, str):
+            try:
+                stamp = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                moment = (stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)).timestamp()
+            except (ValueError, OverflowError, OSError):
+                continue
+        if valid_reset_epoch(moment, now):
+            return moment
+    delay = _retry_after_seconds(receipt)
+    moment = now + delay if delay is not None else None
+    return moment if valid_reset_epoch(moment, now) else None
 
 
 def _reason(receipt: dict) -> str:
@@ -149,29 +173,48 @@ def outcome_from_receipt(
     """把派工回执分类成 TurnOutcome；只读分类，绝不改写或吞掉原回执。"""
     state = dispatch_state(receipt)
     code = receipt.get("error_code")
+    provider_codes = {str(receipt.get(key)) for key in
+                      ("error_code", "providerCode", "providerBusinessCode")}
+    reason = _reason(receipt)
+    rate_limited = code == RATE_LIMITED or _has_429_marker(receipt)
+    status = next((str(receipt[key]).removeprefix("HTTP ") for key in _429_STATUS_KEYS
+                   if key in receipt and str(receipt[key]).removeprefix("HTTP ").isdigit()), "")
+    transient = (code in ("E_BACKEND_TRANSIENT", "E_NATIVE_SESSION_CLOSED", "E_NETWORK_ERROR",
+                          "E_TRANSPORT_ERROR", "E_STREAM_INTERRUPTED")
+                 or (len(status) == 3 and status.startswith("5")))
+    now = time.time()
+    retry = _retry_after_seconds(receipt)
+    reset = _reset_epoch(receipt, now)
+    if retry is None and reset is not None:
+        retry = reset - now
 
-    # 1) 成功：无错误码、无 429 标记、未显式拒收，且终态 completed 或已接单。
-    if (not code and not _has_429_marker(receipt)
-            and receipt.get("accepted") is not False
-            and (state == COMPLETED or receipt.get("accepted") is True)):
-        return TurnOutcome(CATEGORY_OK, has_side_effect=has_side_effect, reason=_reason(receipt))
-
-    # 2) 模型不可用：模型/额度级硬拒绝码，或未发送且被 QuotaDenial 证实为额度拒绝。
-    if code in _MODEL_UNAVAILABLE_CODES or (
-            state == NOT_SENT and QuotaDenial.from_receipt(receipt)):
-        return TurnOutcome(CATEGORY_MODEL_UNAVAILABLE, has_side_effect=has_side_effect,
-                           reason=_reason(receipt))
-
-    # 3) 限流：E_RATE_LIMITED 码或明确 429 标记；提取可用重试秒数供短喘息。
-    if code == RATE_LIMITED or _has_429_marker(receipt):
-        return TurnOutcome(CATEGORY_RATE_LIMITED, retry_after_s=_retry_after_seconds(receipt),
-                           has_side_effect=has_side_effect, reason=_reason(receipt))
-
-    # 4) 账号不可用：鉴权失效/账号不可用。
-    if code in _ACCOUNT_UNAVAILABLE_CODES or (extra_account_codes and code in extra_account_codes):
-        return TurnOutcome(CATEGORY_ACCOUNT_UNAVAILABLE, has_side_effect=has_side_effect,
-                           reason=_reason(receipt))
-
-    # 5) 其余（普通失败/取消/超时/路径错误/E_CANCELLED_*）统一落 task_failed。
-    return TurnOutcome(CATEGORY_TASK_FAILED, has_side_effect=has_side_effect,
-                       reason=_reason(receipt))
+    if receipt.get("serviceAvailable") is False and receipt.get("queueCount") == 0:
+        category = CATEGORY_TRANSIENT
+    elif (receipt.get("isQueued") is True or "10605" in provider_codes
+          or code == "E_BACKEND_QUEUED"):
+        category = CATEGORY_QUEUED
+    elif rate_limited and any(marker in " ".join(
+            str(receipt.get(key) or "") for key in ("reason", "error", "detail", "providerCode")
+            ).casefold() for marker in ("concurrency", "并发")):
+        category = CATEGORY_RATE_LIMITED
+    elif (code in _MODEL_UNAVAILABLE_CODES
+          or (state == NOT_SENT and QuotaDenial.from_receipt(receipt))):
+        category = CATEGORY_MODEL_UNAVAILABLE
+    elif rate_limited:
+        category = CATEGORY_RATE_LIMITED
+    elif code in _ACCOUNT_UNAVAILABLE_CODES or code in extra_account_codes:
+        category = CATEGORY_ACCOUNT_UNAVAILABLE
+    elif transient:
+        category = CATEGORY_TRANSIENT
+    elif not code and receipt.get("accepted") is not False and (
+            state == COMPLETED or receipt.get("accepted") is True):
+        category = CATEGORY_OK
+    else:
+        category = CATEGORY_TASK_FAILED
+    return TurnOutcome(
+        category,
+        retry_after_s=retry if category in (CATEGORY_QUEUED, CATEGORY_RATE_LIMITED) else None,
+        has_side_effect=has_side_effect,
+        reason=reason,
+        reset_at=reset if category == CATEGORY_MODEL_UNAVAILABLE else None,
+    )

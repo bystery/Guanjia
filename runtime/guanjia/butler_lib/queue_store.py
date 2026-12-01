@@ -36,7 +36,8 @@ def fresh_account_row() -> dict:
         "skippedUntil": 0.0,
         "skipReason": "",
         "accountFailCount": 0,
-        "rateLimitStreak": 0,
+        "lastAccountFailAt": 0.0,
+        "transientFailCount": 0,
         "modelFailCount": {},
         "modelSkippedUntil": {},
         "lastLaunchAt": 0.0,
@@ -48,7 +49,6 @@ def normalize_state(astate: dict, now: float) -> dict:
     if 0 < skipped <= now:
         astate["skippedUntil"] = 0.0
         astate["accountFailCount"] = 0
-        astate["rateLimitStreak"] = 0
         astate["skipReason"] = ""
     busy = as_float(astate.get("busyUntil"))
     if 0 < busy <= now:
@@ -107,7 +107,8 @@ def account_state(conn, backend: str, account: str) -> dict:
         "skippedUntil": row["skipped_until"],
         "skipReason": row["skip_reason"],
         "accountFailCount": row["account_fail_count"],
-        "rateLimitStreak": row["rate_limit_streak"],
+        "lastAccountFailAt": row["last_account_fail_at"],
+        "transientFailCount": row["transient_fail_count"],
         "modelFailCount": json.loads(row["model_fail_count_json"]),
         "modelSkippedUntil": json.loads(row["model_skipped_until_json"]),
         "lastLaunchAt": row["last_launch_at"],
@@ -118,19 +119,21 @@ def save_account_state(conn, backend: str, account: str, state: dict) -> None:
     conn.execute(
         """INSERT INTO account_states (
                backend, account, busy_until, skipped_until, skip_reason, account_fail_count,
-               rate_limit_streak, model_fail_count_json, model_skipped_until_json, last_launch_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               last_account_fail_at, transient_fail_count,
+               model_fail_count_json, model_skipped_until_json, last_launch_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(backend, account) DO UPDATE SET
                busy_until = excluded.busy_until,
                skipped_until = excluded.skipped_until,
                skip_reason = excluded.skip_reason,
                account_fail_count = excluded.account_fail_count,
-               rate_limit_streak = excluded.rate_limit_streak,
+               last_account_fail_at = excluded.last_account_fail_at,
+               transient_fail_count = excluded.transient_fail_count,
                model_fail_count_json = excluded.model_fail_count_json,
                model_skipped_until_json = excluded.model_skipped_until_json,
                last_launch_at = excluded.last_launch_at""",
         (backend, account, state["busyUntil"], state["skippedUntil"], state["skipReason"],
-         state["accountFailCount"], state["rateLimitStreak"], json.dumps(state["modelFailCount"]),
+         state["accountFailCount"], state["lastAccountFailAt"], state["transientFailCount"], json.dumps(state["modelFailCount"]),
          json.dumps(state["modelSkippedUntil"]), state["lastLaunchAt"]),
     )
 
@@ -143,10 +146,20 @@ def reserve_launch(conn, backend: str, account: str, planned: float) -> None:
     )
 
 
+def workbuddy_session_failure_key(backend: str, account: str) -> str:
+    return f"workbuddy.session-failures.{backend}.{account}"
+
+
 def reset_account_state(conn, backend: str, account: str) -> None:
     conn.execute(
         "DELETE FROM main.account_states WHERE backend = ? AND account = ?", (backend, account)
     )
+    old_region = {"workbuddy": "cn", "workbuddy_ai": "global"}.get(backend)
+    if old_region:
+        conn.execute(
+            "DELETE FROM kv_settings WHERE key IN (?, ?)",
+            (workbuddy_session_failure_key(backend, account), workbuddy_session_failure_key(old_region, account)),
+        )
 
 
 def slot_counts(conn, *, excluding: str | None = None) -> dict:
@@ -196,11 +209,12 @@ def pending_entry(conn, run_id: str):
     ).fetchone()
 
 
-def pending_before(conn, entry):
+def pending_before(conn, entry, now):
     return conn.execute(
         """SELECT pinned_backend, pinned_account FROM pending_queue
-           WHERE (seq, created_at, rowid) < (?, ?, ?) ORDER BY seq, created_at, rowid""",
-        (entry["seq"], entry["created_at"], entry["rowid"]),
+           WHERE ready_at <= ? AND (seq, created_at, rowid) < (?, ?, ?)
+           ORDER BY seq, created_at, rowid""",
+        (now, entry["seq"], entry["created_at"], entry["rowid"]),
     ).fetchall()
 
 
@@ -215,12 +229,12 @@ def pending_entries(conn):
     return conn.execute("SELECT * FROM pending_queue ORDER BY seq, created_at, rowid").fetchall()
 
 
-def enqueue(conn, run_id, now, backend=None, account=None, *, pid=None, created=None) -> None:
+def enqueue(conn, run_id, now, backend=None, account=None, *, pid=None, created=None, ready_at=0.0) -> None:
     conn.execute(
         """INSERT INTO pending_queue (
-               run_id, seq, pinned_backend, pinned_account, runner_pid, runner_create_time, created_at
-           ) SELECT ?, coalesce(max(seq), 0) + 1, ?, ?, ?, ?, ? FROM pending_queue""",
-        (run_id, backend, account, pid, created, now),
+               run_id, seq, pinned_backend, pinned_account, runner_pid, runner_create_time, created_at, ready_at
+           ) SELECT ?, coalesce(max(seq), 0) + 1, ?, ?, ?, ?, ?, ? FROM pending_queue""",
+        (run_id, backend, account, pid, created, now, ready_at),
     )
 
 

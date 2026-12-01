@@ -16,10 +16,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-from .runtime_config import data_dir
+from .runtime_config import data_dir, runs_root
+from .runs_schema import DDL as _RUNS_DDL
 
 DB_FILENAME = "guanjia.db"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 7
 _BUSY_TIMEOUT_MS = 10_000
 
 _DDL = """
@@ -50,7 +51,8 @@ CREATE TABLE IF NOT EXISTS account_states (
     skipped_until            REAL NOT NULL DEFAULT 0.0,
     skip_reason              TEXT NOT NULL DEFAULT '',
     account_fail_count       INTEGER NOT NULL DEFAULT 0,
-    rate_limit_streak        INTEGER NOT NULL DEFAULT 0,
+    last_account_fail_at     REAL NOT NULL DEFAULT 0.0,
+    transient_fail_count     INTEGER NOT NULL DEFAULT 0,
     model_fail_count_json    TEXT NOT NULL DEFAULT '{}',
     model_skipped_until_json TEXT NOT NULL DEFAULT '{}',
     last_launch_at           REAL NOT NULL DEFAULT 0.0,
@@ -63,7 +65,7 @@ CREATE TABLE IF NOT EXISTS active_slots (
     account             TEXT NOT NULL,
     slot_index          INTEGER NOT NULL DEFAULT 0,
     runner_pid          INTEGER,
-    runner_create_time  REAL,
+    runner_create_time  INTEGER,
     acquired_at         REAL NOT NULL,
     planned_launch_at   REAL NOT NULL
 );
@@ -74,8 +76,9 @@ CREATE TABLE IF NOT EXISTS pending_queue (
     pinned_backend     TEXT,
     pinned_account     TEXT,
     runner_pid         INTEGER,
-    runner_create_time REAL,
-    created_at         REAL NOT NULL
+    runner_create_time INTEGER,
+    created_at         REAL NOT NULL,
+    ready_at           REAL NOT NULL DEFAULT 0.0
 );
 
 CREATE INDEX IF NOT EXISTS active_slots_by_account ON active_slots (backend, account);
@@ -197,13 +200,12 @@ def _migrate_queue_state(conn: sqlite3.Connection, base: Path, now: float) -> No
             conn.execute(
                 """INSERT OR IGNORE INTO account_states (
                        backend, account, busy_until, skipped_until, skip_reason,
-                       account_fail_count, rate_limit_streak,
-                       model_fail_count_json, model_skipped_until_json, last_launch_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       account_fail_count, model_fail_count_json, model_skipped_until_json, last_launch_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     backend, account, _as_float(row.get("busyUntil")),
                     _as_float(row.get("skippedUntil")), str(row.get("skipReason") or ""),
-                    _as_int(row.get("accountFailCount")), _as_int(row.get("rateLimitStreak")),
+                    _as_int(row.get("accountFailCount")),
                     json.dumps(m_fail_clean, ensure_ascii=False),
                     json.dumps(m_skip_clean, ensure_ascii=False),
                     _as_float(row.get("lastLaunchAt")),
@@ -408,6 +410,55 @@ def _normalize_cached_backends(conn: sqlite3.Connection) -> None:
             write_kv(conn, "queue.config", {**config, "scaffolds": normalized})
 
 
+def _upgrade_runner_create_time_columns(conn: sqlite3.Connection) -> None:
+    """Rebuild v1-v3 queue tables whose runner_create_time used REAL (loses 64-bit FILETIME bits)."""
+    for table, ddl, cols, index_ddl in (
+        (
+            "active_slots",
+            """CREATE TABLE active_slots_new (
+                   run_id              TEXT PRIMARY KEY,
+                   backend             TEXT NOT NULL,
+                   account             TEXT NOT NULL,
+                   slot_index          INTEGER NOT NULL DEFAULT 0,
+                   runner_pid          INTEGER,
+                   runner_create_time  INTEGER,
+                   acquired_at         REAL NOT NULL,
+                   planned_launch_at   REAL NOT NULL
+               )""",
+            ("run_id, backend, account, slot_index, runner_pid, "
+             "CAST(runner_create_time AS INTEGER), acquired_at, planned_launch_at"),
+            "CREATE INDEX IF NOT EXISTS active_slots_by_account ON active_slots (backend, account)",
+        ),
+        (
+            "pending_queue",
+            """CREATE TABLE pending_queue_new (
+                   run_id             TEXT PRIMARY KEY,
+                   seq                INTEGER NOT NULL,
+                   pinned_backend     TEXT,
+                   pinned_account     TEXT,
+                   runner_pid         INTEGER,
+                   runner_create_time INTEGER,
+                   created_at         REAL NOT NULL
+               )""",
+            ("run_id, seq, pinned_backend, pinned_account, runner_pid, "
+             "CAST(runner_create_time AS INTEGER), created_at"),
+            "CREATE INDEX IF NOT EXISTS pending_queue_by_sequence ON pending_queue (seq, created_at)",
+        ),
+    ):
+        col_types = {
+            row["name"]: str(row["type"] or "").upper()
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if col_types.get("runner_create_time") == "INTEGER":
+            continue
+        conn.execute(f"DROP TABLE IF EXISTS {table}_new")
+        conn.execute(ddl)
+        conn.execute(f"INSERT INTO {table}_new SELECT {cols} FROM {table}")
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+        conn.execute(index_ddl)
+
+
 def _enable_wal(conn: sqlite3.Connection) -> None:
     # Switching journal modes needs an exclusive lock. SQLite can return BUSY
     # immediately on that lock promotion, even with its busy timeout set.
@@ -432,7 +483,7 @@ def _initialize(conn: sqlite3.Connection, path: Path) -> None:
         raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
     _enable_wal(conn)
     try:
-        conn.executescript("BEGIN IMMEDIATE;\n" + _DDL)
+        conn.executescript("BEGIN IMMEDIATE;\n" + _DDL + _RUNS_DDL)
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
             raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
@@ -448,25 +499,44 @@ def _initialize(conn: sqlite3.Connection, path: Path) -> None:
                 conn.execute("INSERT INTO schema_meta (key, value) VALUES ('migrated_legacy', '1')")
             if version < 2:
                 _normalize_cached_backends(conn)
-            conn.execute(
-                """UPDATE executor_policies
-                   SET policy_json = json_remove(policy_json, '$.maxAccountInFlight')
-                   WHERE json_type(policy_json, '$.maxAccountInFlight') IS NOT NULL"""
-            )
-            for filename, key in (
-                ("last-gc.json", "gc.runs"),
-                ("session-gc-retry.json", "gc.session_retry"),
-                ("orphan-gc-retry.json", "gc.orphan_retry"),
+            if version < 4:
+                _upgrade_runner_create_time_columns(conn)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(account_states)")}
+            for name, declaration in (
+                ("last_account_fail_at", "REAL NOT NULL DEFAULT 0.0"),
+                ("transient_fail_count", "INTEGER NOT NULL DEFAULT 0"),
             ):
-                try:
-                    value = json.loads((path.parent / filename).read_text(encoding="utf-8-sig"))
-                except FileNotFoundError:
-                    continue
-                if not isinstance(value, dict):
-                    raise ValueError(f"{filename} 必须为 JSON 对象")
-                if key != "gc.runs" and not isinstance(value.get("entries"), list):
-                    raise ValueError(f"{filename} 的 entries 必须为数组")
-                write_kv(conn, key, value)
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE account_states ADD COLUMN {name} {declaration}")
+            for name in ("rate_limit_streak", "last_rate_limit_at"):
+                if name in columns:
+                    conn.execute(f"ALTER TABLE account_states DROP COLUMN {name}")
+            pending_columns = {row["name"] for row in conn.execute("PRAGMA table_info(pending_queue)")}
+            if "ready_at" not in pending_columns:
+                conn.execute("ALTER TABLE pending_queue ADD COLUMN ready_at REAL NOT NULL DEFAULT 0.0")
+            if version < 4:
+                conn.execute(
+                    """UPDATE executor_policies
+                       SET policy_json = json_remove(policy_json, '$.maxAccountInFlight')
+                       WHERE json_type(policy_json, '$.maxAccountInFlight') IS NOT NULL"""
+                )
+                for filename, key in (
+                    ("last-gc.json", "gc.runs"),
+                    ("session-gc-retry.json", "gc.session_retry"),
+                    ("orphan-gc-retry.json", "gc.orphan_retry"),
+                ):
+                    try:
+                        value = json.loads((path.parent / filename).read_text(encoding="utf-8-sig"))
+                    except FileNotFoundError:
+                        continue
+                    if not isinstance(value, dict):
+                        raise ValueError(f"{filename} 必须为 JSON 对象")
+                    if key != "gc.runs" and not isinstance(value.get("entries"), list):
+                        raise ValueError(f"{filename} 的 entries 必须为数组")
+                    write_kv(conn, key, value)
+            if version < 7:
+                from .runs_migration import migrate
+                migrate(conn, runs_root() if path.parent == data_dir().resolve() else path.parent / "runs")
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -500,6 +570,22 @@ def connect(base_dir: Path | None = None, *, write: bool = False) -> Iterator[sq
                 raise
         else:
             yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def read_only(base_dir: Path | None = None) -> Iterator[sqlite3.Connection]:
+    """Open an already initialized database without running any upgrade."""
+    path = db_path(base_dir).resolve()
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                           timeout=_BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION:
+            raise RuntimeError(f"Expected schema {SCHEMA_VERSION}, found {version}: {path}")
+        yield conn
     finally:
         conn.close()
 

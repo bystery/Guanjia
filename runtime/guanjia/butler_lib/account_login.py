@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
 
 from . import accounts
+from .process_identity import end_process
 from .runtime_config import data_dir
 from .storage import file_lock, write_json
 
@@ -112,50 +113,17 @@ def _clean_profile(backend: str, reference: str, directory: Path) -> None:
         pass
 
 
-def _kill_process_tree(process) -> None:
-    """强杀整个子进程树并 wait 回收，确保 .bin 句柄释放后再清理档案目录。
-
-    Windows 下 terminate() 只杀主进程，CLI 派生的子进程仍占用 native-accounts
-    里的 .bin，导致 rmtree 失败留下锁定孤儿目录。
-    """
+def _kill_process(process) -> None:
+    """委托 process_identity.end_process 强杀进程树，保证 .bin 句柄与子进程完整释放。"""
     try:
-        alive = process.poll() is None
-    except OSError:
-        alive = False
-    if alive:
-        killed = False
-        if os.name == "nt":
-            try:
-                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=10, check=False,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                killed = True
-            except OSError:
-                pass
-        if not killed:
-            try:
-                process.terminate()
-            except OSError:
-                pass
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        try:
-            process.kill()
-        except OSError:
-            pass
-        try:
-            process.wait(timeout=10)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-    except OSError:
+        end_process(process)
+    except (OSError, subprocess.TimeoutExpired):
         pass
 
 
 def _abandon_profile(backend: str, directory: Path, process) -> None:
     """取消/失败收尾唯一入口：先杀树释放 .bin 句柄，再幂等删除档案目录。"""
-    _kill_process_tree(process)
+    _kill_process(process)
     _clean_profile(backend, directory.name, directory)
 
 
@@ -361,7 +329,7 @@ class LoginJobs:
             directory = job.get("directory")
         if directory is None:
             # 非 start 建档的 job 没有目录，只收进程。
-            _kill_process_tree(process)
+            _kill_process(process)
         else:
             _abandon_profile(job["backend"], directory, process)
 

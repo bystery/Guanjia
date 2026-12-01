@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import json
-import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
-from butler_lib.fs_safety import read_json_dict
-
 from butler_lib.backends import REGISTRY
-from butler_lib.path_security import normalized_path
 from butler_lib import readiness as executor_readiness
 from butler_lib import (
     catalog,
@@ -19,14 +15,12 @@ from butler_lib import (
     observation,
     orchestrator,
     recovery,
-    runs_gc,
+    runs_store,
     runtime_config,
     session_access,
     workflow_index,
 )
-from butler_lib.dispatch_contract import TERMINAL_DISPATCH_STATES as _TERMINAL_DISPATCH_STATES
-from butler_lib.storage import RESERVED_RUNS_NAMES as _INFLIGHT_RESERVED_DIRS
-from butler_lib.storage import STATE_FILENAME, read_journal as _read_journal
+from butler_lib.storage import STATE_FILENAME
 from butler_lib.tool_errors import ToolError as _ToolError
 from .mcp_context import McpContext, RUN_ID_RE, require, resolve_run_id
 from .result_presenter import result_for_run, result_payload as _result_payload
@@ -86,128 +80,45 @@ def _orch_summary(cwd: Path) -> dict:
 
 def _inflight_view(runs_root: Path) -> dict:
     now = time.time()
-    try:
-        children = sorted(runs_root.iterdir())
-    except OSError:
-        return {"count": 0, "slotCount": 0, "pendingCount": 0, "items": []}
-
-    def _age_min(child: Path) -> int:
-        try:
-            return max(0, int((now - child.stat().st_mtime) // 60))
-        except OSError:
-            return 0
-
-    found = []
-    for child in children:
-        if not child.is_dir() or child.name in _INFLIGHT_RESERVED_DIRS:
-            continue
-        try:
-            receipt = read_json_dict(child / "receipt.json")
-            chain_receipt = {}
-            if not receipt and (child / "chain-result.json").is_file():
-                chain_receipt = (read_json_dict(child / "chain-result.json") or {}).get("receipt") or {}
-            native = receipt or chain_receipt
-            if native:
-                state = native.get("dispatchState")
-                if state in _TERMINAL_DISPATCH_STATES or native.get("accepted") is True:
-                    continue
-            elif (child / "chain-result.json").is_file():
-                continue
-            order = read_json_dict(child / "order.json")
-        except OSError:
-            continue
-        if not order:
-            continue
-        verdict = observation.in_flight_verdict(child, order, native or None, now=now)
-        found.append((child, order, _age_min(child), verdict))
-    found.sort(key=lambda row: row[2], reverse=True)
-    items = []
-    for child, order, age_min, verdict in found[:_INFLIGHT_ITEM_LIMIT]:
-        try:
-            obs = observation.snapshot(child, order, chain_present=False, result_ready=False)
-            stalled = bool(obs.get("stalled"))
-        except Exception:
-            stalled = False
-        item = {
-            "runId": child.name,
-            "backend": order.get("backend"),
-            "account": verdict.get("account") or order.get("account") or order.get("managedAccount"),
-            "ageMinutes": age_min,
-            "stalled": stalled,
-            "inFlight": bool(verdict.get("inFlight")),
-            "evidenceGrade": verdict.get("grade") or "pending",
-        }
-        if verdict.get("reason"):
-            item["reason"] = verdict["reason"]
-        items.append(item)
-    in_flight = [row[3] for row in found if row[3].get("inFlight")]
-    return {
-        "count": len(in_flight),
-        "slotCount": sum(1 for v in in_flight if v.get("grade") == "slot"),
-        "pendingCount": sum(1 for v in in_flight if v.get("grade") == "pending"),
-        "items": items,
-    }
-
-
-def _auto_gc_report(runs_root: Path) -> dict | None:
-    try:
-        report = runs_gc.maybe_auto_collect(runs_root)
-    except Exception as exc:
-        print(f"guanjia: runs gc failed: {exc!r}", file=sys.stderr)
-        return None
-    if report is None:
-        return None
-    return {k: report.get(k) for k in ("dryRun", "examined", "removed", "removedSessions", "kept", "errors", "deferred")}
+    rows = list(reversed(runs_store.list_runs(states=runs_store.LIVE_STATES)))
+    running = sum(row["state"] == "running" for row in rows)
+    return {"count": len(rows), "slotCount": running, "pendingCount": len(rows) - running,
+            "items": [
+                {"runId": row["run_id"], "backend": row["backend"], "account": row["account"],
+                 "ageMinutes": max(0, int((now - row["created_at"]) // 60)),
+                 "stalled": observation.snapshot(row, now=now)["stalled"], "inFlight": True,
+                 "evidenceGrade": "slot" if row["state"] == "running" else "pending"}
+                for row in rows[:_INFLIGHT_ITEM_LIMIT]
+            ]}
 
 
 def _tool_status(ctx: McpContext, args: dict) -> dict:
     mode = str(args.get("detail") or "brief").strip().lower()
-    runs_root = ctx.runs_root()
-    settle_report = None
-    try:
-        settle_report = recovery.maybe_settle_runs(runs_root)
-        if settle_report and (
-            settle_report.get("reaped")
-            or settle_report.get("cancel_repaired")
-            or settle_report.get("dead_runner_repaired")
-        ):
-            print(
-                "guanjia: settle runs: "
-                + json.dumps(
-                    {k: settle_report[k] for k in ("examined", "cancel_repaired", "dead_runner_repaired", "reaped")},
-                    ensure_ascii=False,
-                ),
-                file=sys.stderr,
-            )
-    except Exception as exc:
-        print(f"guanjia: settle runs failed: {exc!r}", file=sys.stderr)
     if mode != "full":
-        _auto_gc_report(runs_root)
         snap = dispatch_queue.snapshot()
         minimal = {key: snap.get(key) for key in STATUS_MINIMAL_FIELDS}
         if not snap.get("available"):
             minimal["panelUrl"] = runtime_config.panel_url()
         return {**minimal, "detail": mode}
-    return _full_status_payload(ctx, args, runs_root, settle_report)
+    return _full_status_payload(ctx, args, ctx.runs_root())
 
 
-def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, settle_report) -> dict:
+def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path) -> dict:
     cwd_raw = str(args.get("cwd") or "").strip()
     cwd = Path(cwd_raw) if cwd_raw else None
     scope = ctx.session_scope(args)
     own_state = cwd is not None and ctx.workflow_scope_matches(cwd, scope)
     journal = []
     if cwd is not None:
-        for entry in reversed(_read_journal(runs_root)):
-            entry_cwd = entry.get("cwd")
-            if isinstance(entry_cwd, str) and entry_cwd.strip():
-                if normalized_path(entry_cwd) != normalized_path(cwd_raw):
-                    continue
-            elif not ctx.run_visible(runs_root, entry.get("runId"), scope):
-                continue
-            journal.append(entry)
-            if len(journal) == JOURNAL_RECENT:
-                break
+        from butler_lib import db
+        from butler_lib.orders import goal_summary
+        with db.connect() as conn:
+            rows = conn.execute("SELECT * FROM runs WHERE cwd=? ORDER BY created_at DESC LIMIT ?",
+                                (str(cwd.resolve()), JOURNAL_RECENT)).fetchall()
+        journal = [{"runId": row["run_id"], "requestId": row["request_id"], "backend": row["backend"],
+                    "recorded_at": datetime.fromtimestamp(row["created_at"]).astimezone().isoformat(),
+                    "goalSummary": goal_summary(row["goal"])} for row in rows
+                   if ctx.record_visible(runs_store.order_of(row), scope)]
     backends = []
     for name in sorted(REGISTRY):
         denial = session_access.denial(name)
@@ -270,7 +181,6 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, settle_re
         "recent_dispatch_journal": list(reversed(journal)),
         "reconcile": reconcile_view,
         "inflight": inflight_view,
-        "settle": settle_report,
         "backends": backends,
         "readiness": {
             "ready": [r["name"] for r in backends if r["readiness"]["state"] == "ready"],
@@ -297,19 +207,19 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, settle_re
             }
             for e in ctx.visible_workflows(cwd, wf_items, scope)[: workflow_index.MAX_ENTRIES]
         ]
-    gc_report = _auto_gc_report(runs_root)
-    if gc_report is not None:
-        out["gc"] = gc_report
     return out
 
 
-def _tool_result(ctx: McpContext, args: dict, *, _web_reconcile: bool = True) -> dict:
-    return _slim_result(_result_payload(ctx, args, _web_reconcile=_web_reconcile))
+def _tool_result(ctx: McpContext, args: dict) -> dict:
+    return _slim_result(_result_payload(ctx, args, auto_ack=True))
 
 
 def _tool_wait(ctx: McpContext, args: dict) -> dict:
     raw = require(args, "runId")
-    if not isinstance(raw, str) or not RUN_ID_RE.fullmatch(raw):
+    if not isinstance(raw, str):
+        raise _ToolError("E_BAD_RUN_ID", "runId 含非法字符")
+    raw = raw.strip()
+    if not RUN_ID_RE.fullmatch(raw):
         raise _ToolError("E_BAD_RUN_ID", "runId 含非法字符")
     wait_seconds = args.get("waitSeconds", 15)
     if type(wait_seconds) is not int or not 0 <= wait_seconds <= 25:
@@ -318,19 +228,20 @@ def _tool_wait(ctx: McpContext, args: dict) -> dict:
     run_id, order, bad = resolve_run_id(root, raw)
     if bad is not None:
         return bad
-    result_file = root / run_id / "chain-result.json"
     deadline = time.monotonic() + wait_seconds
-    while not result_file.is_file():
+    while (row := runs_store.get(run_id)) is not None and row["finished_at"] is None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         time.sleep(min(0.25, remaining))
     payload = result_for_run(ctx, args, root, run_id, order)
     slim = _slim_result(payload)
-    if payload.get("status") in ("ok", "failed", "cancelled") or "error" in slim:
-        return {**slim, "terminal": True}
     if payload.get("found") is not True:
         return {**slim, "terminal": False}
+    if row is not None and row["finished_at"] is not None:
+        return {**slim, "runId": run_id, "terminal": True}
+    if payload.get("status") in ("ok", "failed", "cancelled") or "error" in slim:
+        return {**slim, "terminal": True}
     out = {"runId": run_id, "status": slim.get("status"), "terminal": False}
     if slim.get("headline"):
         out["headline"] = slim["headline"]

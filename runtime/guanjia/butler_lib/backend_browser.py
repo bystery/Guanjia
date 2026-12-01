@@ -16,6 +16,8 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import runs_store
+from .runtime_config import data_dir as _data_dir
 from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NODE,
                               Backend, CatalogPolicy, ModelDiscovery)
 from .dispatch_contract import (BACKEND_UNAVAILABLE, CANCELLED, COMPLETED, NOT_SENT, UNKNOWN,
@@ -223,7 +225,7 @@ def _site_dispatch_lock(journal_path: Path, site: str, evidence: EvidenceStore,
                         *, phase: str, lock_timeout_s: float | None = None):
     """同站派工互斥包装：仅将锁等待超时转为 _SiteLockTimeout。"""
     timeout_s = _SITE_LOCK_TIMEOUT_S if lock_timeout_s is None else lock_timeout_s
-    lock_path = journal_path.parents[3] / "locks" / ("web-%s.lock" % site)
+    lock_path = _data_dir() / "locks" / ("web-%s.lock" % site)
     evidence.log("site lock acquire (%s): %s" % (phase, lock_path.name))
     try:
         lock = site_lock(lock_path, timeout_s=timeout_s)
@@ -671,14 +673,14 @@ def recover_run(run_dir: Path, *, timeout_s=None, reconcile=False) -> DispatchRe
     receipt = _reconcile_run(run_dir, journal, adapter_class, evidence, request_id,
                              effective_timeout, lock_timeout_s=lock_timeout)
   # keep the dispatch identity the original receipt carried (never fabricate)
-    prior = read_json(run_dir / "receipt.json") or {}
+    row = runs_store.get(run_dir.name)
+    prior = (runs_store.decode(row["receipt_json"]) if row is not None else None) or {}
     for key in ("backend", "requestedBackend"):
         if key not in receipt and prior.get(key):
             receipt[key] = prior[key]
     if "backend" not in receipt and site:
         receipt["backend"] = site + "_web"
-  # The recovered outcome lands atomically — receipt + chain-result derive
-  # from the single authoritative public_result, never two divergent terminals.
+  # The recovered outcome lands atomically in SQLite — never write divergent JSON terminals.
     _settle_recovered(run_dir, receipt, evidence)
     return receipt
 
@@ -754,14 +756,13 @@ def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
 
 
 def _settle_recovered(run_dir: Path, receipt: DispatchReceipt, evidence: EvidenceStore) -> None:
-    """Atomic settlement after recovery: receipt.json and chain-result.json
-    share one terminal derived from orchestrator.derive_public_result."""
-    receipt_path = run_dir / "receipt.json"
-    if read_json(receipt_path) != receipt:
-        write_json(receipt_path, receipt)
-    chain_path = run_dir / "chain-result.json"
-    chain = read_json(chain_path) or {}
-    order = read_json(run_dir / "order.json") or chain.get("order")
+    """Atomic settlement in SQLite after recovery."""
+    run_id = run_dir.name
+    row = runs_store.get(run_id)
+    if row is None:
+        return
+    chain = runs_store.result_of(row) or {}
+    order = runs_store.order_of(row) or chain.get("order") or {"runId": run_id}
     public = None
     try:
         from .run_results import derive_public_result
@@ -770,12 +771,10 @@ def _settle_recovered(run_dir: Path, receipt: DispatchReceipt, evidence: Evidenc
         evidence.log("derive_public_result unavailable (%s: %s); chain mirrors recovered receipt"
                      % (type(exc).__name__, exc))
     updated = {**chain, "schema": chain.get("schema") or "butler-entry-execution/1",
-               "runId": run_dir.name, "receipt": receipt,
+               "runId": run_id, "receipt": receipt,
                "reply": receipt.get("reply", chain.get("reply")),
                "native_session_id": receipt.get("native_session_id") or chain.get("native_session_id"),
-               "recovered": True}
-    if order:
-        updated["order"] = order
+               "recovered": True, "order": order}
     if isinstance(public, dict):
         updated["accepted"] = bool(public.get("accepted"))
         updated["publicResult"] = public
@@ -788,8 +787,18 @@ def _settle_recovered(run_dir: Path, receipt: DispatchReceipt, evidence: Evidenc
     updated["error"] = None if updated["accepted"] else (receipt.get("error_code") or chain.get("error"))
     updated["one_line_report"] = ("网页恢复对账：dispatchState=%s（重连原标签页核实，未重发）"
                                   % receipt.get("dispatchState"))
-    if updated != chain:
-        write_json(chain_path, updated)
+    latest = runs_store.latest_attempt(run_id)
+    if latest is not None and latest["delivery"] != "settled":
+        proved_unsent = (
+            receipt.get("dispatchState") == NOT_SENT
+            and not receipt.get("requestAccepted")
+            and not receipt.get("reply")
+            and not receipt.get("native_session_id")
+        )
+        runs_store.record_attempt_return(latest["attempt_id"], receipt, proved_unsent=proved_unsent)
+    runs_store.settle_run(
+        run_id, updated, attempt_id=latest["attempt_id"] if latest is not None else None,
+    )
 
 
 def _executor(adapter_class, url: str, name: str, *aliases: str) -> Backend:

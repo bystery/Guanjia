@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import json
+import re
+import ssl
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
-from . import antigravity_login, antigravity_network
+from . import antigravity_acp, antigravity_login, antigravity_network, process_usage
 from . import antigravity_profile as profiles
-from .backend_runtime import NoRedirect as _NoRedirect, redact
+from .backend_runtime import NoRedirect as _NoRedirect, redact, same_path
 
 E_ACCOUNT_AUTH_REQUIRED = "E_ACCOUNT_AUTH_REQUIRED"
 REFRESH_SKEW_SECONDS = 120
@@ -19,6 +22,10 @@ _TOKEN_URL = "https://oauth2.googleapis.com/token"
 # 一个 bucket，命中哪个窗口是服务端选的，无法反推周期。
 _SUMMARY_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
 PERIODS = ("5h", "weekly")
+
+
+class InvalidRefreshGrant(ValueError):
+    """The provider rejected the refresh token twice."""
 
 
 def _expiry(token: dict) -> datetime | None:
@@ -54,15 +61,33 @@ def refresh_credential(credential: dict, home: Path) -> dict:
     if not isinstance(refresh, str) or not refresh:
         raise ValueError("Antigravity 凭据缺少 refresh_token")
     client, pairing = antigravity_login.client_material(Path(antigravity_network.AGY_EXE.require()))
-    request = Request(_TOKEN_URL, data=urlencode({
-        "grant_type": "refresh_token", "refresh_token": refresh,
-        "client_id": client, "client_secret": pairing,
-    }).encode("ascii"), headers={"Content-Type": "application/x-www-form-urlencoded"})
     handlers = [_NoRedirect()]
     if proxy := antigravity_network.proxy():
         handlers.append(ProxyHandler({"https": proxy}))
-    with build_opener(*handlers).open(request, timeout=10) as response:
-        issued = json.loads(response.read(65_537))
+    opener = build_opener(*handlers)
+    for attempt in range(2):
+        request = Request(_TOKEN_URL, data=urlencode({
+            "grant_type": "refresh_token", "refresh_token": refresh,
+            "client_id": client, "client_secret": pairing,
+        }).encode("ascii"), headers={"Content-Type": "application/x-www-form-urlencoded"})
+        try:
+            with opener.open(request, timeout=10) as response:
+                issued = json.loads(response.read(65_537))
+            break
+        except HTTPError as exc:
+            with exc:
+                body = exc.read().decode("utf-8", "replace")
+            if exc.code != 400 or not re.search(r'"error"\s*:\s*"invalid_grant"', body):
+                raise
+            if attempt == 1:
+                raise InvalidRefreshGrant("Antigravity 刷新令牌经两次确认无效（invalid_grant）") from exc
+            time.sleep(0.5)
+            latest = profiles.credentials(home)
+            if profiles.identity(latest) == profiles.identity(credential):
+                latest_token = latest["token"]
+                if not needs_refresh(latest_token):
+                    return latest
+                credential, token, refresh = latest, latest_token, latest_token["refresh_token"]
     access, seconds = issued.get("access_token"), issued.get("expires_in")
     if not isinstance(access, str) or not access or type(seconds) is not int or seconds <= 0:
         raise ValueError("Antigravity 刷新响应缺少可用 access_token")
@@ -124,6 +149,44 @@ def _summary_limits(payload: dict) -> list:
     return limits
 
 
+def _loopback_limits(home: Path, email: str) -> list:
+    """GetUserStatus is read-only and can only report on the requested isolated identity."""
+    if not isinstance(email, str) or not email.strip():
+        raise ValueError("Antigravity 隔离凭据缺少邮箱，无法核对本机额度的账号身份")
+    for process in process_usage.scan_processes() or ():
+        if not re.fullmatch(r"language_server(?:_windows_x64)?\.exe", process["name"], re.IGNORECASE):
+            continue
+        if not any(same_path(process["env"].get(key), home) for key in ("HOME", "USERPROFILE")):
+            continue
+        cmd = process["cmdline"]
+        port = re.search(r"(?<!\S)--(?:https_server_port|connect_port)(?:=|\s+)(\d+)\b", cmd)
+        csrf = re.search(r'(?<!\S)--csrf_token(?:=|\s+)"?([^"\s]+)', cmd)
+        if not port or not 0 < int(port[1]) <= 65535 or not csrf:
+            continue
+        # The app's local Connect channel uses a self-signed cert.
+        opener = build_opener(ProxyHandler({}), _NoRedirect(),
+                              HTTPSHandler(context=ssl._create_unverified_context()))
+        request = Request(
+            f"https://127.0.0.1:{port[1]}/exa.language_server_pb.LanguageServerService/GetUserStatus",
+            data=b'{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}',
+            headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                     "X-Codeium-Csrf-Token": csrf[1]},
+        )
+        with opener.open(request, timeout=3) as response:
+            user = json.load(response)["userStatus"]
+        if str(user.get("email") or "").strip().casefold() != email.strip().casefold():
+            raise ValueError("本机 Antigravity language_server 的账号与隔离档案不一致")
+        limits = []
+        for config in user["cascadeModelConfigData"]["clientModelConfigs"]:
+            quota = config.get("quotaInfo") or {}
+            fraction = quota.get("remainingFraction")
+            if type(fraction) in (float, int) and 0 <= fraction <= 1:
+                limits.append({"label": config["label"], "remainingPercent": round(fraction * 100, 2),
+                               "nextResetAt": quota.get("resetTime")})
+        return limits
+    return []
+
+
 def quota(entry: dict) -> dict:
     """一次 summary 请求产出“组 × 窗口”额度行；令牌刷新请求另计，不追加基础额度请求。"""
     proxy = antigravity_network.proxy()
@@ -138,8 +201,11 @@ def quota(entry: dict) -> dict:
     if needs_refresh(credential.get("token") or {}):
         try:
             credential = refresh_credential(credential, home)
+        except InvalidRefreshGrant as exc:
+            return {"status": "authentication_required", "reason": "invalid_grant",
+                    "error": str(exc), "proxy": bool(proxy)}
         except (OSError, ValueError) as exc:
-            return {"status": "authentication_required", "reason": "refresh_failed",
+            return {"status": "unknown", "reason": "refresh_failed",
                     "error": redact(str(exc)), "proxy": bool(proxy)}
     token = (credential.get("token") or {}).get("access_token")
     if not isinstance(token, str) or not token:
@@ -152,12 +218,28 @@ def quota(entry: dict) -> dict:
             return {"status": "observed", "limits": limits,
                     "observedAt": datetime.now(timezone.utc).isoformat()}
     except HTTPError as exc:
-        return {"status": "authentication_required" if exc.code in (401, 403) else "unknown",
-                "reason": "http", "httpStatus": exc.code, "proxy": bool(proxy)}
+        with exc:
+            raw = exc.read().decode("utf-8", "replace")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = {}
+        fields = antigravity_acp.account_restriction(data) if exc.code == 403 and isinstance(data, dict) else {}
+        return {"status": fields.get("credentialStatus", "authentication_required" if exc.code == 401 else "unknown"),
+                "reason": "http", "httpStatus": exc.code, "proxy": bool(proxy), **fields}
     except (URLError, TimeoutError) as exc:
-        cause = getattr(exc, "reason", exc)
-        return {"status": "unknown", "reason": "timeout" if isinstance(cause, TimeoutError) else "network",
-                "proxy": bool(proxy)}
+        if not isinstance(getattr(exc, "reason", exc), TimeoutError):
+            return {"status": "unknown", "reason": "network", "error": redact(str(exc)), "proxy": bool(proxy)}
+        try:
+            limits = _loopback_limits(home, credential.get("id_token_email") or "")
+        except (OSError, ValueError, KeyError) as local:
+            return {"status": "unknown", "reason": "timeout", "error": redact(str(local)),
+                    "proxy": bool(proxy)}
+        if limits:
+            return {"status": "observed", "source": "language_server", "limits": limits,
+                    "observedAt": datetime.now(timezone.utc).isoformat()}
+        return {"status": "unknown", "reason": "timeout",
+                "error": "未找到同一隔离账号的本机 language_server 额度接口", "proxy": bool(proxy)}
     except (OSError, ValueError, TypeError, AttributeError):
         return {"status": "unknown", "reason": "response_format", "proxy": bool(proxy)}
     return {"status": "unknown", "reason": "response_format", "proxy": bool(proxy)}

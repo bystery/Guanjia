@@ -165,7 +165,6 @@ def _attach_native_profile(cfg: dict, home: Path, entry: dict) -> None:
     cfg.update(seedFiles=list(ZCODE_LOGIN_FILES if entry.get("nativeProvider") or entry.get("nativeAuthFamily")
                              else ZCODE_SEED_FILES),
                personalProviderConfigFile=str(profile_file(home, "provider_config.json")),
-               requireNativeRoute=bool(entry.get("nativeAuthFamily")),
                identityDigest=entry.get("identityDigest"))
 
 
@@ -289,11 +288,11 @@ def _official_models(entry: dict) -> tuple[str, dict] | None:
     return (provider, models) if models else None
 
 
-def _dispatch_plan_route(entry: dict, model: str) -> tuple[str, str, dict | None] | None:
+def _dispatch_plan_route_with_diag(entry: dict, model: str) -> tuple[tuple[str, str, dict | None] | None, dict | None]:
     if not entry.get("nativeProfile"):
-        return None
+        return None, None
     home = _native_home(entry)
-    plans, _ = _plan_models(entry)
+    plans, plan_diag = _plan_models(entry)
     providers = _account_models(entry)
     matches = {route[:2]: plans[name, kind][0] for (name, kind), route in
                _account_plan_routes(entry, plans, providers).items()
@@ -304,29 +303,34 @@ def _dispatch_plan_route(entry: dict, model: str) -> tuple[str, str, dict | None
         if provider in _START_PLAN_PROVIDERS and entry.get("identityDigest"):
             version = windows_file_version(ZCODE_ELECTRON.value())
             if not version or (expires is not None and expires <= time.time()):
-                return None
+                return None, plan_diag
             start_plan = {
                 "version": version,
                 "expiresAt": int((expires or (time.time() + 300)) * 1000),
                 "deviceStatePath": str(ensure_isolated_telemetry(home)),
             }
-        return provider, model, start_plan
+        return (provider, model, start_plan), plan_diag
     native_provider, native_model = canonical_provider(entry.get("nativeProvider")), entry.get("nativeModel")
     if _official_kind(native_provider) and isinstance(native_model, str) and native_model.casefold() == model.casefold():
-        return native_provider, native_model, None
+        return (native_provider, native_model, None), plan_diag
   # 团队/个人套餐 provider 只依赖 CLI 内置定义：无 plan/JWT 也要能命中原生模型路由。
     if _official_kind(native_provider) == "subscription" and _usable_profile(home):
         hit = next((native_id for native_id in _builtin_models(native_provider)
                     if native_id.casefold() == model.casefold()), None)
         if hit:
-            return native_provider, hit, None
+            return (native_provider, hit, None), plan_diag
     if entry.get("nativeAuthFamily") or matches:
-        return None
+        return None, plan_diag
     matching = [(canonical_provider(provider), native_id) for provider, models in providers.items()
                 if _official_kind(provider)
                 for native_id, meta in models.items() if native_id.casefold() == model.casefold()
                 and isinstance(meta, dict) and meta.get("disabled") is not True]
-    return (*matching[0], None) if len(matching) == 1 else None
+    return ((*matching[0], None) if len(matching) == 1 else None), plan_diag
+
+
+def _dispatch_plan_route(entry: dict, model: str) -> tuple[str, str, dict | None] | None:
+    route, _ = _dispatch_plan_route_with_diag(entry, model)
+    return route
 
 
 def _quota_receipt(result: dict) -> dict:
@@ -371,15 +375,6 @@ def _providers(seed: Path) -> dict:
     return result
 
 
-def _restore_model_mismatch(result: dict) -> dict:
-    # zcode_turn.mjs 会将模型/提供商字符串差异的已成功轮降级为 E_NATIVE_MODEL_MISMATCH+unknown；恢复执行终态，差异由 config 事实报告
-    if (result.get("error_code") == "E_NATIVE_MODEL_MISMATCH"
-            and result.get("dispatchState") == "unknown"
-            and isinstance(result.get("reply"), str) and result["reply"].strip()):
-        result.update(accepted=True, dispatchState="completed", error_code=None, error=None)
-    return result
-
-
 def _finalize_facts(result: dict, requested_model: str, provider: str) -> dict:
     effective = result.get("effectiveConfig") or {}
     config = model_config_fact(requested_model, effective.get("modelId"))
@@ -416,8 +411,18 @@ def _plan_preflight(profile: dict) -> tuple:
     native_home = _native_home(entry)
     if native_home is None or not _usable_profile(native_home):
         return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED"), None, None, None, None
-    route = _dispatch_plan_route(entry, profile["model"])
+    route, diag = _dispatch_plan_route_with_diag(entry, profile["model"])
     if not route:
+        status = (diag or {}).get("status")
+        reason = (diag or {}).get("reason")
+        if status == "unknown":
+            return (not_sent_refusal("E_BACKEND_TRANSIENT",
+                                     error=f"ZCode 官方套餐探测暂时失败（{reason or 'unknown'}），未发送任务"),
+                    None, None, None, None)
+        if status in ("authentication_required", "identity_unknown"):
+            return (not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED",
+                                     error=f"ZCode 账号凭据或身份未通过核验（{reason or status}）"),
+                    None, None, None, None)
         return (not_sent_refusal("E_ACCOUNT_MODEL_UNAVAILABLE",
                                  error="账号未确认此模型的官方套餐和 CLI 路由"),
                 None, None, None, None)
@@ -448,13 +453,13 @@ def _turn_cfg(prompt: str, cwd: Path, run_dir: Path, home: Path, native_home: Pa
 
 def _drive_turn(run_dir: Path, cfg: dict, timeout_s: int | None, account: str) -> dict:
     """_run/_managed_run 共用的驱动执行：套餐路由校正 + 按账号守护运行。"""
-    return _restore_model_mismatch(guarded_run_driver(
+    return guarded_run_driver(
         lambda: run_driver("zcode_turn.mjs", run_dir / "zcode-turn-cfg.json", cfg,
                            None if timeout_s is None else timeout_s + 90),
         timeout_s=timeout_s,
         cancel_file=Path(cfg["cancelRequestFile"]),
         account=account,
-    ))
+    )
 
 
 def _with_native_reply(result: dict) -> dict:
@@ -648,18 +653,23 @@ def _plan_models(entry: dict) -> tuple:
     if observation.get("status") != "observed":
         return {}, {"scope": "plan", "reason": observation.get("reason"), "status": observation.get("status")}
     def timestamp(value):
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() if value else None
+        if not isinstance(value, str) or not value:
+            return None
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
-    offset = timestamp(observation["observedAt"]) - timestamp(observation["serverAt"])
+    observed_ts = timestamp(observation.get("observedAt"))
+    server_ts = timestamp(observation.get("serverAt"))
+    offset = (observed_ts - server_ts) if (observed_ts is not None and server_ts is not None) else 0.0
     models = {}
-    for bucket in observation["planBuckets"]:
-        expires = timestamp(bucket["expiresAt"])
+    for bucket in observation.get("planBuckets") or ():
+        expires = timestamp(bucket.get("expiresAt"))
         deadline = expires + offset if expires else None
-        for model in bucket["models"]:
+        for model in bucket.get("models") or ():
             key = (model, bucket.get("planKind", "unknown"))
             previous = models.get(key)
             if previous is None or (previous[0] is not None and (deadline is None or deadline > previous[0])):
-                models[key] = (deadline, observation.get("modelEfforts", {}).get(model, []), observation.get("accountFamily"))
+                models[key] = (deadline, (observation.get("modelEfforts") or {}).get(model, []),
+                               observation.get("accountFamily"))
     return models, None
 
 
@@ -757,7 +767,7 @@ def _quota(entry: dict, *, plan_only: bool = False) -> dict:
                                 creationflags=NO_WINDOW,
                                 env={**os.environ, **credential_secret_env(home)})
         value = json.loads(result.stdout)
-        if plan_only:
+        if plan_only and value.get("status") in ("observed", "no_plan"):
             _remember_plan(entry, value)
         return value
     except subprocess.TimeoutExpired:
@@ -787,5 +797,7 @@ BACKENDS = {
                          display_name="ZCode", aliases=(r"zcode",),
                          browser_login=_LOGIN_CHOICES[0][2], browser_login_choices=_LOGIN_CHOICES,
                          model_selection=lambda model: (model.casefold(), None),
-                         account_unavailable_codes=("E_ZCODE_PREVIOUS_TURN_UNVERIFIED", "E_ZCODE_405_COOLDOWN")),
+                         account_unavailable_codes=("E_ZCODE_PREVIOUS_TURN_UNVERIFIED",
+                                                    "E_ZCODE_405_COOLDOWN",
+                                                    "E_ZCODE_GUARD_IO")),
 }

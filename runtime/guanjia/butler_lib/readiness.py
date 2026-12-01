@@ -12,20 +12,27 @@ from .runtime_config import runs_root
 from .storage import read_journal
 
 
-def _queue_serviceable(backend: str, pool: list, adapter) -> bool:
+def _queue_serviceable(backend: str, pool: list, adapter, *, policy: dict | None = None) -> bool:
     if adapter.reply_only:
         return bool(pool)
     from butler_lib import dispatch_queue
+    import time
 
+    snap = dispatch_queue.snapshot()
+    now = time.time()
     rows = {
         (row.get("backend"), row.get("account")): row
-        for row in dispatch_queue.snapshot().get("rows", [])
+        for row in snap.get("rows", [])
     }
+    models = catalog.dispatch_models(backend, policy or {}, cache_only=True) if policy else ()
     for entry in pool:
-        if entry.get("enabled") is False:
+        if entry.get("enabled") is False or not accounts.credential_ok(backend, entry):
             continue
         row = rows.get((backend, str(entry["account"]))) or {}
         if row.get("status") in ("SKIPPED_12H", "DISABLED"):
+            continue
+        skipped_models = row.get("modelSkippedUntil") or {}
+        if models and all(float(skipped_models.get(contract.normalize_model_id(m), 0) or 0) > now for m in models):
             continue
         return True
     return False
@@ -59,7 +66,7 @@ def backend_status(backend: str) -> dict:
             if adapter.reply_only
             else bool(model) and not executor_policy.denies(policy, model)
         )
-        and _queue_serviceable(backend, pool, adapter),
+        and _queue_serviceable(backend, pool, adapter, policy=policy),
         "managedSession": REGISTRY[backend].managed_run is not None,
         "replyOnlyExecutor": REGISTRY[backend].reply_only,
         "accountSelection": REGISTRY[backend].managed_account_selection,
@@ -126,12 +133,6 @@ def cdp_readiness(installed: bool, account_rows: list) -> dict:
             "reason": "调试浏览器未启动（不影响已保存的登录会话）",
             "userAction": "点击「打开浏览器」以调试模式启动专属档案；或在同一档案上用 --remote-debugging-port=9333 --user-data-dir=<独立档案目录> 启动 Chrome/Edge 后重试",
         }
-    if any(isinstance(a, dict) and a.get("loginStatus") == "authentication_required" for a in account_rows or []):
-        return {
-            "tier": CDP_NOT_LOGGED_IN,
-            "reason": "目标站点认证已失效（真实回执证据）",
-            "userAction": "在调试浏览器窗口中登录对应站点后重试",
-        }
     return {
         "tier": CDP_UNVERIFIED,
         "reason": "调试端口已连接，收发能力待首轮真实派工核验",
@@ -151,22 +152,14 @@ def web_dispatch_tier(receipt: dict) -> str | None:
 
 
 def latest_web_tier(backend: str) -> str | None:
-    try:
-        root = runs_root()
-        for entry in reversed(read_journal(root)):
-            if entry.get("backend") != backend:
-                continue
-            run_id = entry.get("runId")
-            if not isinstance(run_id, str) or not run_id:
-                continue
-            try:
-                receipt = json.loads((root / run_id / "receipt.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            return web_dispatch_tier(receipt)
-        return None
-    except Exception:
-        return None
+    from . import db, runs_store
+
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT receipt_json FROM runs WHERE backend=? AND receipt_json IS NOT NULL ORDER BY finished_at DESC LIMIT 1",
+            (backend,),
+        ).fetchone()
+    return web_dispatch_tier(runs_store.decode(row["receipt_json"])) if row is not None else None
 
 
 def backend_readiness(name: str, status: dict, *, session_denial: str | None = None) -> dict:
@@ -203,8 +196,6 @@ def backend_readiness(name: str, status: dict, *, session_denial: str | None = N
         return {"state": state, **tier}
     if status.get("dispatchable"):
         return {"state": "ready", "reason": "已安装，可直接派工", "userAction": None}
-    if rows and all(isinstance(a, dict) and a.get("loginStatus") == "authentication_required" for a in rows):
-        return {"state": "blocked", "reason": f"{name} 未登录", "userAction": f"登录 {name} 后重试"}
     if rows and all(isinstance(a, dict) and a.get("enabled") is False for a in rows):
         return {"state": "blocked", "reason": "账号已全部停用", "userAction": "在管家设置启用或添加账号"}
     if rows and not status.get("defaultModel"):

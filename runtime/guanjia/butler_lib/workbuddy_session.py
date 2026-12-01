@@ -13,6 +13,7 @@ import re
 import subprocess
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from .backend_runtime import NO_WINDOW, redact, same_path
@@ -21,7 +22,7 @@ from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED, model_config_fact
 from .process_identity import end_process
 from .storage import write_atomic_text, write_json
 from .workbuddy_account import identity, token_from_config
-from . import workbuddy_context
+from . import db, queue_store, workbuddy_context
 
 # 停止回执窗口：interrupt 后等待执行者原生终态（control_response 回执 + result
 # 终态事件）。窗口须留足回执时间，否则拿不到终态只能报 unknown。
@@ -32,6 +33,59 @@ INTERRUPT_REQUEST_ID = "guanjia-interrupt"
 CANCEL_SUBTYPES = frozenset(("cancelled", "canceled", "interrupted"))
 
 # 单模型限额/该模型未开通只认上游错误结构体的显式标记，不读自由文本、无全局正则层。
+
+def terminal_business_fields(result: dict, *, work_started: bool) -> dict:
+    nested = result.get("error")
+    sources = [{**result, **nested} if isinstance(nested, dict) else result]
+    errors = result.get("errors_info")
+    sources += errors if isinstance(errors, list) else [errors] if isinstance(errors, dict) else []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        code = str(source.get("error_code") or source.get("code") or "")
+        if code not in ("6000", "6004", "12153"):
+            continue
+        fields = {"accepted": False, "providerCode": code,
+                  "error": redact(str(source.get("message") or f"WorkBuddy 拒绝请求（{code}）"))}
+        if not work_started and result.get("requestAccepted") is not True:
+            fields.update(dispatchState="not_sent", requestAccepted=False)
+        if code == "12153":
+            return {**fields, "error_code": "E_WORKBUDDY_SESSION_EXPIRED"}
+        quota = code == "6000"
+        return {**fields, "error_code": QUOTA_EXHAUSTED if quota else RATE_LIMITED,
+                "quotaObserved": True, "quotaKind": "exhausted" if quota else "rate_limit",
+                "modelScopedLimit": not quota,
+                **{key: source[key] for key in ("retryAt", "nextResetAt", "resetsAt", "retryAfterSeconds")
+                   if source.get(key) is not None}}
+    return {}
+
+
+def confirm_session_status(receipt: dict, backend: str, account: str) -> dict:
+    expired = receipt.get("error_code") == "E_WORKBUDDY_SESSION_EXPIRED"
+    key = queue_store.workbuddy_session_failure_key(backend, account)
+    with db.transaction() as conn:
+        count = db.read_kv(conn, key, 0)
+        if expired:
+            count += 1
+            db.write_kv(conn, key, count)
+            return {**receipt, "error_code": "E_ACCOUNT_AUTH_REQUIRED" if count >= 3 else "E_BACKEND_TRANSIENT",
+                    "sessionExpiryStreak": count}
+        if count:
+            conn.execute("DELETE FROM kv_settings WHERE key = ?", (key,))
+    return receipt
+
+
+def tool_event(event: dict) -> bool:
+    message = event.get("message") if isinstance(event.get("message"), dict) else event
+    update = event.get("event") if isinstance(event.get("event"), dict) else event
+    blocks = message.get("content")
+    if not isinstance(blocks, list):
+        block = update.get("content_block")
+        blocks = [block] if isinstance(block, dict) else []
+    types = ("tool_use", "tool_result", "tool_call", "function_call")
+    return event.get("type") in types or any(
+        isinstance(block, dict) and block.get("type") in types for block in blocks)
+
 
 def _cancel_terminal(subtype) -> bool:
     return isinstance(subtype, str) and subtype.strip().lower() in CANCEL_SUBTYPES
@@ -174,6 +228,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     args.extend(workbuddy_context.arguments(profile.get("contextWindow")))
     child = None
     frames = queue.SimpleQueue()
+    stderr_lines: deque[str] = deque(maxlen=64)
     init, result, native, active = {}, None, resume, False
     cancel_at = None
     cancel_ack = False
@@ -187,6 +242,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     steer_seq = 0
     local_stop = None
     stream = _StreamReply()
+    tool_used = False
 
     def report():
         write_json(run_dir / "native-turn.json", {
@@ -219,7 +275,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
 
     def _drive_messages() -> None:
         nonlocal init, result, native, active, seen_model, last_report, steer_seq, error
-        nonlocal cancel_at, cancel_ack, cancel_ack_subtype, cancel_result_subtype
+        nonlocal cancel_at, cancel_ack, cancel_ack_subtype, cancel_result_subtype, tool_used
   # None=完成驱动：只由 result 终态事件/进程退出/用户停止收尾，不设任务截止。
         while timeout_s is None or time.monotonic() - started < timeout_s:
             now = time.monotonic()
@@ -247,6 +303,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             if event is None:
                 break
             kind = event.get("type")
+            tool_used = tool_used or tool_event(event)
             persist_frame(kind)
             if kind == "system" and event.get("subtype") == "init":
                 init, native = event, event.get("session_id")
@@ -394,12 +451,23 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
       # Only the provider's explicit refusal can establish that no work was accepted.
             if result.get("requestAccepted") is False:
                 receipt["dispatchState"] = "not_sent"
+        if not accepted and not cancelled:
+            tail = "\n".join(stderr_lines).strip()
+            if tail:
+                receipt["stderrTail"] = tail[-600:]
+        if not cancelled:
+            business = terminal_business_fields(result, work_started=tool_used or bool(stream_text))
+            if business:
+                receipt.update(business)
+                accepted = False
+            if tool_used:
+                receipt["hasSideEffect"] = True
         state = receipt["dispatchState"]
       # 非 success 且非取消的 result subtype 是已确认的原生失败终态，不是 unknown。
         native_failed = bool(result.get("subtype") and result.get("subtype") != "success"
                              and not _cancel_terminal(result.get("subtype")))
-        execution_status = ("completed" if accepted else "failed" if (cancelled or native_failed)
-                            else "not_sent" if state == "not_sent" else "unknown")
+        execution_status = ("completed" if accepted else "not_sent" if state == "not_sent"
+                            else "failed" if (cancelled or native_failed or state == "failed") else "unknown")
         execution_detail = ("原生 result.subtype=success，完整回复已接收" if accepted and reply_complete
                             else "原生 result.subtype=success，回复以流式累计文本兜底" if accepted
                             else "原生取消终态已确认（用户停止），任务未完成" if cancelled
@@ -419,10 +487,21 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         child = subprocess.Popen(args, cwd=cwd, env={**env, "CODEBUDDY_CONFIG_DIR": str(home),
                                                    "ACC_PRODUCT_CONFIG_PATH": str(config),
                                                    "CODEBUDDY_AUTH_TOKEN": token},
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  text=True, encoding="utf-8", errors="replace",
                                  creationflags=NO_WINDOW, start_new_session=os.name != "nt")
+
+        def _read_stderr():
+            if child.stderr is None:
+                return
+            try:
+                for line in child.stderr:
+                    stderr_lines.append(redact(line.rstrip("\r\n")))
+            except (OSError, ValueError):
+                pass
+
         threading.Thread(target=_read_frames, args=(child.stdout, frames), daemon=True).start()
+        threading.Thread(target=_read_stderr, daemon=True).start()
         state = "unknown"
         send({"type": "user", "message": {"role": "user", "content": prompt},
               "parent_tool_use_id": None, "session_id": resume or ""})
@@ -431,14 +510,20 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     except (OSError, ValueError) as exc:
         error = redact(str(exc))
     finally:
-        if child is not None:
-            child.stdin.close()
-            if result is not None:
+        try:
+            if child is not None:
                 try:
-                    child.wait(timeout=4)
-                except subprocess.TimeoutExpired:
+                    if child.stdin is not None:
+                        child.stdin.close()
+                except (OSError, ValueError):
                     pass
-            local_stop = end_process(child)
-        config.unlink(missing_ok=True)
+                if result is not None:
+                    try:
+                        child.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        pass
+                local_stop = end_process(child)
+        finally:
+            config.unlink(missing_ok=True)
 
     return _archive_turn()

@@ -2,61 +2,21 @@
 """Shared runner lifecycle helpers for single-dispatch and workflow runners."""
 from __future__ import annotations
 
-import json
 import os
-import sys
 import traceback
 from pathlib import Path
 
-from . import process_identity
-from .dispatch_contract import LATE_RESULT_SUFFIX
+from . import process_identity, runs_store
 from .storage import now_iso, write_json
 
 
 
 
-def write_runner_pid(target_dir: Path, *, error_tag: str = "E_RUNNER_PID_WRITE_FAILED") -> None:
-    try:
-        meta = {"pid": os.getpid(), "startedAt": now_iso()}
-        created = process_identity.create_time(os.getpid())
-        if created is not None:
-            meta["createTime"] = created
-        write_json(Path(target_dir) / "runner.pid", meta)
-    except Exception as exc:
-        sys.stderr.write(f"{error_tag}: {exc!r}\n")
-
-
-def claim_terminal(out_path: Path, payload: dict) -> bool:
-    """Atomically claim terminal chain-result.json via os.link (first writer wins)."""
-    path = Path(out_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(payload, ensure_ascii=False, indent=2)
-    if not data.strip():
-        raise ValueError("E_EMPTY_TERMINAL_JSON")
-    raw = data.encode("utf-8")
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    try:
-        tmp.write_bytes(raw)
-        try:
-            os.link(str(tmp), str(path))
-        except FileExistsError:
-            return False
-        return True
-    finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-
-
-def commit_normal_result(out_path: Path, chain: dict) -> bool:
-    if claim_terminal(out_path, chain):
-        return True
-    try:
-        write_json(Path(str(out_path) + LATE_RESULT_SUFFIX), chain)
-    except Exception:
-        pass
-    return False
+def write_runner_pid(target_dir: Path) -> None:
+    """Workflow coordinator identity in its project state directory."""
+    pid = os.getpid()
+    meta = {"pid": pid, "startedAt": now_iso(), "createTime": process_identity.create_time(pid)}
+    write_json(Path(target_dir) / "runner.pid", meta)
 
 
 def cancelled_chain(order: dict) -> dict:
@@ -109,19 +69,15 @@ def exception_chain(exc: BaseException) -> dict:
     }
 
 
-def persist_chain_result(chain, order: dict, runs_root: Path) -> str | None:
-    run_id = str(order.get("runId") or "")
-    if not run_id or not isinstance(chain, dict):
-        return None
-    try:
-        write_json(Path(runs_root) / run_id / "chain-result.json", {**chain, "runId": run_id})
-        return None
-    except Exception as exc:
-        return f"E_CHAIN_PERSIST_FAILED: {type(exc).__name__}: {exc}"
+def persist_chain_result(chain: dict, order: dict) -> bool:
+    run_id = order["runId"]
+    latest = runs_store.latest_attempt(run_id)
+    return runs_store.settle_run(run_id, chain,
+                                 attempt_id=latest["attempt_id"] if latest is not None else None)
 
 
 def sync_runtime_order(order: dict, run_dir: Path, backend: str, account: str) -> str | None:
-    """Persist selected backend/account, project rules, and rendered prompt for a dispatch run."""
+    """Resolve the execution order and update its rendered prompt."""
     from . import dispatch_template, project_rules
 
     order["backend"] = backend
@@ -132,11 +88,6 @@ def sync_runtime_order(order: dict, run_dir: Path, backend: str, account: str) -
         order["projectInstructionsFile"] = rules.name
     else:
         order.pop("projectInstructionsFile", None)
-    write_json(run_dir / "order.json", order)
-    write_json(
-        run_dir / "selected-account.json",
-        {"backend": backend, "account": account, "selectedAt": now_iso()},
-    )
     goal = order.get("goal")
     if isinstance(goal, str) and goal.strip() and order.get("promptFile"):
         rendered = dispatch_template.render_dispatch_prompt(order)

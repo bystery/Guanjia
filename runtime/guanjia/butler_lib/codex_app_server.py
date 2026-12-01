@@ -12,10 +12,10 @@ from pathlib import Path
 
 from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NO_WINDOW, redact,
                               same_path)
-from .dispatch_contract import (CANCELLED, COMPLETED, FAILED, NOT_SENT, QUOTA_EXHAUSTED,
-                                QUOTA_PROMPT_REPLY_WARNING, RATE_LIMITED, UNKNOWN,
-                                detect_quota_prompt_reply)
+from .dispatch_contract import (BACKEND_UNAVAILABLE, CANCELLED, COMPLETED, FAILED, NOT_SENT, QUOTA_EXHAUSTED,
+                                RATE_LIMITED, UNKNOWN)
 from .backend_runtime import reply_fields
+from .process_identity import end_process
 from .storage import write_json
 
 CLIENT_INFO = {"name": "guanjia-codex", "title": "guanjia-codex", "version": "1.1.0"}
@@ -39,12 +39,17 @@ _HOST_AUTH_KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY")
 
 # codexErrorInfo 结构化码（大小写不敏感子串）→ 契约错误类别；顺序即优先级。
 _ENUM_KINDS: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("ratelimitexceeded", "serveroverloaded", "flexunavailable"), "rate_limit"),
+    (("version_required",), "upgrade"),
+    (("deactivated_workspace",), "auth"),
+    (("serveroverloaded", "flexunavailable", "responsestreamdisconnected"), "transient"),
+    (("ratelimitexceeded",), "rate_limit"),
     (("usagelimitexceeded", "sessionbudgetexceeded"), "exhausted"),
     (("unauthorized",), "auth"),
 )
 # HTTP 状态码按结构化字段与文案边界兜底；裸数字只认词边界，防 token 数误伤。
 _STATUS_KINDS: tuple[tuple[str, str], ...] = (
+    (r'"(?:httpstatuscode|statuscode|code)"\s*:\s*"?426\b', "upgrade"),
+    (r'"httpstatuscode"\s*:\s*5\d\d', "transient"),
     (r'"httpstatuscode"\s*:\s*401', "auth"),
     (r'"httpstatuscode"\s*:\s*402', "exhausted"),
     (r'"httpstatuscode"\s*:\s*429', "rate_limit"),
@@ -54,7 +59,7 @@ _TEXT_KINDS: tuple[tuple[str, str], ...] = (
     ("usage limit", "exhausted"), ("quota", "exhausted"), ("insufficient", "exhausted"),
     ("rate limit", "rate_limit"), ("too many requests", "rate_limit"),
 )
-_BARE_STATUS = ((r"\b401\b", "auth"), (r"\b402\b", "exhausted"), (r"\b429\b", "rate_limit"))
+_BARE_STATUS = ((r"\bhttp 426\b", "upgrade"), (r"\b401\b", "auth"), (r"\b402\b", "exhausted"), (r"\b429\b", "rate_limit"))
 
 # 服务端带 id 的请求必须应答，否则 app-server 会等回复把连接挂死。
 # 审批/扩权类一律按原沙箱继续，绝不冒充用户批准扩权。
@@ -174,6 +179,7 @@ class _TurnState:
         self.reply = ""
         self.delta = ""
         self.usage: dict = {}
+        self.rate_limits: dict = {}
         self.turn_status = ""
         self.turn_error = None
         self.transient_error = None
@@ -338,7 +344,7 @@ class AppServerSession:
             return result if isinstance(result, dict) else {}
 
     def close(self) -> int | None:
-        """退场：关 stdin → 等真实退出码（≤1s）→ terminate → 关全部管道。"""
+        """退场：关 stdin → 等真实退出码（≤1s）→ end_process（含进程树）→ 关全部管道。"""
         try:
             if self.proc.stdin is not None:
                 self.proc.stdin.close()
@@ -349,16 +355,10 @@ class AppServerSession:
             code = self.proc.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
             try:
-                self.proc.terminate()
-            except OSError:
+                end_process(self.proc)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
-            try:
-                self.proc.wait(timeout=5)
-            except (subprocess.TimeoutExpired, OSError):
-                try:
-                    self.proc.kill()
-                except OSError:
-                    pass
+            code = self.proc.poll()
         except OSError:
             pass
         for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
@@ -381,6 +381,10 @@ def spawn(exe, home, cwd: Path) -> subprocess.Popen:
 def _dispatch(state: _TurnState, frame: dict) -> None:
     method = str(frame.get("method") or "")
     params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
+    if method == "account/rateLimits/updated":
+        if isinstance(params.get("rateLimits"), dict):
+            state.rate_limits = params["rateLimits"]
+        return
     if not _belongs(state, method, params):
         return
     if method == "turn/started":
@@ -501,6 +505,16 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         out = {**fields, "native_session_id": state.thread_id, "usage": state.usage or {},
                "elapsed_ms": int((time.monotonic() - started) * 1000),
                "steerCount": state.steer_count, "cancelForwarded": sent_cancel}
+        if state.rate_limits:
+            out["rateLimits"] = state.rate_limits
+            exhausted_resets = [
+                window["resetsAt"] for key in ("primary", "secondary")
+                if isinstance(window := state.rate_limits.get(key), dict)
+                and type(window.get("usedPercent")) in (int, float) and window["usedPercent"] >= 100
+                and type(window.get("resetsAt")) in (int, float)
+            ]
+            if exhausted_resets and fields.get("error_code") == QUOTA_EXHAUSTED:
+                out.setdefault("resetsAt", max(exhausted_resets))
         if effective:
             out["effectiveConfig"] = effective
         if state.cwd_readback:
@@ -543,6 +557,10 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         kind = classify_error(state.turn_error)
         if kind == "auth":
             quota_fields = {"error_code": "E_ACCOUNT_AUTH_REQUIRED"}
+        elif kind == "upgrade":
+            quota_fields = {"error_code": BACKEND_UNAVAILABLE}
+        elif kind == "transient":
+            quota_fields = {"error_code": "E_BACKEND_TRANSIENT"}
         elif kind == "exhausted":
             quota_fields = {"error_code": QUOTA_EXHAUSTED, "quotaObserved": True,
                             "quotaKind": "exhausted"}
@@ -554,8 +572,8 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         if kind in ("exhausted", "rate_limit"):
             quota_fields.update(_quota_retry_fields(state.turn_error))
         return _receipt(accepted=False, dispatchState=FAILED,
-                        error=redact(_error_message(state.turn_error)
-                                     or f"turn ended with status {state.turn_status}"),
+                        error=("请升级 Codex CLI：" if kind == "upgrade" else "") +
+                              redact(_error_message(state.turn_error) or f"turn ended with status {state.turn_status}"),
                         **quota_fields, **_turn_reply(state, False))
 
     def _start_native_turn() -> None:
@@ -694,6 +712,10 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         # 统一队列按 rate_limited 短喘息处理。
         if exc.kind == "auth":
             fields = {"error_code": "E_ACCOUNT_AUTH_REQUIRED"}
+        elif exc.kind == "upgrade":
+            fields = {"error_code": BACKEND_UNAVAILABLE}
+        elif exc.kind == "transient":
+            fields = {"error_code": "E_BACKEND_TRANSIENT"}
         elif exc.kind == "exhausted":
             fields = {"error_code": QUOTA_EXHAUSTED, "quotaObserved": True,
                       "quotaKind": "exhausted"}
@@ -702,7 +724,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                       "quotaKind": "rate_limit"}
         else:
             fields = {"error_code": "E_NATIVE_TURN_INCOMPLETE"}
-        fields["error"] = redact(str(exc))
+        fields["error"] = ("请升级 Codex CLI：" if exc.kind == "upgrade" else "") + redact(str(exc))
         if exc.kind in ("exhausted", "rate_limit"):
             fields["dispatchState"] = NOT_SENT if not sent else UNKNOWN
             fields.update(_quota_retry_fields(exc.payload))
@@ -716,14 +738,6 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
             exit_code = session.close()
             receipt["exit_code"] = exit_code if exit_code is not None else session.proc.poll()
 
-    # 配额假完成检出：completed 回执的 reply 是配额/订阅罐头提示时标注
-    # deliveryUncertain，交主控核对 reply 全文后处置，不当成功验收。
-    if receipt.get("accepted") is True and receipt.get("dispatchState") == COMPLETED:
-        uncertainty = detect_quota_prompt_reply(receipt.get("reply"))
-        if uncertainty is not None:
-            receipt["deliveryUncertain"] = True
-            receipt["deliveryUncertainty"] = uncertainty
-            receipt["warnings"] = [*(receipt.get("warnings") or []), QUOTA_PROMPT_REPLY_WARNING]
     return receipt
 
 

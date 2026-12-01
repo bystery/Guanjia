@@ -12,9 +12,8 @@ from .storage import site_lock
 
 # 并发建立会话的进程数上限。
 MAX_CONCURRENT_SESSION_SETUPS = 2
-# 排队等待预算（秒）：远大于单次会话建立耗时，等待者仍能在预算内递补；
-# 超时如实抛 TimeoutError，由上层按现有 setup 超时语义处理。
-DEFAULT_GATE_TIMEOUT_S = 600.0
+# 默认非阻塞试探：槽位满时由调用方返回 E_BACKEND_QUEUED 交由队列释放并发槽重排。
+DEFAULT_GATE_TIMEOUT_S = 0.0
 # 全忙重试间隔（秒）。
 POLL_S = 0.05
 

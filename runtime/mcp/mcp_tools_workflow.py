@@ -43,6 +43,9 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
             return {"ok": False, "error": "E_BAD_PLAN",
                     "detail": "taskId 不合法（须为 1-64 位字母/数字/下划线/连字符）: %r"
                               % (t.get("id"),)}
+        if orders.has_model_settings(t):
+            return {"ok": False, "error": orders.PANEL_MODEL_SETTINGS_CODE,
+                    "detail": f"task[{t['id']}]：{orders.PANEL_MODEL_SETTINGS_DETAIL}"}
         raw_backend = t.get("backend")
         if raw_backend is not None and not isinstance(raw_backend, str):
             return {"ok": False, "error": "E_BAD_BACKEND",
@@ -69,8 +72,7 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
                 return {"ok": False, "error": error, "detail": t.get("id")}
             if managed or t.get("expectedReply") is not None:
                 adapter = get_backend(backend)
-                if (not adapter.managed_run
-                        or t.get("effort") not in (None, "product_default", *adapter.managed_efforts)):
+                if not adapter.managed_run:
                     return {"ok": False, "error": "E_MANAGED_OPTIONS", "detail": t.get("id")}
             t["backend"] = backend
         t_cwd = str(t.get("cwd") or "").strip()
@@ -233,20 +235,14 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
         "summaryFile": str(summary_path),
     })
 
-    watcher = Path(__file__).with_name("watch_workflow.py")
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    watch_prog = str(pythonw if (os.name == "nt" and pythonw.is_file()) else sys.executable)
-    monitor_info = {
-        "program": watch_prog,
-        "args": ["-X", "utf8", str(watcher), str(state_dir)],
-    }
+    monitor_info = _completion_monitor(state_dir)
     receipt = {
         "workflowId": state_dir.name, "stateDir": str(state_dir),
         "planFile": str(plan_path), "summaryFile": str(summary_path),
         "runnerLog": str(log_path),
         "status": "workflow_submitted_async",
         "completionMonitor": monitor_info,
-        "note": (f"立即把 {watcher} {state_dir}（见 completionMonitor）挂成宿主后台任务；"
+        "note": (f"立即把 {monitor_info['args'][2]} {state_dir}（见 completionMonitor）挂成宿主后台任务；"
                  "workflow-summary.json 落盘时它输出完成事件并退出（唤醒主会话）。"
                  '也可用 guanjia_status(cwd=<stateDir>, detail="full") 查询编排现状'
                  "（orchestrator-state.json）；结果摘要在 <stateDir>/workflow-summary.json"),
@@ -353,6 +349,17 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
         "workflowId": str(entry.get("workflowId") or ""),
         "stateDir": str(state_dir), "summaryFile": summary_path,
         "resumeLog": str(log_path),
+        "completionMonitor": _completion_monitor(state_dir),
         "note": ("续跑已分离启动（--resume），回执稍后落 summaryFile；编排现状用 "
                  'guanjia_status(cwd=<stateDir>, detail="full") 轮询'),
+    }
+
+
+def _completion_monitor(state_dir: Path) -> dict:
+    watcher = Path(__file__).with_name("watch_workflow.py")
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    watch_prog = str(pythonw if (os.name == "nt" and pythonw.is_file()) else sys.executable)
+    return {
+        "program": watch_prog,
+        "args": ["-X", "utf8", str(watcher), str(state_dir)],
     }

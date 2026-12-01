@@ -580,20 +580,25 @@ class GeminiAdapter(SiteAdapterBase):
             content_preserved = False
             if bool(d.get("stopPresent")):
                 adapter._stop_seen_present = True
+                adapter._no_stop_last_text = None
             elif raw_text and adapter._stop_seen_present:
                 status = "completed"
                 evidence = completion_proof(
                     reply_id, "stop_button_seen_present_then_absent_with_nonempty_reply",
                     observed_pre_terminal=True)
                 content_preserved = extraction.content_preserved
-            elif raw_text:
-                # Fast reply completed before stop button was observed; history is still blocked by post-user-query binding & prior_assistant_keys
-                adapter._first_sample_already_terminal = True
-                status = "completed"
-                evidence = completion_proof(
-                    reply_id, "nonempty_reply_with_no_stop_button_observed",
-                    observed_pre_terminal=False)
-                content_preserved = extraction.content_preserved
+            elif raw_text and text:
+                # 无 stop 按钮时至少要求连续两次非空文本完全稳定，防止首屏刚起流即提前截断。
+                prev_text = getattr(adapter, "_no_stop_last_text", None)
+                if prev_text == text:
+                    adapter._first_sample_already_terminal = True
+                    status = "completed"
+                    evidence = completion_proof(
+                        reply_id, "nonempty_reply_with_no_stop_button_observed",
+                        observed_pre_terminal=False)
+                    content_preserved = extraction.content_preserved
+                else:
+                    adapter._no_stop_last_text = text
             assistant_key = d.get("panelKey") or turn_scoped_key("gemi", binding.user_message_id)
             return bound_frame(binding, reply_id, text=text, raw_html=d.get("html", ""),
                                status=status, evidence=evidence,

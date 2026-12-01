@@ -340,16 +340,18 @@ def picker_actions(ctx: McpContext, scope: str | None) -> dict:
 
 def _tool_picker(ctx: McpContext, args: dict) -> dict:
     scope = ctx.session_scope(args, picker=True)
-    picker = ctx.local_pickers.get(scope)
-    if picker is None or picker.key is None:
-        picker = ctx.local_pickers.get(ctx.connection_scope)
-    if picker is None or picker.key is None:
-        fresh, reused = LocalPicker.attach_or_create(ctx.picker_page, picker_actions(ctx, scope))
-        if reused:
-            sys.stderr.write(f"已有健康的管家面板在 {fresh.url} 运行，复用\n")
-        else:
-            ctx.local_pickers[scope] = fresh
-        picker = fresh
+    with ctx.picker_start_lock:
+        with ctx.local_pickers_lock:
+            picker = ctx.local_pickers.get(scope)
+            if picker is None or picker.key is None:
+                picker = ctx.local_pickers.get(ctx.connection_scope)
+        if picker is None or picker.key is None:
+            picker, reused = LocalPicker.attach_or_create(ctx.picker_page, picker_actions(ctx, scope))
+            if reused:
+                sys.stderr.write(f"已有健康的管家面板在 {picker.url} 运行，复用\n")
+            else:
+                with ctx.local_pickers_lock:
+                    ctx.local_pickers[scope] = picker
     return {
         **_picker_state(scope),
         "panelUrl": picker.url,
@@ -367,13 +369,14 @@ def _tool_picker_action(ctx: McpContext, args: dict) -> dict:
             backend_scope(values["backend"])
         except ValueError as exc:
             raise _ToolError("E_BAD_BACKEND", "未知执行者") from exc
-    for picker in ctx.local_pickers.values():
-        if picker.key == key:
-            try:
-                return picker.actions[name](values)
-            except ValueError as exc:
-                raise _ToolError("E_PANEL_INPUT_INVALID", str(exc)) from exc
-    raise _ToolError("E_PICKER_SCOPE", "请从当前会话重新打开设置")
+    with ctx.local_pickers_lock:
+        action = next((picker.actions[name] for picker in ctx.local_pickers.values() if picker.key == key), None)
+    if action is None:
+        raise _ToolError("E_PICKER_SCOPE", "请从当前会话重新打开设置")
+    try:
+        return action(values)
+    except ValueError as exc:
+        raise _ToolError("E_PANEL_INPUT_INVALID", str(exc)) from exc
 
 
 def _tool_probe(args: dict) -> dict:

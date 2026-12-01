@@ -19,9 +19,10 @@ export function capturePartial(adapter, out) {
 
 export function classifyTurnError(err, out) {
   const message = String((err && err.message) || err || '');
-  if (err?.code === 'E_ACCOUNT_AUTH_REQUIRED') {
+  if (['E_ACCOUNT_AUTH_REQUIRED', 'E_ACCOUNT_MODEL_UNAVAILABLE',
+       'E_BACKEND_TRANSIENT'].includes(err?.code)) {
     out.error_code = err.code;
-    out.dispatchState = 'not_sent';
+    if (err.beforeSend !== false) out.dispatchState = 'not_sent';
   } else if (/has no model|set_model error/i.test(message)) {
     out.error_code = 'E_ACCOUNT_MODEL_UNAVAILABLE';
     out.dispatchState = 'not_sent';
@@ -149,19 +150,14 @@ export async function runQoderTurn({
     out.reply = turn.reply || '';
     Object.assign(out, qoderReceipt(adapter));
     out.turn = { isError: turn.isError, usage: turn.usage, replyFull: turn.reply };
-    out.usage = standaloneCli
-      ? (turn.usage || null)
-      : {
-          cost_usd: 'teams_included_quota_credits（非现金）',
-          credits: turn.usage && turn.usage.credits !== undefined ? turn.usage.credits : 'unknown',
-          tokens: 'result.usage 恒 0（产品限制）',
-        };
+    if (turn.usage != null) out.usage = turn.usage;
     out.diagnostics = adapter.getDiagnostics();
     out.diag = out.diagnostics;
-    out.ok = standaloneCli ? (turn.accepted === true && !turn.isError) : (!turn.isError && !!(turn.reply || '').trim());
+    out.ok = !out.error_code && !turn.isError
+      && (standaloneCli ? turn.accepted === true : !!(turn.reply || '').trim());
     out.accepted = out.ok;
     if (out.accepted) out.dispatchState = 'completed';
-    if (!out.ok) out.error = 'E_TURN_FAILED_OR_EMPTY';
+    if (!out.ok && !out.error) out.error = '原生结果失败或未返回正文';
     out.status = out.ok ? 'PASS' : 'FAILED';
     exitCode = out.ok ? 0 : 1;
   } catch (err) {

@@ -38,7 +38,9 @@ def sanitize_text(text: str) -> str:
     """Redact tokens/cookies/credentials from free text (logs, metadata)."""
     if not text:
         return text
-    out = _KV_RE.sub(lambda m: m.group(1) + _REDACTED, text)
+    from ..backend_runtime import redact
+
+    out = _KV_RE.sub(lambda m: m.group(1) + _REDACTED, redact(text))
     out = _BEARER_RE.sub("Bearer " + _REDACTED, out)
     out = _SK_KEY_RE.sub(_REDACTED, out)
     out = _URL_SECRET_RE.sub(lambda m: m.group(1) + _REDACTED, out)

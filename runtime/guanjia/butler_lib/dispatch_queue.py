@@ -3,13 +3,15 @@
 
 Account states are derived purely from timestamps:
   ACTIVE / BUSY_PAUSE(busyUntil) / SKIPPED_12H(skippedUntil) / DISABLED.
-Model-level skips live in ``modelSkippedUntil`` (12h). Admission logic is
+Model-level cooldowns live in ``modelSkippedUntil``. Admission logic is
 centralized in ``_admission`` and shared across ``tier1_refusal``,
 ``snapshot``, ``_pool_availability``, and slot scheduling.
 """
 from __future__ import annotations
 
+import math
 import os
+import random
 import time
 from pathlib import Path
 
@@ -18,6 +20,8 @@ from .accounts import credential_ok
 from .backends import REGISTRY, account_pool, backend_name, get_backend
 from . import dispatch_contract as contract
 from . import queue_store as store
+from . import runs_store
+from .executor_contract import ALL_CATEGORIES, valid_reset_epoch
 from .runtime_config import panel_url
 from .process_identity import create_time, is_alive
 from .storage import now_iso, write_json
@@ -34,21 +38,15 @@ DEFAULT_MAX_ACCOUNT_IN_FLIGHT = store.DEFAULT_MAX_ACCOUNT_IN_FLIGHT
 MAX_FAILS = 3
 SKIP_12H_S = 12 * 3600.0
 RATE_LIMIT_DEFAULT_S = 45.0
-RATE_LIMIT_MIN_S = 30.0
-RATE_LIMIT_MAX_S = 60.0
+RATE_LIMIT_MAX_S = 1800.0
+FAILURE_WINDOW_S = 1800.0
 LAUNCH_GAP_S = 1.5
 
 STATUS_ACTIVE = store.STATUS_ACTIVE
 STATUS_BUSY_PAUSE = store.STATUS_BUSY_PAUSE
 STATUS_SKIPPED_12H = store.STATUS_SKIPPED_12H
 STATUS_DISABLED = store.STATUS_DISABLED
-CATEGORIES = frozenset({
-    "model_unavailable",
-    "rate_limited",
-    "account_unavailable",
-    "ok",
-    "task_failed",
-})
+CATEGORIES = ALL_CATEGORIES
 CONTINUE_UNAVAILABLE_TEXT = "原续聊账号当前不可用（冷却/跳过中），请新开非续聊任务由队列重新分配"
 
 def _config_view(config: dict) -> dict:
@@ -121,7 +119,7 @@ def _admission(backend, account_entry: dict, astate: dict, now: float) -> str | 
     if ordered:
         skips = astate.get("modelSkippedUntil") or {}
         if not any(store.as_float(skips.get(contract.normalize_model_id(model))) <= now for model in ordered):
-            return "全部已配模型均在 12 小时跳过窗内"
+            return "全部已配模型仍在冷却"
     return None
 
 
@@ -177,7 +175,8 @@ def _availability_reason(avail: dict) -> tuple[bool, str | None]:
     return True, None
 
 
-def _candidates(conn, now: float, counts: dict, excluded: set, *, backend_filter: str | None = None) -> tuple[list, float | None, bool]:
+def _candidates(conn, now: float, counts: dict, excluded: set, *, backend_filter: str | None = None,
+                account_filter: str | None = None) -> tuple[list, float | None, bool]:
     cfg = store.read_config(conn)
     if sum(counts.values()) >= store.max_concurrency(cfg):
         return [], None, True
@@ -197,6 +196,8 @@ def _candidates(conn, now: float, counts: dict, excluded: set, *, backend_filter
         capacity[backend] = 0
         for entry in _pool_entries(backend):
             account = entry["account"]
+            if account_filter is not None and account != account_filter:
+                continue
             state = store.normalize_state(store.account_state(conn, backend, account), now)
             if _admission(backend, entry, state, now) is not None:
                 continue
@@ -265,8 +266,11 @@ def _poll_pending(conn, entry, pid, created, now, excluded: set) -> dict:
         if issue is not None:
             store.remove_pending(conn, run_id)
             return {"state": "evicted", "error_code": "E_CONTINUE_ACCOUNT_UNAVAILABLE", "error": issue}
-    candidates, wait_until, capacity_blocked = _candidates(conn, now, store.slot_counts(conn), excluded)
-    earlier = store.pending_before(conn, entry)
+    earlier = store.pending_before(conn, entry, now)
+    if entry["ready_at"] > now:
+        return {"state": "queued", "position": len(earlier), "waitUntil": entry["ready_at"], "retryable": True}
+    counts = store.slot_counts(conn)
+    candidates, wait_until, capacity_blocked = _candidates(conn, now, counts, excluded)
     reserved = {}
     for waiter in earlier:
         hit = _pick(waiter, candidates, reserved)
@@ -275,6 +279,16 @@ def _poll_pending(conn, entry, pid, created, now, excluded: set) -> dict:
             reserved[key] = reserved.get(key, 0) + 1
     hit = _pick(entry, candidates, reserved)
     if hit is None:
+        if backend is not None:
+            rel_candidates, rel_wait, rel_blocked = _candidates(
+                conn, now, counts, excluded, backend_filter=backend, account_filter=account
+            )
+            return {
+                "state": "queued",
+                "position": len(earlier),
+                "waitUntil": rel_wait,
+                "retryable": bool(rel_candidates) or rel_wait is not None or rel_blocked,
+            }
         return {
             "state": "queued", "position": len(earlier), "waitUntil": wait_until,
             "retryable": bool(candidates) or wait_until is not None or capacity_blocked,
@@ -308,12 +322,24 @@ def _repick_wait(wait_until, retryable: bool) -> dict:
     }
 
 
+def defer_slot(run_id: str, delay: float, *, pinned_backend=None, pinned_account=None) -> None:
+    """Yield the active slot and queue this run for a retry after the provider's delay."""
+    pid = os.getpid()
+    created = create_time(pid)
+    with db.transaction() as conn:
+        now = time.time()
+        store.remove_slot(conn, run_id)
+        store.enqueue(conn, run_id, now, pinned_backend, pinned_account, pid=pid, created=created,
+                      ready_at=now + delay)
+
+
 def repick_slot(
     run_id: str,
     *,
     excluded_accounts=None,
     acquire_if_absent: bool = False,
     pinned_backend: str | None = None,
+    pinned_account: str | None = None,
 ) -> dict:
     """Transfer the active slot or queue for another eligible account atomically."""
     pid = os.getpid()
@@ -327,7 +353,7 @@ def repick_slot(
         if store.active_slot(conn, run_id) is not None:
             counts = store.slot_counts(conn, excluding=run_id)
             candidates, wait_until, capacity_blocked = _candidates(
-                conn, now, counts, excluded, backend_filter=backend_only
+                conn, now, counts, excluded, backend_filter=backend_only, account_filter=pinned_account
             )
             if candidates:
                 hit = candidates[0]
@@ -338,20 +364,20 @@ def repick_slot(
             store.remove_slot(conn, run_id)
             retryable = wait_until is not None or capacity_blocked
             if retryable:
-                store.enqueue(conn, run_id, now, backend_only, None, pid=pid, created=created)
+                store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created)
             return _repick_wait(wait_until, retryable)
 
         entry = store.pending_entry(conn, run_id)
         if entry is None:
             if not acquire_if_absent:
                 return {"state": "absent"}
-            store.enqueue(conn, run_id, now, backend_only, None, pid=pid, created=created)
+            store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created)
             entry = store.pending_entry(conn, run_id)
         decision = _poll_pending(conn, entry, pid, created, now, excluded)
         if decision["state"] == "queued":
             if not decision["retryable"]:
                 store.remove_pending(conn, run_id)
-            return _repick_wait(decision["waitUntil"], decision["retryable"])
+            return {**_repick_wait(decision["waitUntil"], decision["retryable"]), "position": decision["position"]}
         if decision["state"] == "evicted":
             return {**decision, "state": "wait", "waitUntil": None, "retryable": False}
         return decision
@@ -408,7 +434,7 @@ def _account_doc(conn, backend, account, astate: dict, now: float) -> dict:
         "skippedUntil": store.as_float(astate.get("skippedUntil")),
         "reason": str(astate.get("skipReason") or ""),
         "accountFailCount": store.as_int(astate.get("accountFailCount")),
-        "rateLimitStreak": store.as_int(astate.get("rateLimitStreak")),
+        "transientFailCount": store.as_int(astate.get("transientFailCount")),
         "modelFailCount": dict(astate.get("modelFailCount") or {}),
         "modelSkippedUntil": dict(astate.get("modelSkippedUntil") or {}),
         "inFlight": store.account_in_flight(conn, backend, account),
@@ -422,7 +448,9 @@ def record_outcome(
     category: str,
     model: str | None = None,
     retry_after_s: float | None = None,
+    reset_at: float | None = None,
     reason: str = "",
+    model_scoped: bool = False,
 ) -> dict:
     backend = _require_backend(backend)
     account = store.require_str(account, "account")
@@ -430,41 +458,62 @@ def record_outcome(
         raise ValueError(f"未知结局分类: {category!r}")
     if model is not None and not isinstance(model, str):
         raise ValueError("model 必须是字符串或 None")
+    if retry_after_s is not None and (type(retry_after_s) not in (int, float)
+                                      or not math.isfinite(retry_after_s) or retry_after_s <= 0):
+        raise ValueError("retry_after_s 必须是有限正数或 None")
+    if category in ("queued", "task_failed"):
+        with db.connect() as conn:
+            now = time.time()
+            state = store.normalize_state(store.account_state(conn, backend, account), now)
+            return _account_doc(conn, backend, account, state, now)
+
     with db.transaction() as conn:
         now = time.time()
         astate = store.normalize_state(store.account_state(conn, backend, account), now)
         if category == "ok":
             astate["accountFailCount"] = 0
-            astate["rateLimitStreak"] = 0
-            astate["modelFailCount"] = {}
-            astate["skipReason"] = ""
-        elif category == "task_failed":
-            pass
-        elif category == "model_unavailable":
+            astate["transientFailCount"] = 0
+            astate["modelFailCount"].pop(contract.normalize_model_id(model), None)
+            if not (astate["skippedUntil"] > now or astate["busyUntil"] > now):
+                astate["skipReason"] = ""
+        elif category == "model_unavailable" or (category == "rate_limited" and model_scoped):
             model_id = contract.normalize_model_id(model)
             if not model_id:
-                raise ValueError("model_unavailable 必须提供有效 model")
-            fail_count = store.as_int(astate["modelFailCount"].get(model_id)) + 1
-            astate["modelFailCount"][model_id] = fail_count
-            if fail_count >= MAX_FAILS:
-                astate["modelSkippedUntil"][model_id] = now + SKIP_12H_S
-            astate["skipReason"] = reason or "模型不可用"
+                raise ValueError(f"{category} 必须提供有效 model")
+            until = 0.0
+            if category == "rate_limited":
+                delay = min(RATE_LIMIT_MAX_S, retry_after_s or RATE_LIMIT_DEFAULT_S)
+                until = now + delay * random.uniform(0.75, 1.25)
+            elif valid_reset_epoch(reset_at, now):
+                until = reset_at + random.uniform(1.0, 15.0)
+                astate["modelFailCount"][model_id] = 0
+            elif astate["modelSkippedUntil"].get(model_id, 0) <= now:
+                count = astate["modelFailCount"].get(model_id, 0) + 1
+                astate["modelFailCount"][model_id] = count
+                if count >= MAX_FAILS:
+                    until = now + SKIP_12H_S * random.uniform(0.75, 1.25)
+            if until > 0:
+                astate["modelSkippedUntil"][model_id] = max(until, astate["modelSkippedUntil"].get(model_id, 0))
+            if astate["skippedUntil"] <= now and astate["busyUntil"] <= now:
+                astate["skipReason"] = reason or "模型暂不可用"
         elif category == "rate_limited":
-            retry = retry_after_s if retry_after_s else RATE_LIMIT_DEFAULT_S
-            if type(retry) not in (int, float):
-                retry = RATE_LIMIT_DEFAULT_S
-            retry = min(RATE_LIMIT_MAX_S, max(RATE_LIMIT_MIN_S, float(retry)))
-            astate["busyUntil"] = now + retry
-            astate["rateLimitStreak"] = store.as_int(astate.get("rateLimitStreak")) + 1
-            astate["skipReason"] = reason or "触发速率限制"
-            if astate["rateLimitStreak"] >= MAX_FAILS:
-                astate["skippedUntil"] = now + SKIP_12H_S
-                astate["rateLimitStreak"] = 0
-        else:
-            astate["accountFailCount"] = store.as_int(astate.get("accountFailCount")) + 1
-            astate["rateLimitStreak"] = 0
+            delay = min(RATE_LIMIT_MAX_S, retry_after_s or RATE_LIMIT_DEFAULT_S)
+            astate["busyUntil"] = max(astate["busyUntil"], now + delay * random.uniform(0.75, 1.25))
+            if astate["skippedUntil"] <= now:
+                astate["skipReason"] = reason or "触发速率限制"
+        elif category == "transient":
+            count = astate["transientFailCount"] + 1
+            astate["transientFailCount"] = count
+            delay = min(600.0, 30.0 * 2 ** min(count - 1, 5))
+            astate["busyUntil"] = max(astate["busyUntil"], now + delay * random.uniform(0.75, 1.25))
+            if astate["skippedUntil"] <= now:
+                astate["skipReason"] = reason or "上游暂时异常"
+        elif category == "account_unavailable":
+            count = astate["accountFailCount"] if now - astate["lastAccountFailAt"] <= FAILURE_WINDOW_S else 0
+            astate["accountFailCount"] = count + 1
+            astate["lastAccountFailAt"] = now
             astate["skipReason"] = reason or "账号不可用"
-            if astate["accountFailCount"] >= MAX_FAILS:
+            if count + 1 >= MAX_FAILS and astate["skippedUntil"] <= now:
                 astate["skippedUntil"] = now + SKIP_12H_S
         store.save_account_state(conn, backend, account, astate)
         return _account_doc(conn, backend, account, astate, now)
@@ -587,66 +636,70 @@ def admit(run_id: str, *, pinned_backend=None, pinned_account=None) -> dict:
         return {"accepted": False, "error_code": "E_QUEUE_BAD_RUN_ID", "error": "缺少有效 runId，无法入队"}
 
     with db.transaction() as conn:
-        now = time.time()
-        store.reap_dead(conn, is_alive, now - ORPHAN_PENDING_S)
-        if store.active_slot(conn, run_id) is not None:
+        return admit_in_transaction(conn, run_id, pinned_backend=pinned_backend, pinned_account=pinned_account)
+
+
+def admit_in_transaction(conn, run_id: str, *, pinned_backend=None, pinned_account=None) -> dict:
+    now = time.time()
+    store.reap_dead(conn, is_alive, now - ORPHAN_PENDING_S)
+    if store.active_slot(conn, run_id) is not None:
+        return {
+            "accepted": False,
+            "error_code": "E_DUPLICATE_REQUEST",
+            "error": "该 runId 已在统一队列执行中，拒绝重复入队",
+        }
+    entry = store.pending_entry(conn, run_id)
+    if entry is not None:
+        return {"accepted": True, "queued": True, "position": store.pending_position(conn, entry)}
+    pinned_b = pinned_backend.strip() if isinstance(pinned_backend, str) and pinned_backend.strip() else None
+    pinned_a = pinned_account.strip() if isinstance(pinned_account, str) and pinned_account.strip() else None
+    if pinned_a:
+        if not (pinned_b and pinned_b in _cli_backends()):
             return {
                 "accepted": False,
-                "error_code": "E_DUPLICATE_REQUEST",
-                "error": "该 runId 已在统一队列执行中，拒绝重复入队",
+                "error_code": "E_CONTINUE_ACCOUNT_UNAVAILABLE",
+                "error": CONTINUE_UNAVAILABLE_TEXT,
             }
-        entry = store.pending_entry(conn, run_id)
-        if entry is not None:
-            return {"accepted": True, "queued": True, "position": store.pending_position(conn, entry)}
-        pinned_b = pinned_backend.strip() if isinstance(pinned_backend, str) and pinned_backend.strip() else None
-        pinned_a = pinned_account.strip() if isinstance(pinned_account, str) and pinned_account.strip() else None
-        if pinned_a:
-            if not (pinned_b and pinned_b in _cli_backends()):
-                return {
-                    "accepted": False,
-                    "error_code": "E_CONTINUE_ACCOUNT_UNAVAILABLE",
-                    "error": CONTINUE_UNAVAILABLE_TEXT,
-                }
-            issue = _pinned_continue_issue(conn, pinned_b, pinned_a, now)
-            if issue is not None:
-                return {
-                    "accepted": False,
-                    "error_code": "E_CONTINUE_ACCOUNT_UNAVAILABLE",
-                    "error": issue,
-                }
-        elif pinned_b:
-            if pinned_b not in _cli_backends():
-                return {
-                    "accepted": False,
-                    "error_code": "E_UNKNOWN_BACKEND",
-                    "error": f"未知或不支持队列调度的执行者: {pinned_b}",
-                }
-        avail = _pool_availability(conn, now=now, backend_filter=pinned_b)
-        if avail["serviceable"] == 0 and avail["busyEarliest"] is None:
-            detail = (
-                f"管家面板全局配置未启用任何执行者，请打开 {panel_url()} 勾选"
-                if avail["enabled"] == 0 and avail["deniedAccounts"]
-                else "没有任何启用的 CLI 账号"
-                if avail["enabled"] == 0
-                else "启用的账号全部处于 12 小时跳过/停用状态"
-                if avail["skippedAccounts"]
-                else "启用的账号全部停用或未完成登录（凭据缺失）"
-            )
+        issue = _pinned_continue_issue(conn, pinned_b, pinned_a, now)
+        if issue is not None:
             return {
                 "accepted": False,
-                "error_code": "E_QUEUE_ZERO_ACCOUNTS",
-                "error": f"统一队列无可用账号：{detail}。请打开面板 {panel_url()} 完成配置后再派工",
+                "error_code": "E_CONTINUE_ACCOUNT_UNAVAILABLE",
+                "error": issue,
             }
-        store.enqueue(
-            conn, run_id, now,
-            pinned_backend.strip() if pinned_backend else None,
-            pinned_account.strip() if pinned_account else None,
+    elif pinned_b:
+        if pinned_b not in _cli_backends():
+            return {
+                "accepted": False,
+                "error_code": "E_UNKNOWN_BACKEND",
+                "error": f"未知或不支持队列调度的执行者: {pinned_b}",
+            }
+    avail = _pool_availability(conn, now=now, backend_filter=pinned_b)
+    if avail["serviceable"] == 0 and avail["busyEarliest"] is None:
+        detail = (
+            f"管家面板全局配置未启用任何执行者，请打开 {panel_url()} 勾选"
+            if avail["enabled"] == 0 and avail["deniedAccounts"]
+            else "没有任何启用的 CLI 账号"
+            if avail["enabled"] == 0
+            else "启用的账号全部处于 12 小时跳过/停用状态"
+            if avail["skippedAccounts"]
+            else "启用的账号全部停用或未完成登录（凭据缺失）"
         )
-        return {"accepted": True, "queued": True,
-                "position": store.pending_position(conn, store.pending_entry(conn, run_id))}
+        return {
+            "accepted": False,
+            "error_code": "E_QUEUE_ZERO_ACCOUNTS",
+            "error": f"统一队列无可用账号：{detail}。请打开面板 {panel_url()} 完成配置后再派工",
+        }
+    store.enqueue(
+        conn, run_id, now,
+        pinned_backend.strip() if pinned_backend else None,
+        pinned_account.strip() if pinned_account else None,
+    )
+    return {"accepted": True, "queued": True,
+            "position": store.pending_position(conn, store.pending_entry(conn, run_id))}
 
 
-def _remove_run(run_id: str) -> None:
+def release_run(run_id: str) -> None:
     with db.transaction() as conn:
         store.remove_pending(conn, run_id)
         store.remove_slot(conn, run_id)
@@ -682,20 +735,17 @@ def run_queued(
     if cancel_requested is None:
         cancel_requested = lambda: False
     run_dir = Path(run_dir)
-    heartbeat = run_dir / RUN_HEARTBEAT_FILENAME
     runner_pid = os.getpid()
     runner_created = create_time(runner_pid)
     try:
         while True:
             if cancel_requested():
-                _remove_run(run_id)
-                heartbeat.unlink(missing_ok=True)
+                release_run(run_id)
                 return {"state": "cancelled", "runId": run_id}
             decision = _poll_once(run_id, runner_pid, runner_created)
             if decision["state"] == "launch":
                 break
             if decision["state"] == "evicted":
-                heartbeat.unlink(missing_ok=True)
                 return {
                     "state": "refused",
                     "runId": run_id,
@@ -706,12 +756,9 @@ def run_queued(
                 verdict = admit(
                     run_id,
                     pinned_backend=order.get("pinnedBackend"),
-                    pinned_account=order.get("pinnedAccount")
-                    or order.get("account")
-                    or order.get("managedAccount"),
+                    pinned_account=order.get("pinnedAccount") or order.get("managedAccount"),
                 )
                 if not verdict.get("accepted"):
-                    heartbeat.unlink(missing_ok=True)
                     return {
                         "state": "refused",
                         "runId": run_id,
@@ -719,10 +766,7 @@ def run_queued(
                         "error": verdict.get("error"),
                     }
                 continue
-            write_json(
-                heartbeat,
-                {"state": "queued", "position": int(decision.get("position") or 0), "updatedAt": now_iso()},
-            )
+            runs_store.set_queue_state(run_id, "queued", position=decision.get("position"))
             if on_wait is not None:
                 on_wait(int(decision.get("position") or 0))
             wait_until = decision.get("waitUntil")
@@ -731,8 +775,7 @@ def run_queued(
                 delay = max(0.05, min(POLL_INTERVAL_S, float(wait_until) - time.time() + 0.05))
             time.sleep(delay)
     except Exception:
-        _remove_run(run_id)
-        heartbeat.unlink(missing_ok=True)
+        release_run(run_id)
         raise
 
     backend, account = decision["backend"], decision["account"]
@@ -746,13 +789,12 @@ def run_queued(
                 break
             time.sleep(min(remaining, 0.5))
         _prepare_order(order, backend, account, run_dir)
-        write_json(heartbeat, {"state": "running", "launchedAt": now_iso()})
+        runs_store.set_queue_state(run_id, "running", backend=backend, account=account)
         if on_launch is not None:
             on_launch()
         return execute(order)
     finally:
         release_slot(run_id)
-        heartbeat.unlink(missing_ok=True)
 
 
 def _prepare_order(order: dict, backend: str, account: str, run_dir: Path) -> None:

@@ -2,7 +2,7 @@
 """butler_lib.orchestrator — 多阶段 DAG 任务编排器与状态机管理。
 
 状态路径：pending -> ready -> dispatched -> submitted -> verified / failed / blocked。
-失败触发同阶段继续、后续阶段 barrier 阻断；resume 按 chain-result.json 证据补账或 fail-closed。
+失败触发同阶段继续、后续阶段 barrier 阻断；resume 按 SQLite 终态补账或 fail-closed。
 并行模式下遵循单 writer：工作线程仅执行注入的 executor，主线程统一写状态。
 """
 from __future__ import annotations
@@ -13,11 +13,11 @@ import json
 import time
 from pathlib import Path
 
-from . import recovery
+from . import runs_store
 from .fs_safety import read_json_dict
 from .run_results import derive_public_result
 from .runtime_config import runs_root
-from .storage import STATE_FILENAME as ORCHESTRATOR_STATE_FILENAME, write_json
+from .storage import STATE_FILENAME as ORCHESTRATOR_STATE_FILENAME, file_lock, write_json
 
 try:
     from .dag import Dag
@@ -108,13 +108,17 @@ class Orchestrator:
     def _load(self) -> dict | None:
         if not self.state_path.exists():
             return None
-        with open(self.state_path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
+        with file_lock(self.state_path.with_suffix(".queue-wait.lock")):
+            if not self.state_path.exists():
+                return None
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
 
     def _save(self, state: dict) -> None:
-        """原子写（storage.write_json 权威：.tmp + os.replace + Windows 重试）。"""
-        state["updated_at"] = _now()
-        write_json(self.state_path, state)
+        """原子写（与 workflow_runner._mark_task_queue_state 共用 .queue-wait.lock，消除并发覆盖）。"""
+        with file_lock(self.state_path.with_suffix(".queue-wait.lock")):
+            state["updated_at"] = _now()
+            write_json(self.state_path, state)
 
   # ---------- 执行 ----------
 
@@ -167,24 +171,11 @@ class Orchestrator:
         return runs_root()
 
     def public_result(self, run_id) -> dict:
-        """唯一权威终态派生入口：读 runs/<runId>/receipt+chain+order → derive_public_result。
-
-        result/wait/status、面板展示全部消费本方法，
-        保证同一 run 对外终态一致（消除 receipt=completed 而 chain=unknown 的分裂）。
-        只读，不改写任何状态文件；补账落盘由调用方原子执行。"""
-        run_id = str(run_id)
-        root = self._resolve_runs_root()
-        run_dir = root / run_id
-        receipt_p = run_dir / "receipt.json"
-        chain_p = run_dir / "chain-result.json"
-        receipt = read_json_dict(receipt_p)
-        chain = read_json_dict(chain_p)
-        order = read_json_dict(run_dir / "order.json")
-        result = derive_public_result(receipt, chain, order)
-        return {"runId": run_id, "found": receipt_p.is_file() or chain_p.is_file(), **result}
-
-
-  # ---------- 内部 ----------
+        row = runs_store.get(str(run_id))
+        chain = runs_store.result_of(row)
+        order = runs_store.order_of(row) if row is not None else {}
+        receipt = chain.get("receipt") if chain is not None else None
+        return {"runId": str(run_id), "found": chain is not None, **derive_public_result(receipt, chain, order)}
 
     def _stage_of(self, tid: str) -> int:
         return (self.dag.task(tid) or {}).get("stage", 0)
@@ -374,53 +365,16 @@ class Orchestrator:
         return rid
 
     def _dispatched_disposition(self, task: dict, state_dir: Path) -> dict:
-        """判定单个 dispatched 任务的恢复动作（settle_done/settle_failed/needs_review/needs_escalation/keep）。"""
-        rid = self._latest_run_id(task)
-        if self.runs_root is not None and rid:
-  # chain-result（业务验收最终结论）先于 receipt 判定，且是
-  # 唯一终态补账依据；receipt.accepted 只反映 GUI 驱动执行结果。
-            chain_p = self.runs_root / str(rid) / "chain-result.json"
-            receipt_p = self.runs_root / str(rid) / "receipt.json"
-            if chain_p.is_file():
-                chain = read_json_dict(chain_p)
-                if (isinstance(chain, dict) and isinstance(chain.get("accepted"), bool)
-                        and not str(chain.get("error") or "").startswith("E_EXECUTION_UNKNOWN")):
-                    accepted = bool(chain["accepted"])
-                    return {
-                        "action": "settle_done" if accepted else "settle_failed",
-                        "run_id": rid,
-                        "error": str(chain.get("error") or "") if not accepted else "",
-                        "detail": "chain-result 在案 accepted=%s（runId=%s）→ 按业务"
-                                  "验收事实补账终态，不重置（receipt.accepted 仅驱动"
-                                  "回执，不作终态依据）" % (accepted, rid),
-                    }
-  # chain 在案但损坏/无 accepted：文件存在不能单独证明旧执行安全停止，
-  # 终态不可确认 → 保持 unknown（needs_review），禁止自动重派/重置
-                return {"action": "needs_review", "run_id": rid,
-                        "detail": "chain-result 在案但损坏或无 accepted 字段"
-                                  "（runId=%s）→ 最终业务结论不可确认，保持 dispatched"
-                                  " 待人工核查，不重置不重派" % rid}
-            if receipt_p.is_file():
-  # 仅驱动回执、缺最终业务验收结果：runner 未必结束 → 不补账不重置，
-  # 保持 dispatched 待人工核查（receipt.accepted 不作终态依据）
-                return {"action": "needs_review", "run_id": rid,
-                        "detail": "仅 receipt 在案、chain-result 缺失（runId=%s）→ "
-                                  "有驱动回执但缺最终业务验收结果，保持 dispatched "
-                                  "待人工核查，不补账不重置" % rid}
-        cwd = task.get("cwd")
-        if not cwd:
-  # 无产物目录信息 = 无任何执行者证据 → 不能判停，升级人工裁决
-            return {"action": "needs_escalation", "run_id": rid,
-                    "detail": "无 receipt/chain 且任务无 cwd 产物目录（无执行者证据）"
-                              "→ 升级人工裁决，不自动重置"}
-        frozen = recovery.directory_frozen(Path(cwd), quiet_minutes=5)
-        if frozen:
-            return {"action": "needs_escalation", "run_id": rid,
-                    "detail": "无 receipt/chain 且产物目录 mtime 已静止（%s）——目录静止"
-                              "≠执行者已停（GUI 可长时间不写产物）→ 升级人工裁决，"
-                              "不自动重置" % cwd}
-        return {"action": "keep", "run_id": rid,
-                "detail": "无 receipt/chain 且产物目录未冻结（%s）→ 有在途执行者，保持 dispatched" % cwd}
+        run_id = self._latest_run_id(task)
+        row = runs_store.get(run_id) if run_id else None
+        if row is None:
+            return {"action": "needs_escalation", "run_id": run_id, "detail": "缺少 SQLite 派工记录，保持原任务等待核对。"}
+        if row["finished_at"] is None:
+            return {"action": "keep", "run_id": run_id, "detail": "派工仍在途，等待同一 runId。"}
+        if row["state"] == "unknown":
+            return {"action": "needs_review", "run_id": run_id, "detail": "投递终态未知，保持原任务等待核对。"}
+        return {"action": "settle_done" if row["accepted"] else "settle_failed", "run_id": run_id,
+                "error": row["error_code"], "detail": "按 SQLite 业务验收事实收口。"}
 
     def _run_loop(self, state: dict, max_stages: int | None, recover: bool = False,
                   parallel: bool = False, no_recover: set | None = None) -> dict:

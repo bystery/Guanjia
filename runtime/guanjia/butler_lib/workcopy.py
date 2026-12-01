@@ -24,6 +24,9 @@ _SENSITIVE_COPY_FILES = (".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "
 
 
 def isolation_groups(plan: dict) -> dict:
+    workers = plan.get("maxParallel", 1)
+    if isinstance(workers, int) and not isinstance(workers, bool) and workers <= 1:
+        return {}
     groups: dict[str, list] = {}
     for t in plan.get("tasks") or []:
         backend = backend_name(t.get("backend"))

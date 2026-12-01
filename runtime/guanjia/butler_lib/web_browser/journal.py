@@ -72,21 +72,11 @@ def is_terminal(state: Optional[str]) -> bool:
 
 
 def atomic_write_text(path: Union[str, Path], text: str) -> Path:
-    """Atomic, byte-exact text write: random-suffix .tmp + os.replace,
-    newline="" (no CRLF translation). 随机后缀：同目录可能并发写同名临时文件
-    （固定 ".tmp" 会互相截断/串写），随机名让各写者互不相见。"""
+    """Atomic, byte-exact text write delegating to ``storage.write_atomic_text``."""
+    from ..storage import write_atomic_text
+
     p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name("%s.tmp-%s-%s" % (p.name, os.getpid(), uuid.uuid4().hex[:8]))
-    try:
-        tmp.write_text(text, encoding="utf-8", newline="")
-        os.replace(tmp, p)
-    except OSError:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
+    write_atomic_text(p, text, newline="")
     return p
 
 

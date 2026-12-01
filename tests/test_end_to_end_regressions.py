@@ -29,9 +29,9 @@ for _env_key in ("GUANJIA_RUNTIME_ROOT", "ZCODE_PLUGIN_ROOT"):
 
 from runtime.mcp import mcp_server  # noqa: E402
 from runtime.mcp import mcp_tools_dispatch  # noqa: E402
-from butler_lib import (browser_profile, dispatch_contract as contract,  # noqa: E402
+from butler_lib import (browser_profile, db, dispatch_contract as contract,  # noqa: E402
                         dispatch_queue, executor_contract, dispatch_runner,
-                        executor_policy, runs_gc, session_gc)
+                        executor_policy, runs_gc, runs_store, session_gc)
 from butler_lib.backends import REGISTRY, get_backend  # noqa: E402
 
 _ENV_KEYS = ("GUANJIA_DATA_DIR", "GUANJIA_RUNS_ROOT", "GUANJIA_RUNTIME_ROOT",
@@ -100,7 +100,7 @@ class _Harness(unittest.TestCase):
         def spawn(cmd, log_path, **kwargs):
             calls.append(list(cmd))
             from butler_lib import dispatch_worker as runner
-            runner.main([str(cmd[-2]), str(cmd[-1])])
+            runner.main([str(cmd[-1])])
             return (None, True)
         return spawn
 
@@ -117,8 +117,11 @@ class _Harness(unittest.TestCase):
                                                      side_effect=dispatch_impl))
 
     def _chain(self, run_id):
-        path = Path(os.environ["GUANJIA_RUNS_ROOT"]) / run_id / "chain-result.json"
-        return json.loads(path.read_text(encoding="utf-8"))
+        return runs_store.result_of(runs_store.get(run_id))
+
+    def _run_target(self, run_id):
+        row = runs_store.get(run_id)
+        return row["backend"], row["account"]
 
 
 class WebDispatchTests(_Harness):
@@ -152,19 +155,17 @@ class WebDispatchTests(_Harness):
             self.assertEqual(send.call_count, 2)
 
     def test_result_reconciles_unknown_from_terminal_web_journal(self):
-        from butler_lib import orders
-        from butler_lib.storage import write_json
+        from butler_lib import backend_browser, orders
         from butler_lib.web_browser.identity import sha256_text
         from butler_lib.web_browser.journal import SendJournal
 
         backend = "deepseek_web"
         goal = "Reply with smoke-ok."
         order = orders.build_order(backend, goal, self.project)
-        run_dir = Path(os.environ["GUANJIA_RUNS_ROOT"]) / order["runId"]
-        write_json(run_dir / "order.json", order)
-        write_json(run_dir / "receipt.json", {
-            "backend": backend, "accepted": False, "dispatchState": contract.UNKNOWN,
-        })
+        runs_root = Path(os.environ["GUANJIA_RUNS_ROOT"])
+        run_dir = runs_root / order["runId"]
+        with db.transaction() as conn:
+            runs_store.insert_run(conn, runs_root, order)
         journal = SendJournal.create(
             run_dir / "browser" / "journal.json", request_id=order["requestId"],
             turn_id=order["turnId"], site="deepseek", prompt_sha256=sha256_text(goal),
@@ -172,12 +173,61 @@ class WebDispatchTests(_Harness):
         )
         journal.transition("submitting")
         journal.transition("failed", lastError="E_SITE_FAILED")
+        # guanjia_result 必须保持纯只读，不会在查询时修改状态。
+        readonly = mcp_server._TOOL_HANDLERS["guanjia_result"]({"runId": order["runId"]})
+        self.assertEqual(readonly["status"], "queued", readonly)
+        # 显式 recover_run 才根据终态 journal 对账并写入 SQLite 终态。
+        backend_browser.recover_run(run_dir)
         result = mcp_server._TOOL_HANDLERS["guanjia_result"]({"runId": order["runId"]})
         self.assertEqual(result["status"], "failed", result)
         chain = self._chain(order["runId"])
         self.assertTrue(chain["recovered"])
         self.assertEqual(chain["receipt"]["error_code"], "E_SITE_FAILED")
         self.assertEqual(SendJournal.load(journal.path).state, "failed")
+
+    def test_unknown_web_run_recovers_to_failed_and_not_sent(self):
+        from butler_lib import orders, recovery
+        from butler_lib.web_browser.identity import sha256_text
+        from butler_lib.web_browser.journal import SendJournal
+
+        runs_root = Path(os.environ["GUANJIA_RUNS_ROOT"])
+        cases = (
+            ("failed", "E_SITE_FAILED", "failed"),
+            ("not_sent", "E_BROWSER_BLOCKED", "not_sent"),
+        )
+        run_ids = []
+        for jstate, err_code, expected_state in cases:
+            order = orders.build_order("deepseek_web", f"goal-{expected_state}", self.project)
+            run_id = order["runId"]
+            run_ids.append((run_id, expected_state))
+            run_dir = runs_root / run_id
+            with db.transaction() as conn:
+                runs_store.insert_run(conn, runs_root, order)
+            attempt_id = runs_store.prepare_attempt(run_id, "deepseek_web", "default", "product-default")
+            self.assertTrue(runs_store.mark_maybe_sent(attempt_id))
+            runs_store.settle_run(
+                run_id,
+                {"order": order, "accepted": False, "error": "E_LOCAL_WAIT_UNCONFIRMED",
+                 "receipt": {"accepted": False, "dispatchState": contract.UNKNOWN,
+                             "error_code": "E_LOCAL_WAIT_UNCONFIRMED"}},
+                attempt_id=attempt_id,
+                provisional=True,
+            )
+            journal = SendJournal.create(
+                run_dir / "browser" / "journal.json", request_id=order["requestId"],
+                turn_id=order["turnId"], site="deepseek",
+                prompt_sha256=sha256_text(order["goal"]), prompt_length=len(order["goal"]),
+            )
+            if jstate == "failed":
+                journal.transition("submitting")
+            journal.transition(jstate, lastError=err_code)
+
+        report = recovery.reconcile_uncertain_web_runs(runs_root)
+        self.assertEqual(report["reconciled"], 2, report)
+        for run_id, expected_state in run_ids:
+            self.assertEqual(runs_store.get(run_id)["state"], expected_state)
+        second = recovery.reconcile_uncertain_web_runs(runs_root)
+        self.assertEqual(second["examined"], 0, second)
 
 
 class FailoverChainTests(_Harness):
@@ -221,10 +271,7 @@ class FailoverChainTests(_Harness):
         self.assertEqual([row["error_code"] for row in attempts[:2]],
                          [contract.QUOTA_EXHAUSTED, contract.QUOTA_EXHAUSTED])
         self.assertNotEqual(attempts[0]["backend"], attempts[2]["backend"])
-        order = json.loads((Path(os.environ["GUANJIA_RUNS_ROOT"]) / out["runId"]
-                            / "order.json").read_text(encoding="utf-8"))
-        self.assertEqual(order["backend"], scaffold_b)
-        self.assertEqual(order["account"], account_b)
+        self.assertEqual(self._run_target(out["runId"]), (scaffold_b, account_b))
 
     def test_continue_from_waits_busy_pause_and_rejects_skipped(self):
         """continueFrom 强绑定：A 短喘息时耐心等待；A 被打成 12h 跳过即拒绝，绝不跨号。"""
@@ -248,10 +295,7 @@ class FailoverChainTests(_Harness):
             first = mcp_tools_dispatch._tool_dispatch(mcp_server._context,
                 {"goal": "第一轮", "cwd": str(self.project), "ownerSessionId": "test-owner"})
             self.assertTrue(self._chain(first["runId"])["accepted"])
-            first_order = json.loads((Path(os.environ["GUANJIA_RUNS_ROOT"]) / first["runId"]
-                                      / "order.json").read_text(encoding="utf-8"))
-            self.assertEqual(first_order["backend"], scaffold_a)
-            self.assertEqual(first_order["account"], account_a)
+            self.assertEqual(self._run_target(first["runId"]), (scaffold_a, account_a))
 
             # 用过去的时钟记录 30 秒短喘息，剩 1.1 秒供真实轮询等待。
             with mock.patch.object(dispatch_queue, "time", mock.Mock(time=lambda: time.time() - 28.9)):
@@ -267,15 +311,12 @@ class FailoverChainTests(_Harness):
             self.assertTrue(second_chain["accepted"])
             self.assertEqual([row["account"] for row in second_chain["receipt"]["attempts"]],
                              [account_a])
-            self.assertEqual(json.loads((Path(os.environ["GUANJIA_RUNS_ROOT"]) / second["runId"]
-                                         / "order.json").read_text(encoding="utf-8"))["account"],
-                             account_a)
+            self.assertEqual(self._run_target(second["runId"])[1], account_a)
 
             # A 被打成 12h 跳过：B 完全可用也必须拒绝，绝不跨号。
             for _ in range(3):
                 dispatch_queue.record_outcome(scaffold_a, account_a,
-                                              category=executor_contract.CATEGORY_RATE_LIMITED,
-                                              retry_after_s=5)
+                                              category=executor_contract.CATEGORY_ACCOUNT_UNAVAILABLE)
             self.assertEqual(dispatch_queue.account_skip_state(scaffold_a, account_a)["status"],
                              dispatch_queue.STATUS_SKIPPED_12H)
             runs_before = {p.name for p in Path(os.environ["GUANJIA_RUNS_ROOT"]).iterdir()
@@ -332,9 +373,7 @@ class FailoverChainTests(_Harness):
                          [account_a, account_b, account_a])
         self.assertEqual([row["error_code"] for row in attempts[:2]],
                          [contract.RATE_LIMITED, "E_ACCOUNT_AUTH_REQUIRED"])
-        order = json.loads((Path(os.environ["GUANJIA_RUNS_ROOT"]) / out["runId"]
-                            / "order.json").read_text(encoding="utf-8"))
-        self.assertEqual((order["backend"], order["account"]), (scaffold_a, account_a))
+        self.assertEqual(self._run_target(out["runId"]), (scaffold_a, account_a))
 
 
 class RunsGcTieredTests(_Harness):
@@ -352,11 +391,19 @@ class RunsGcTieredTests(_Harness):
         run_id, session_id = "w-butler-" + "a" * 32, "w-butler-" + "s" * 32
         run_dir = runs / run_id
         run_dir.mkdir(parents=True)
-        (run_dir / "order.json").write_text(json.dumps({"runId": run_id, "cwd": str(self.tmp)}),
-                                            encoding="utf-8")
-        (run_dir / "receipt.json").write_text(json.dumps({
-            "runId": run_id, "accepted": True, "dispatchState": contract.COMPLETED}),
-            encoding="utf-8")
+        order = {
+            "runId": run_id, "turnId": "turn-" + run_id, "requestId": "req-" + run_id,
+            "cwd": str(self.tmp), "backend": "workbuddy", "managedSession": True,
+            "managedSessionId": session_id, "round": 1, "ownerSessionId": "gc-owner",
+        }
+        chain = {
+            "runId": run_id, "order": order, "accepted": True,
+            "receipt": {"runId": run_id, "accepted": True, "dispatchState": contract.COMPLETED},
+        }
+        with db.transaction() as conn:
+            runs_store.insert_session(conn, order, at=time.time() - 2.5 * 3600)
+            runs_store.insert_run(conn, runs, order, at=time.time() - 2.5 * 3600)
+            runs_store.finish(conn, run_id, chain, at=time.time() - 2.5 * 3600)
         attempt = run_dir / "wb-attempt-test"
         attempt.mkdir()
         (attempt / "config.json").write_text("{}", encoding="utf-8")
@@ -365,36 +412,39 @@ class RunsGcTieredTests(_Harness):
         sessions = runs / "managed-sessions"
         (sessions / session_id / "home").mkdir(parents=True)
         (sessions / session_id / "home" / "state.txt").write_text("s", encoding="utf-8")
-        (sessions / (session_id + ".json")).write_text(
-            json.dumps({"lastRunId": run_id}), encoding="utf-8")
         self._age(run_dir, 2.5 * 3600)
         self._age(sessions / session_id, 2.5 * 3600)
-        self._age(sessions / (session_id + ".json"), 2.5 * 3600)
 
         first = runs_gc.collect_garbage(runs, older_than_days=1, dry_run=False)
         self.assertEqual(first["workdirs"]["removed"], 2, first["workdirs"])
         self.assertFalse(attempt.exists(), "2 小时窗外的 wb-attempt-* 必须立即清理")
         self.assertFalse((run_dir / "workbuddy-cli.stdout.log").exists())
         self.assertTrue((run_dir / "native-io.log").is_file(), "证据骨架必须保留到 24 小时")
-        self.assertTrue((run_dir / "receipt.json").is_file())
+        self.assertIsNotNone(runs_store.get(run_id))
         self.assertTrue((sessions / session_id / "home").is_dir(), "会话骨架必须保留")
 
+        old = time.time() - 25 * 3600
+        with db.transaction() as conn:
+            conn.execute("UPDATE runs SET created_at=?, updated_at=?, finished_at=? WHERE run_id=?",
+                         (old, old, old, run_id))
+            conn.execute("UPDATE sessions SET updated_at=? WHERE session_key=?", (old, session_id))
         self._age(run_dir, 25 * 3600)
         self._age(sessions / session_id, 25 * 3600)
-        self._age(sessions / (session_id + ".json"), 25 * 3600)
         second = runs_gc.collect_garbage(runs, older_than_days=1, dry_run=False)
         self.assertGreaterEqual(second["removed"], 1)
         self.assertFalse(run_dir.exists(), "定态 run 满 24 小时必须整体回收")
+        self.assertIsNone(runs_store.get(run_id))
         self.assertFalse((sessions / session_id).exists())
-        self.assertFalse((sessions / (session_id + ".json")).exists())
 
     def test_unknown_orphan_is_reclaimed_after_timeout(self):
         runs = Path(os.environ["GUANJIA_RUNS_ROOT"])
         run_id = "w-butler-" + "z" * 32
         run_dir = runs / run_id
         run_dir.mkdir(parents=True)
-        (run_dir / "order.json").write_text(json.dumps({"runId": run_id, "cwd": str(self.tmp)}),
-                                            encoding="utf-8")
+        order = {"runId": run_id, "turnId": "turn-" + run_id, "requestId": "req-" + run_id, "cwd": str(self.tmp)}
+        old = time.time() - 25 * 3600
+        with db.transaction() as conn:
+            runs_store.insert_run(conn, runs, order, at=old)
         self._age(run_dir, 25 * 3600)
         result = runs_gc.collect_garbage(runs, older_than_days=1, dry_run=False)
         self.assertGreaterEqual(result["removed"], 1, result)
@@ -402,6 +452,36 @@ class RunsGcTieredTests(_Harness):
                     if row.get("runId") == run_id]
         self.assertIn("orphan-timeout", evidence)
         self.assertFalse(run_dir.exists(), "超过 24 小时且无活进程的 unknown 僵尸必须回收")
+        self.assertIsNone(runs_store.get(run_id))
+
+    def test_skips_deletion_if_run_becomes_live_before_purge(self):
+        from butler_lib import process_identity
+
+        runs = Path(os.environ["GUANJIA_RUNS_ROOT"])
+        run_id = "w-butler-" + "t" * 32
+        run_dir = runs / run_id
+        run_dir.mkdir(parents=True)
+        (run_dir / "keep.txt").write_text("ok", encoding="utf-8")
+        old = time.time() - 25 * 3600
+        order = {"runId": run_id, "turnId": "turn-" + run_id, "requestId": "req-" + run_id, "cwd": str(self.tmp)}
+        with db.transaction() as conn:
+            runs_store.insert_run(conn, runs, order, at=old)
+        self._age(run_dir, 25 * 3600)
+
+        real_get = runs_store.get
+
+        def revived_on_recheck(rid, *, conn=None):
+            row = real_get(rid, conn=conn)
+            if conn is not None and rid == run_id and row is not None:
+                return {**dict(row), "runner_pid": os.getpid(),
+                        "runner_create_time": process_identity.create_time(os.getpid())}
+            return row
+
+        with mock.patch.object(runs_store, "get", side_effect=revived_on_recheck):
+            report = runs_gc.collect_garbage(runs, older_than_days=1, dry_run=False)
+        self.assertEqual(report["removed"], 0, report)
+        self.assertTrue((run_dir / "keep.txt").is_file(), "复核发现进程复活时禁止先删磁盘目录")
+        self.assertIsNotNone(real_get(run_id))
 
 
 class SessionGcCoverageTests(_Harness):
@@ -417,13 +497,25 @@ class SessionGcCoverageTests(_Harness):
             "{}", encoding="utf-8")
         os.utime(data / "native-accounts" / "qoder" / "profile-x" / "auth.json", (1, 1))
 
+        # WorkBuddy managed-sessions 内的 plugins/{cache,marketplaces} 超窗也必须被清理，保留凭据。
+        runs = Path(os.environ["GUANJIA_RUNS_ROOT"])
+        wb_home = runs / "managed-sessions" / ("w-butler-" + "w" * 32) / "acct-hash"
+        for folder in ("cache", "marketplaces"):
+            p = wb_home / "plugins" / folder
+            p.mkdir(parents=True, exist_ok=True)
+            (p / "blob.bin").write_text("cached", encoding="utf-8")
+            os.utime(p / "blob.bin", (1, 1))
+            os.utime(p, (1, 1))
+
         report = session_gc.collect_session_residue(
-            data, Path(os.environ["GUANJIA_RUNS_ROOT"]), older_than_days=1,
+            data, runs, older_than_days=1,
             dry_run=False, now=time.time(), pid_source=lambda: [])
-        self.assertGreaterEqual(report["removed"], 3, report)
+        self.assertGreaterEqual(report["removed"], 5, report)
         self.assertFalse((data / "native-accounts" / "qoder" / "profile-x" / "logs" / "old.log").exists())
         self.assertFalse((data / "native-accounts" / "qoder" / "profile-x" / ".cache" / "old.log").exists())
         self.assertFalse((data / "native-accounts" / "codex" / "profile-x" / "logs" / "old.log").exists())
+        self.assertFalse((wb_home / "plugins" / "cache").exists())
+        self.assertFalse((wb_home / "plugins" / "marketplaces").exists())
         self.assertTrue((data / "native-accounts" / "qoder" / "profile-x" / "auth.json").is_file(),
                         "凭据文件绝不在会话 GC 删除范围内")
 
@@ -449,6 +541,170 @@ class BrowserProfileBrandTests(_Harness):
         message = browser_profile.conflict(self.tmp / "chrome.exe", profile)
         self.assertIn("E_BROWSER_PROFILE_BRAND_MISMATCH", message)
         self.assertIsNone(browser_profile.conflict(self.tmp / "msedge.exe", profile))
+
+
+class NonBlockingDeferralAndOutboxTests(_Harness):
+    def test_zcode_guard_and_session_gate_defer_without_holding_slot(self):
+        from butler_lib import antigravity_acp, session_gate, zcode_guard
+
+        # 1) ZCode active.lock 被占时必须立即返回 E_BACKEND_QUEUED，不睡满阻塞槽位
+        acct = "busy-acct"
+        lock_dir = zcode_guard._slot_directory(acct)
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with (lock_dir / "active.lock").open("a+b") as handle:
+            self.assertTrue(zcode_guard._try_lock(handle))
+            started = time.monotonic()
+            res = zcode_guard.guarded_run_driver(
+                lambda: {"accepted": True},
+                timeout_s=60,
+                cancel_file=self.tmp / "cancel.json",
+                account=acct,
+            )
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0)
+        self.assertFalse(res["accepted"])
+        self.assertEqual(res["dispatchState"], contract.NOT_SENT)
+        self.assertEqual(res["error_code"], "E_BACKEND_QUEUED")
+        self.assertTrue(res.get("isQueued"))
+
+        # 2) Antigravity session_gate 满槽时必须立即返回 E_BACKEND_QUEUED，不占槽死等 600s
+        locks_dir = Path(os.environ["GUANJIA_DATA_DIR"]) / "locks"
+        s0 = session_gate.acquire(locks_dir, timeout_s=0.0)
+        s1 = session_gate.acquire(locks_dir, timeout_s=0.0)
+        try:
+            started = time.monotonic()
+            acp_res = antigravity_acp.run(
+                ["fake-agy", "acp"], {}, "hi", self.project, self.tmp / "run1",
+                {"account": "a1", "model": "m1", "effort": "product_default", "access": "accept-edits"},
+                timeout_s=30,
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            s1.release()
+            s0.release()
+        self.assertLess(elapsed, 1.0)
+        self.assertFalse(acp_res["accepted"])
+        self.assertEqual(acp_res["dispatchState"], contract.NOT_SENT)
+        self.assertEqual(acp_res["error_code"], "E_BACKEND_QUEUED")
+        self.assertTrue(acp_res.get("isQueued"))
+
+    def test_outbox_maybe_sent_orphan_never_replays(self):
+        from butler_lib import recovery
+
+        runs_root = Path(os.environ["GUANJIA_RUNS_ROOT"])
+        run_id = "w-butler-" + "m" * 32
+        order = {
+            "runId": run_id, "turnId": "turn-" + run_id, "requestId": "req-" + run_id,
+            "cwd": str(self.project), "backend": "codex", "round": 1,
+        }
+        with db.transaction() as conn:
+            runs_store.insert_run(conn, runs_root, order, at=time.time() - 120)
+        attempt_id = runs_store.prepare_attempt(run_id, "codex", "acct-1", "gpt-5")
+        self.assertTrue(runs_store.mark_maybe_sent(attempt_id))
+        with db.transaction() as conn:
+            conn.execute("UPDATE runs SET runner_pid=?, runner_create_time=? WHERE run_id=?",
+                         (999_999, 1, run_id))
+        with self.assertRaises(RuntimeError):
+            runs_store.prepare_attempt(run_id, "codex", "acct-1", "gpt-5")
+        report = recovery.settle_runs(runs_root, run_ids=[run_id])
+        self.assertEqual(report["reaped"], 1)
+        row = runs_store.get(run_id)
+        self.assertEqual(row["state"], "unknown")
+        self.assertEqual(row["error_code"], "E_EXECUTION_UNKNOWN")
+        self.assertIsNone(runs_store.prepare_attempt(run_id, "codex", "acct-1", "gpt-5"))
+
+    def test_watchdog_refreshes_heartbeat_on_native_turn_activity(self):
+        import threading
+
+        runs_root = Path(os.environ["GUANJIA_RUNS_ROOT"])
+        run_id = "w-butler-" + "h" * 32
+        run_dir = runs_root / run_id
+        run_dir.mkdir(parents=True)
+        order = {
+            "runId": run_id, "turnId": "turn-" + run_id, "requestId": "req-" + run_id,
+            "cwd": str(self.project), "backend": "zcode", "round": 1,
+        }
+        old = time.time() - 300
+        with db.transaction() as conn:
+            runs_store.insert_run(conn, runs_root, order, at=old)
+            conn.execute(
+                "UPDATE runs SET state='running', started_at=?, heartbeat_at=? WHERE run_id=?",
+                (old, old, run_id),
+            )
+        stop = threading.Event()
+        watcher = threading.Thread(
+            target=dispatch_runner.watchdog,
+            args=(run_dir, order, old, stop),
+            kwargs={"interval": 0.05, "terminate": lambda: None},
+            daemon=True,
+        )
+        watcher.start()
+        try:
+            time.sleep(0.06)
+            (run_dir / "native-turn.json").write_text('{"state":"running"}', encoding="utf-8")
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if runs_store.get(run_id)["heartbeat_at"] > old:
+                    break
+                time.sleep(0.05)
+        finally:
+            stop.set()
+            watcher.join(timeout=2.0)
+        self.assertGreater(runs_store.get(run_id)["heartbeat_at"], old)
+
+    def test_result_auto_acks_terminal_managed_run_for_hook(self):
+        from butler_lib import managed_cli
+
+        runs_root = Path(os.environ["GUANJIA_RUNS_ROOT"])
+        run_id = "w-butler-" + "k" * 32
+        order = {
+            "runId": run_id, "turnId": "turn-" + run_id, "requestId": "req-" + run_id,
+            "cwd": str(self.project), "backend": "codex", "round": 1,
+            "managedSession": True, "managedSessionId": run_id, "ownerSessionId": "hook-owner",
+        }
+        chain = {
+            "runId": run_id, "order": order, "accepted": True, "reply": "done",
+            "receipt": {"runId": run_id, "accepted": True, "dispatchState": contract.COMPLETED, "reply": "done"},
+        }
+        with db.transaction() as conn:
+            runs_store.insert_session(conn, order, at=time.time())
+            runs_store.insert_run(conn, runs_root, order)
+            runs_store.finish(conn, run_id, chain)
+        self.assertEqual(
+            [item["runId"] for item in managed_cli.pending_for_project(runs_root, self.project, None)],
+            [run_id],
+        )
+        mcp_server._TOOL_HANDLERS["guanjia_wait"]({"runId": run_id, "waitSeconds": 0})
+        self.assertEqual(
+            [item["runId"] for item in managed_cli.pending_for_project(runs_root, self.project, None)],
+            [run_id],
+            "guanjia_wait 不得提前签收未读结果",
+        )
+        res = mcp_server._TOOL_HANDLERS["guanjia_result"]({"runId": run_id})
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(managed_cli.pending_for_project(runs_root, self.project, None), [])
+
+    def test_workflow_runner_executes_task_in_separate_worker_process(self):
+        from butler_lib import workflow_runner
+
+        state_dir = self.tmp / "wf-state"
+        state_dir.mkdir()
+        summary_path = state_dir / "workflow-summary.json"
+        plan = {
+            "original_request": "subprocess isolation",
+            "plan_revision": 1,
+            "cwd": str(self.project),
+            "tasks": [{"id": "t1", "goal": "check isolation", "deps": [], "stage": 1}],
+        }
+        summary = workflow_runner.run_workflow(plan, state_dir, summary_path)
+        self.assertTrue(summary_path.is_file())
+        self.assertEqual(summary["failed"], ["t1"], summary)
+        state = json.loads((state_dir / "orchestrator-state.json").read_text(encoding="utf-8"))
+        run_id = state["tasks"]["t1"]["history"][-1]["run_id"]
+        row = runs_store.get(run_id)
+        self.assertIsNotNone(row)
+        self.assertNotEqual(row["runner_pid"], os.getpid())
+        self.assertEqual(row["error_code"], "E_QUEUE_ZERO_ACCOUNTS")
 
 
 class ResultAndPanelContractTests(unittest.TestCase):

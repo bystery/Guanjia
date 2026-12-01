@@ -5,43 +5,10 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from . import acceptance, notifications, orders, parent_chain
+from . import acceptance, orders, parent_chain, runs_store
 from . import dispatch_contract as contract
 from .dispatch_runner import orchestrate_order
-from .runtime_config import runs_root
-from .storage import now_iso, write_json
-
-
-def _notify(chain: dict, task_dir: Path, accepted: bool) -> dict:
-    state = contract.dispatch_state(chain.get("receipt") or {})
-    site_failed = contract.site_terminal_failure(chain.get("receipt") or {})
-    payload = {
-        "eventId": chain["order"]["turnId"],
-        "type": (
-            "turn_completed"
-            if accepted
-            else "turn_cancelled"
-            if state == contract.CANCELLED
-            else "turn_failed"
-            if site_failed
-            else "turn_unknown"
-            if state == contract.UNKNOWN
-            else "turn_failed"
-        ),
-        "createdAt": now_iso(),
-        "consumed": False,
-        "source": "butler-entry",
-        "cwd": str(task_dir),
-        "payload": {
-            "backend": (chain.get("receipt") or {}).get(
-                "backend", (chain.get("order") or {}).get("backend")
-            ),
-            "model": (chain.get("receipt") or {}).get(
-                "requestedModel", (chain.get("order") or {}).get("butler", {}).get("model")
-            ),
-        },
-    }
-    return notifications.append(runs_root(), chain['order']['runId'], payload)
+from .storage import now_iso
 
 
 def _reject(code: str, errors: list | None = None) -> dict:
@@ -50,7 +17,10 @@ def _reject(code: str, errors: list | None = None) -> dict:
 
 def execute(order: dict, timeout_s: int | None = None) -> dict:
     # The detached worker rechecks persisted input and current policy before sending.
-    root = runs_root()
+    row = runs_store.get(order["runId"])
+    if row is None:
+        raise ValueError(f"No durable order for {order['runId']}")
+    root = Path(row["run_root"])
     ok, errors = orders.validate_order(order)
     if not ok:
         return _reject("order_invalid", errors)
@@ -69,24 +39,10 @@ def execute(order: dict, timeout_s: int | None = None) -> dict:
         return _reject("E_CWD_MISSING", [{"code": "E_CWD_MISSING", "detail": f"工作目录不存在（execute 不自动创建目录）: {order['cwd']}"}])
 
     run_dir = root / order["runId"]
-    if (run_dir / ".dispatch-started").exists():
-        return {**_reject("E_DUPLICATE_REQUEST"), "same_run": True}
-    unique, prior = orders.check_duplicate_request(order, root)
-    if not unique:
-        return _reject("E_DUPLICATE_REQUEST", [{"prior": prior}])
-    run_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        (run_dir / ".dispatch-started").touch(exist_ok=False)
-    except FileExistsError:
-        return {**_reject("E_DUPLICATE_REQUEST"), "same_run": True}
-
     prompt = Path(order["promptFile"]).read_text(encoding="utf-8")
     before = acceptance.snapshot_expected(order)
     started = time.time()
-    orders.record_dispatch(order, root)
-
     receipt = orchestrate_order(order, run_dir, prompt, timeout_s=timeout_s)
-    write_json(run_dir / "receipt.json", receipt)
     state = contract.dispatch_state(receipt)
     declared = acceptance.has_declared_acceptance(order)
     if declared:
@@ -151,5 +107,4 @@ def execute(order: dict, timeout_s: int | None = None) -> dict:
         "finished_at": now_iso(),
         **({"parentRunId": order["parentRunId"]} if order.get("parentRunId") else {}),
     }
-    chain["notification"] = _notify(chain, Path(order["cwd"]), accepted)
     return chain

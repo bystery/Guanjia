@@ -119,16 +119,6 @@ try {
     out.error_code = 'E_NATIVE_PERMISSION_MISMATCH';
     throw new Error('原生会话的权限档与本轮请求不一致');
   }
-  if (cfg.requireNativeRoute && (a.actualModel !== cfg.model || a.actualProvider !== cfg.providerId)) {
-    out.error_code = 'E_ACCOUNT_MODEL_UNAVAILABLE';
-    throw new Error('ZCode 未回读所选官方权益的原生模型与供应商');
-  }
-  if (!cfg.resumeSessionId && ((a.actualModel && a.actualModel !== cfg.model)
-      || (a.actualProvider && a.actualProvider !== cfg.providerId))) {
-    out.dispatchState = 'not_sent';
-    out.error_code = 'E_NATIVE_MODEL_MISMATCH';
-    throw new Error('原生会话的模型或提供商与本轮请求不一致');
-  }
 
   async function readUsage() {
     try { return await a._request('session/usage', { sessionId: a.sessionId }, 20000); }
@@ -186,12 +176,6 @@ try {
   out.turnId = winner.resolved ? winner.resolved.turnId : null;
   out.stopReason = winner.resolved?.stopReason || null;
   out.nativeError = winner.resolved?.nativeError || winner.nativeError || null;
-  if (out.accepted && ((out.effectiveConfig.modelId && out.effectiveConfig.modelId !== cfg.model)
-      || (out.effectiveConfig.providerId && out.effectiveConfig.providerId !== cfg.providerId))) {
-    out.accepted = false;
-    out.dispatchState = 'unknown';
-    out.error_code = 'E_NATIVE_MODEL_MISMATCH';
-  }
   if (winner.requestAccepted === false) out.requestAccepted = false;
   out.rejected = winner.rejected || null;
   out.cancelForwarded = Boolean(cancelForwarded);

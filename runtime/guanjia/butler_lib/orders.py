@@ -10,12 +10,11 @@ import shutil
 import uuid
 from pathlib import Path
 
-from . import executor_policy, parent_chain
+from . import executor_policy, parent_chain, runs_store
 from .backend_runtime import NODE
 from .backends import REGISTRY, backend_name
 from .path_security import anchor_path, within
 from .runtime_config import runs_root
-from .storage import file_lock, journal_path, now_iso, read_journal
 
 ORDER_REQUIRED = ("runId", "turnId", "requestId", "round", "cwd", "promptFile", "backend")
 
@@ -29,9 +28,6 @@ _SCRIPT_FORMS = (
 )
 _REPLY_ONLY_FILE_ACCEPTANCE = ("file_contains", "file_not_empty", "script")
 _REPLY_ONLY_ACCEPTANCE = ("reply_non_empty", "reply_contains")
-
-JOURNAL_TRIM_THRESHOLD = 1200
-JOURNAL_TRIM_KEEP = 600
 
 
 def path_within_scoped(path, cwd, allowed_paths) -> bool:
@@ -357,6 +353,14 @@ def validate_order_contract(order: dict) -> tuple[bool, list[dict]]:
     return (not errors), errors
 
 
+PANEL_MODEL_SETTINGS_CODE = "E_QUEUE_MODEL_EFFORT_FORBIDDEN"
+PANEL_MODEL_SETTINGS_DETAIL = "模型与思考档由管家面板统一配置，派工入口禁止指定 model 或 effort。"
+
+
+def has_model_settings(options: dict) -> bool:
+    return any(options.get(key) is not None for key in ("model", "effort"))
+
+
 def validate_options(options: dict, backend: str) -> str | None:
     for key in ("model", "effort", "access", "account"):
         if key in options and (not isinstance(options[key], str) or not options[key].strip()):
@@ -389,13 +393,9 @@ def validate_options(options: dict, backend: str) -> str | None:
         return "E_EXECUTOR_POLICY_INVALID"
 
 
-def check_duplicate_request(order: dict, runs_root: Path) -> tuple[bool, dict | None]:
-    root = Path(runs_root)
-    for entry in read_journal(root):
-        if (entry.get("requestId"), entry.get("backend")) == (order.get("requestId"), order.get("backend")):
-            if (root / str(entry.get("runId") or "") / "receipt.json").exists():
-                return False, entry
-    return True, None
+def check_duplicate_request(order: dict, *, conn=None) -> tuple[bool, dict | None]:
+    row = runs_store.find_request(order["requestId"], conn=conn)
+    return (True, None) if row is None else (False, runs_store.order_of(row))
 
 
 def goal_summary(goal, limit: int = 160) -> str:
@@ -406,39 +406,5 @@ def goal_sha256(goal: str) -> str:
     return hashlib.sha256(" ".join(str(goal).split()).encode("utf-8")).hexdigest()
 
 
-def record_dispatch(order: dict, runs_root: Path) -> Path:
-    root = Path(runs_root)
-    path = journal_path(root)
-    entry = {
-        "requestId": order.get("requestId"),
-        "backend": order.get("backend"),
-        "runId": order.get("runId"),
-        "recorded_at": now_iso(),
-    }
-    goal = order.get("goal")
-    if isinstance(goal, str):
-        entry["goalSummary"] = goal_summary(goal)
-        entry["goalChars"] = len(goal)
-        entry["goalSha256"] = goal_sha256(goal)
-    for key in ("parentRunId", "cwd", "ownerSessionId"):
-        if order.get(key):
-            entry[key] = order[key]
-    with file_lock(path.with_suffix(".lock")), path.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    _trim_journal(path)
-    return path
-
-
-def _trim_journal(path: Path) -> None:
-    try:
-        with file_lock(path.with_suffix(".lock")):
-            with path.open("r", encoding="utf-8") as fh:
-                lines = fh.readlines()
-            if len(lines) <= JOURNAL_TRIM_THRESHOLD:
-                return
-            keep = lines[-JOURNAL_TRIM_KEEP:]
-            tmp = path.with_suffix(".jsonl.tmp")
-            tmp.write_text("".join(keep), encoding="utf-8")
-            os.replace(tmp, path)
-    except OSError:
-        pass
+def record_dispatch(conn, order: dict, root: Path) -> None:
+    runs_store.insert_run(conn, root, order)

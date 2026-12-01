@@ -77,7 +77,11 @@ class DispatchReceipt(TypedDict):
     usage: NotRequired[dict]
     quotaObserved: NotRequired[bool]
     quotaKind: NotRequired[Literal["exhausted", "rate_limit"]]
-    retryAt: NotRequired[str]
+    retryAt: NotRequired[str | float]
+    nextResetAt: NotRequired[str | float]
+    resetsAt: NotRequired[str | float]
+    rateLimits: NotRequired[dict]
+    validationUrl: NotRequired[str]
     retryAfterSeconds: NotRequired[float]
   # 三事实分离：execution 原生终态 / artifact 产物验收 / config 模型与权限配置符合性。
     facts: NotRequired[dict]

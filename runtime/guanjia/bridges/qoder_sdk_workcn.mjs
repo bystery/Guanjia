@@ -7,7 +7,7 @@ const DEFAULT_CLI = process.env.GUANJIA_QW_CLI || '';
 const PROFILE = {
   defaultCli: DEFAULT_CLI,
   authProfile: 'qoderwork_cn',
-  identityLabel: 'QoderWork',
+  identityLabel: 'QoderWork CN',
   sdkVersion: '1.0.25',
 };
 

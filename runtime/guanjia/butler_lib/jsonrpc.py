@@ -1,6 +1,8 @@
 """Line-delimited JSON-RPC framing for the plugin's stdio transport."""
 import json
 import sys
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 
 
 def response(rid, result=None, error=None) -> dict:
@@ -12,35 +14,53 @@ def response(rid, result=None, error=None) -> dict:
     return r
 
 
-def _emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
-
-
 def serve(handle, log) -> int:
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except Exception as exc:
-            _emit(response(None, None, {"code": -32700, "message": "Parse error",
-                                     "data": str(exc)[:200]}))
-            continue
-        if not isinstance(req, dict):
-            _emit(response(None, None, {"code": -32600, "message": "Invalid Request"}))
-            continue
+    write_lock = threading.Lock()
+
+    def emit(obj: dict) -> None:
+        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        with write_lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    def handle_request(req: dict) -> None:
         try:
             resp = handle(req)
         except Exception as exc:
             log("handler crash on %r: %r" % (req.get("method"), exc))
             if "id" not in req:
-                continue
+                return
             resp = response(req.get("id"), None,
                          {"code": -32603, "message": "Internal error",
                           "data": repr(exc)[:300]})
         if resp is not None:
-            _emit(resp)
+            emit(resp)
+
+    max_outstanding = 64
+    pending = set()
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="guanjia-mcp") as pool:
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except (ValueError, RecursionError) as exc:
+                emit(response(None, error={"code": -32700, "message": "Parse error", "data": str(exc)[:200]}))
+                continue
+            if not isinstance(req, dict):
+                emit(response(None, error={"code": -32600, "message": "Invalid Request"}))
+                continue
+            if req.get("method") == "initialize":
+                # Initialize records the host identity used by subsequent tool calls.
+                handle_request(req)
+                continue
+            pending.add(pool.submit(handle_request, req))
+            if len(pending) == max_outstanding:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
+        for future in as_completed(pending):
+            future.result()
     log("stdin EOF, graceful exit")
     return 0

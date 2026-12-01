@@ -83,6 +83,33 @@ export async function refreshSnapshot(product, value, request = fetch) {
     ...(Number.isFinite(expiry(fresh.refresh_token_expires_at)) ? {refreshTokenExpiresAt: fresh.refresh_token_expires_at} : {})};
 }
 
+const refreshes = new Map();
+
+async function refreshStore(product, authDir, store, identityDigest) {
+  const updated = await refreshSnapshot(product, store.value);
+  const current = readStore(product, authDir);
+  if (qoderIdentity(current?.value) !== identityDigest) {
+    return {status: 'identity_unknown', reason: 'identity_mismatch'};
+  }
+  if (current.value.refreshToken !== store.value.refreshToken || current.value.token !== store.value.token) {
+    return isExpired(current.value)
+      ? {status: 'unknown', reason: 'credentials_changed_during_refresh'}
+      : {status: 'authenticated', identityDigest};
+  }
+  if (!updated) return {status: 'authentication_required', reason: 'credential_expired'};
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', current.cipherKey, iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(updated), 'utf8'), cipher.final()]);
+  const temp = `${current.file}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, Buffer.concat([Buffer.from('v10'), iv, encrypted, cipher.getAuthTag()]), {mode: 0o600, flag: 'wx'});
+    renameSync(temp, current.file);
+  } finally {
+    rmSync(temp, {force: true});
+  }
+  return {status: 'authenticated', identityDigest};
+}
+
 export async function checkDesktopSnapshot(product, authDir, expected, refresh) {
   const store = readStore(product, authDir);
   const identityDigest = qoderIdentity(store?.value);
@@ -91,22 +118,13 @@ export async function checkDesktopSnapshot(product, authDir, expected, refresh) 
   if (!Number.isFinite(expiry(store.value.expiresAt))) return {status: 'unknown', reason: 'response_format'};
   if (isExpired(store.value)) {
     if (!refresh) return {status: 'authentication_required', reason: 'credential_expired'};
-    try {
-      const updated = await refreshSnapshot(product, store.value);
-      if (!updated) return {status: 'authentication_required', reason: 'credential_expired'};
-      const iv = randomBytes(12);
-      const cipher = createCipheriv('aes-256-gcm', store.cipherKey, iv);
-      const encrypted = Buffer.concat([cipher.update(JSON.stringify(updated), 'utf8'), cipher.final()]);
-      const temp = `${store.file}.${randomUUID()}.tmp`;
-      try {
-        writeFileSync(temp, Buffer.concat([Buffer.from('v10'), iv, encrypted, cipher.getAuthTag()]), {mode: 0o600, flag: 'wx'});
-        renameSync(temp, store.file);
-      } finally {
-        rmSync(temp, {force: true});
-      }
-    } catch {
-      return {status: 'unknown', reason: 'credential_refresh_failed'};
+    let running = refreshes.get(store.file);
+    if (!running) {
+      running = refreshStore(product, authDir, store, identityDigest)
+        .finally(() => refreshes.delete(store.file));
+      refreshes.set(store.file, running);
     }
+    return running;
   }
   return {status: 'authenticated', identityDigest};
 }

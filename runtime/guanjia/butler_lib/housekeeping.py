@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 import time
 from pathlib import Path
 
@@ -238,7 +239,8 @@ def run_housekeeping(data_dir, runs_root, now=None, *, dry_run: bool = False) ->
     for key, run in sections:
         try:
             section = run()
-        except Exception:
+        except Exception as exc:
+            print(f"guanjia: housekeeping {key} failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             section = _new_report(dry_run)
             section["errors"] += 1
         report[key] = section

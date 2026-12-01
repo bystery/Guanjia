@@ -156,6 +156,13 @@ def _parse_result(stdout: str, stderr: str, code: int, *, requested_model: str |
     result_ev = next((e for e in events if isinstance(e, dict) and e.get("type") == "result"), None)
     msg_ev = next((e for e in events if isinstance(e, dict) and e.get("type") == "message"
                    and e.get("role") == "assistant"), None)
+    tool_used = any(workbuddy_session.tool_event(event) for event in events if isinstance(event, dict))
+    if result_ev:
+        business = workbuddy_session.terminal_business_fields(
+            result_ev, work_started=tool_used or bool(_message_text(msg_ev)))
+        if business:
+            return {**business, "hasSideEffect": tool_used,
+                    "native_session_id": result_ev.get("session_id")}
     if code == 0 and result_ev and result_ev.get("subtype") == "success" and not result_ev.get("is_error"):
         raw_reply = result_ev.get("result")
         from_result = isinstance(raw_reply, str) and bool(raw_reply.strip())
@@ -363,7 +370,7 @@ def _models(region: str, pool: list, *, cli: InstallPath | None = None) -> tuple
 
 
 def _run(default_config: str | None, cli: InstallPath, prompt: str, cwd: Path, run_dir: Path,
-         profile: ExecutionProfile, timeout_s: int | None, *, region: str = "cn",
+         profile: ExecutionProfile, timeout_s: int | None, *, backend: str, region: str,
          attachments=None) -> DispatchReceipt:
     config = profile["accountEntry"].get("configSrc") or default_config
     entry = {**profile["accountEntry"], "configSrc": config}
@@ -381,6 +388,7 @@ def _run(default_config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
                                                   context_window=profile.get("contextWindow"),
                                                   attachments=attachments),
                            requested_model=profile["model"])
+    receipt = workbuddy_session.confirm_session_status(receipt, backend, profile["account"])
     if receipt.get("accepted") is True:
       # 正常完成即弃本轮临时 config home；异常样本留给 runs_gc 的 2 小时窗排障。
         try:
@@ -411,7 +419,7 @@ def _context_denial(cli: InstallPath, region: str, profile: dict, entry: dict) -
 
 
 def _managed_run(config: str | None, cli: InstallPath, prompt: str, cwd: Path, run_dir: Path,
-                 profile: ExecutionProfile, timeout_s: int | None, *, region: str = "cn",
+                 profile: ExecutionProfile, timeout_s: int | None, *, backend: str, region: str,
                  attachments=None) -> DispatchReceipt:
     prompt, attachment_error = merge_attachments(prompt, attachments)
     if attachment_error:
@@ -428,18 +436,19 @@ def _managed_run(config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
     command = [node if Path(node).is_file() else NODE.require(), cli.require()]
     env = dict(_credential_env(), CODEBUDDY_FORCE_LITE_WB_BUNDLE="1", CODEBUDDY_IS_SANDBOX="1",
                CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS="1")
-    return workbuddy_session.run(command, env, prompt, cwd, run_dir, profile, timeout_s)
+    receipt = workbuddy_session.run(command, env, prompt, cwd, run_dir, profile, timeout_s)
+    return workbuddy_session.confirm_session_status(receipt, backend, profile["account"])
 
 
-def _backend(region: str, account: str, config: str | None, cli: InstallPath, order: int) -> Backend:
-    return Backend(partial(_run, config, cli, region=region), partial(_models, region, cli=cli),
+def _backend(name: str, region: str, account: str, config: str | None, cli: InstallPath, order: int) -> Backend:
+    return Backend(partial(_run, config, cli, backend=name, region=region), partial(_models, region, cli=cli),
                    (config,) if config else (), None, _PERMISSION,
                    permission_options=(("full", "bypassPermissions · -y"), ("accept-edits", "acceptEdits")),
                    display_name="WorkBuddy AI" if region == "global" else "WorkBuddy 国内版",
                    aliases=(r"workbuddy[\s.·\-]*ai",) if region == "global" else (r"workbuddy",),
                    automatic_order=order, default_account=account,
                    account_defaults=(("configSrc", config),) if config else (), install_paths=(NODE, cli),
-                   managed_run=partial(_managed_run, config, cli, region=region), managed_account_selection=True,
+                   managed_run=partial(_managed_run, config, cli, backend=name, region=region), managed_account_selection=True,
                    steer_supported=True,  # stream-json 双向 stdin：轮次中可注入 user 消息纠偏
                    stall_seconds=120, native_accounts_only=True,
                    quota=partial(workbuddy_account.quota, region),
@@ -452,6 +461,6 @@ def _backend(region: str, account: str, config: str | None, cli: InstallPath, or
 
 
 BACKENDS = {
-    "workbuddy": _backend("cn", "cn", WB_PRODUCT_CONFIG_SRC, WB_CLI, 10),
-    "workbuddy_ai": _backend("global", "ai", WB_AI_PRODUCT_CONFIG_SRC, WB_AI_CLI, 20),
+    "workbuddy": _backend("workbuddy", "cn", "cn", WB_PRODUCT_CONFIG_SRC, WB_CLI, 10),
+    "workbuddy_ai": _backend("workbuddy_ai", "global", "ai", WB_AI_PRODUCT_CONFIG_SRC, WB_AI_CLI, 20),
 }

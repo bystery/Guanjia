@@ -12,19 +12,18 @@ from butler_lib import readiness as executor_readiness
 from butler_lib import (
     dispatch_contract,
     managed_cli,
-    monitor,
     observation,
     parent_chain,
-    process_identity,
     recovery,
     run_results,
 )
+from butler_lib import runs_store
 from butler_lib.backends import REGISTRY, backend_name
 from butler_lib.dispatch_contract import (
     NATIVE_UNVERIFIED_CODES as _NATIVE_UNVERIFIED_CODES,
 )
 
-from butler_lib.storage import NATIVE_REPLY_FILENAME, read_native_reply, write_atomic_text
+from butler_lib.storage import NATIVE_REPLY_FILENAME, read_native_reply
 
 PARTIAL_PREVIEW_CHARS = 2000
 REPLY_PREVIEW_CHARS = 8000
@@ -54,7 +53,7 @@ _FAILURE_ACTIONS = {
     "E_SITE_FAILED": ("站点明确报告本轮失败（终态，不会继续执行）", "重试一次；若持续失败请查看 run 目录日志或改用其他执行者"),
     "E_DELIVERY_UNCERTAIN": ("已确认发送，但结果未被本地观察证实（远端未取消）", "继续查询同一 runId 只读补证；不要重新派工"),
     "E_EVIDENCE_INTEGRITY": ("回复证据校验失败（内容与回执不符）", "重试一次；若持续出现请反馈 run 目录日志"),
-    "E_RUN_STALLED": ("任务长时间无心跳且无进程证据，已按失联收口（unconfirmed）", "如需继续请重派"),
+    "E_RUN_STALLED": ("任务长时间无心跳且无进程证据，已按失联收口（unconfirmed）", "请核对同一 runId 的投递证据"),
 }
 _INTERNAL_CODES = {
     "E_INTERNAL",
@@ -237,28 +236,6 @@ def _headline(status: str, summary: dict, chain: dict | None, obs: dict | None =
     return report or f"{backend}：{status}"
 
 
-def _pending_status(run_dir: Path, runner_state: str | None, cancel_info: dict | None = None) -> str:
-    if cancel_info is None:
-        cancel_info = recovery.cancel_request_info(run_dir)
-    if cancel_info:
-        age = cancel_info.get("ageSeconds")
-        if age is not None and age < recovery.CANCEL_GRACE_SECONDS:
-            return "cancel_requested"
-        if cancel_info.get("processAlive") is False and cancel_info.get("pid") is not None:
-            return "observation_unknown"
-        return "cancel_requested_alive"
-    if runner_state == "observation_unknown":
-        return "observation_unknown"
-    if runner_state in (None, "not_started", "queued"):
-        return "queued"
-    pid, create_time = process_identity.read_runner_identity(run_dir / recovery.RUNNER_PID_FILENAME)
-    if pid is None:
-        return "observation_unknown"
-    if recovery.guard_frozen(run_dir, quiet_minutes=0, pid=pid, pid_create_time=create_time).get("pid_alive") is False:
-        return "observation_unknown"
-    return "running"
-
-
 def _pending_headline(status: str, backend, obs: dict | None) -> str:
     backend = backend or "执行者"
     if status == "queued":
@@ -280,121 +257,37 @@ def _with_owner(out: dict, order: dict, owner_mismatch) -> dict:
     return out
 
 
-def _auto_ack_receipt(root: Path, run_id: str) -> None:
-    order = managed_cli.read_order(root, run_id)
-    if order.get("runId") != run_id:
-        return
-    if order.get("managedSession") and order.get("turnId"):
-        try:
-            managed_cli.acknowledge(root, order, order["turnId"], order.get("ownerSessionId"))
-        except (OSError, ValueError):
-            pass
-        return
-    backend = order.get("backend")
-    reply_only = bool(
-        backend and backend in REGISTRY and REGISTRY[backend].reply_only
-    )
-    if reply_only:
-        run_dir = root / run_id
-        path = run_dir / "notification-ack.json"
-        ack = {"runId": run_id, "eventId": order.get("turnId"), "acknowledged": True, "mode": "native_reply"}
-        try:
-            with managed_cli.file_lock(run_dir / "notification-ack.lock"):
-                if not path.is_file():
-                    managed_cli.write_json(path, ack)
-        except (OSError, ValueError):
-            pass
-
-
-def _recover_web_unknown(run_dir: Path, args: dict, current: dict) -> dict | None:
-    if not (run_dir / "browser" / "journal.json").is_file():
-        return None
-    status = current.get("status")
-    unknown = status == "observation_unknown"
-    no_record = (
-        current.get("found") is True
-        and current.get("receipt") is None
-        and current.get("chain_result") is None
-        and status in ("queued", "observation_unknown")
-    )
-    stalled_running = False
-    if status == "running":
-        try:
-            quiet = max(1, min(int(args.get("quietMinutes") or recovery.DEFAULT_QUIET_MINUTES), 24 * 60))
-        except (TypeError, ValueError):
-            quiet = recovery.DEFAULT_QUIET_MINUTES
-        try:
-            age = time.time() - (run_dir / "dispatch-runner.log").stat().st_mtime
-            stalled_running = age > quiet * 60
-        except OSError:
-            stalled_running = True
-    if not (unknown or no_record or stalled_running):
-        return None
-    from butler_lib import backend_browser
-
-    try:
-        receipt = backend_browser.recover_run(run_dir, reconcile=True)
-    except Exception as exc:
-        return {
-            "attempted": True,
-            "error": getattr(exc, "error_code", None) or "E_WEB_RECOVERY",
-            "detail": f"{type(exc).__name__}: {exc}",
-        }
-    if not isinstance(receipt, dict) or not receipt.get("dispatchState"):
-        return {
-            "attempted": True,
-            "error": "E_WEB_RECOVERY_CONTRACT",
-            "detail": f"recover_run 未返回有效 DispatchReceipt: {receipt!r}",
-        }
-    return {
-        "attempted": True,
-        "dispatchState": receipt.get("dispatchState"),
-        "accepted": receipt.get("accepted"),
-        "receipt": receipt,
-        "persisted": True,
-    }
-
-
-def result_payload(ctx: McpContext, args: dict, *, _web_reconcile: bool = True) -> dict:
+def result_payload(ctx: McpContext, args: dict, *, auto_ack: bool = False) -> dict:
     raw = str(require(args, "runId"))
     root = ctx.runs_root()
     run_id, order, bad = resolve_run_id(root, raw)
     if bad is not None:
         return bad
-    return result_for_run(ctx, args, root, run_id, order, _web_reconcile=_web_reconcile)
+    return result_for_run(ctx, args, root, run_id, order, auto_ack=auto_ack)
 
 
 def result_for_run(
-    ctx: McpContext, args: dict, root: Path, run_id: str, order: dict | None, *, _web_reconcile: bool = True,
+    ctx: McpContext, args: dict, root: Path, run_id: str, order: dict | None, *, auto_ack: bool = False,
 ) -> dict:
-    from butler_lib.tool_errors import ToolError as _ToolError
-
-    order = order or {}
-    run_dir = root / run_id
-    try:
-        recovery.promote_late_normal(run_dir)
-    except Exception as exc:
-        print(f"guanjia: promote late normal {run_id} failed: {exc!r}", file=sys.stderr)
-    try:
-        recovery.settle_runs(root, run_ids=[run_id])
-    except Exception as exc:
-        print(f"guanjia: settle run {run_id} failed: {exc!r}", file=sys.stderr)
+    row = runs_store.get(run_id)
+    if row is None:
+        return {"runId": run_id, "error": "E_RUN_NOT_FOUND", "found": False, "isError": True}
+    order = order or runs_store.order_of(row)
+    run_dir = runs_store.directory(row)
     owner_mismatch = check_owner_mismatch(order, args)
-    try:
-        scope = ctx.session_scope(args)
-    except _ToolError:
-        scope = None
-    receipt = read_result_record(run_dir / "receipt.json", "RECEIPT")
-    if receipt and receipt.get("needs_review") is True and not receipt.get("dispatchState"):
-        return _with_owner({"runId": run_id, "found": True, **receipt}, order, owner_mismatch)
-    chain = read_result_record(run_dir / "chain-result.json", "CHAIN_RESULT")
-    awaiting_chain = chain is None and (run_dir / monitor.MONITOR_FILENAME).is_file()
-    no_record = receipt is None and chain is None
-    runner_state = observation.runner_state(run_dir, order, chain is not None) if (awaiting_chain or no_record) else None
-    if no_record:
-        obs = observation.snapshot(run_dir, order, chain_present=False, result_ready=False)
-        cancel_info = recovery.cancel_request_info(run_dir)
-        status = _pending_status(run_dir, runner_state, cancel_info)
+    scope = ctx.session_scope(args)
+    receipt = runs_store.decode(row["receipt_json"])
+    chain = runs_store.result_of(row)
+    awaiting_chain = False
+    runner_state = row["state"]
+    if chain is None:
+        obs = observation.snapshot(row)
+        cancel_info = ({"requestedAt": row["cancel_requested_at"], "source": "guanjia_stop"}
+                       if row["cancel_state"] else None)
+        status = runner_state
+        if cancel_info:
+            status = ("cancel_requested" if time.time() - row["cancel_requested_at"] < recovery.CANCEL_GRACE_SECONDS
+                      else "cancel_requested_alive")
         partial = _partial_reply_fields(run_dir)
         if partial:
             pending_action = PARTIAL_REPLY_ACTION
@@ -411,7 +304,7 @@ def result_for_run(
                 "status": status,
                 "summary": {"backend": order.get("backend"), "dispatchState": None, "accepted": None, "verified": None},
                 "observation": obs,
-                "headline": _pending_headline(status, order.get("backend"), obs),
+                "headline": _pending_headline(status, (row["backend"] or order.get("backend")), obs),
                 "userAction": pending_action,
                 **partial,
                 **({"cancelRequest": cancel_info} if cancel_info else {}),
@@ -473,15 +366,6 @@ def result_for_run(
                 out["warnings"] = warnings
         if status == "failed":
             out["reason"], _ = _failure_view(out["summary"].get("error"), error)
-        obs = (
-            observation.snapshot(
-                run_dir, order, chain_present=chain is not None, result_ready=(receipt is not None or chain is not None)
-            )
-            if status in ("running", "observation_unknown", "awaiting_acceptance")
-            else None
-        )
-        if obs is not None:
-            out["observation"] = obs
         unverified = (
             {"nativeUnverified": True, "executionUnverified": True}
             if status == "awaiting_acceptance" and native_unverified
@@ -489,15 +373,13 @@ def result_for_run(
         )
         if unverified:
             out.update(unverified)
-            if obs is not None:
-                obs.update(unverified)
             out["userAction"] = "产物已验收、回复完整，但原生执行身份未核实；继续查询同一 runId 核对，不要重派。"
-        out["headline"] = _headline(status, out["summary"], completion, obs, unverified=unverified)
+        out["headline"] = _headline(status, out["summary"], completion, None, unverified=unverified)
         uncertainty = native.get("deliveryUncertainty") or completion.get("deliveryUncertainty")
         if uncertain and isinstance(uncertainty, dict) and uncertainty.get("matchedPattern"):
             out["headline"] = (
                 "疑似配额假完成：回复疑似配额/订阅提示而非任务产出，不要当成功验收；"
-                "核对 reply 全文，确属配额问题请换账号/执行者重派"
+                "核对同一轮的完整回复与实际交付结果"
             )
         if status == "failed":
             action = _failure_view(out["summary"].get("error"), error)[1]
@@ -514,19 +396,15 @@ def result_for_run(
             if tier:
                 out["cdpTier"] = tier
 
-    _auto_ack_receipt(root, run_id)
-    web = _recover_web_unknown(run_dir, args, current=out) if _web_reconcile else None
-    if web is not None and web.get("dispatchState") and web.get("persisted"):
-        return result_for_run(ctx, args, root, run_id, order, _web_reconcile=False)
     if ctx.run_visible(root, order.get("parentRunId"), scope):
         out["parentRunId"] = order["parentRunId"]
-    if order.get("children") and out["found"]:
-        try:
-            summary = parent_chain.children_summary(root, run_id)
-            out["childrenSummary"] = summary
-            out["childrenIncomplete"] = summary["childrenIncomplete"]
-        except ValueError:
-            pass
+    if runs_store.children(run_id):
+        summary = parent_chain.children_summary(root, run_id)
+        out["childrenSummary"] = summary
+        out["childrenIncomplete"] = summary["childrenIncomplete"]
+    if (auto_ack and chain is not None and order.get("managedSession")
+            and not owner_mismatch and out.get("status") in ("ok", "failed", "cancelled")):
+        managed_cli.acknowledge_run(run_id)
     return out
 
 
@@ -543,20 +421,18 @@ def _reply_preview_chars() -> int:
 def _resolve_reply_file(run_dir: Path, reply: str) -> str | None:
     if not run_dir.is_dir():
         return None
+    from butler_lib.backend_runtime import redact
+
     for candidate in (run_dir / "browser" / "reply.md", run_dir / NATIVE_REPLY_FILENAME):
         try:
-            if candidate.is_file() and candidate.read_text(encoding="utf-8-sig") == reply:
+            if not candidate.is_file():
+                continue
+            raw_text = candidate.read_text(encoding="utf-8-sig")
+            if raw_text == reply or redact(raw_text) == reply:
                 return str(candidate)
         except OSError:
             continue
-    if len(reply) <= _reply_preview_chars():
-        return None
-    target = run_dir / "reply-full.txt"
-    try:
-        write_atomic_text(target, reply)
-        return str(target)
-    except OSError:
-        return None
+    return None
 
 
 def slim_result(payload: dict) -> dict:
@@ -564,7 +440,7 @@ def slim_result(payload: dict) -> dict:
     if status == "ok":
         reply = payload.get("reply") or ""
         limit = _reply_preview_chars()
-        truncated = isinstance(reply, str) and len(reply) > limit
+        truncated = bool(payload.get("replyFile")) and isinstance(reply, str) and len(reply) > limit
         out = {
             "status": "ok",
             "reply": (reply[:limit] + "…") if truncated else reply,

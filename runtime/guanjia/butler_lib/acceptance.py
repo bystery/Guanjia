@@ -56,11 +56,6 @@ def accept_order(
     receipt: dict | None = None,
 ) -> dict:
     run_dir = Path(run_dir)
-    if receipt is None:
-        try:
-            receipt = json.loads((run_dir / "receipt.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            receipt = None
     receipt = receipt if isinstance(receipt, dict) else None
     reply = receipt.get("reply") if receipt else None
     delivered_reply = isinstance(reply, str) and bool(reply.strip())
@@ -134,7 +129,7 @@ def accept_order(
         cond_contains = True if content is None else str(ea["contains"]) in content
         raw_min = ea.get("minBytes")
         content_gate = ea.get("contains") is not None or (
-            isinstance(raw_min, int) and not isinstance(raw_min, bool) and raw_min > 1
+            isinstance(raw_min, int) and not isinstance(raw_min, bool) and raw_min >= 1
         )
         idempotent = content_gate and cond_size and cond_contains
         if before is not None:
@@ -232,12 +227,26 @@ def accept_order(
     }
 
 
+_SCAN_IGNORE_DIRS = frozenset({
+    ".git", "__pycache__", ".pytest_cache", ".mypy_cache",
+    "node_modules", ".venv", "venv", ".tox", ".idea", "workcopies", "runs",
+    "dist", "build", "out", "target", ".next", ".nuxt", ".cache", "coverage",
+})
+
+
 def scan_workspace_artifacts(project_dir: Path, analysis: dict, t0: float) -> dict:
     skip = {"agents.md", "order.json", "order-prompt.md", "butler-report.md"}
     artifacts = []
     sizes = {}
+    root_resolved = Path(project_dir).resolve()
     for p in sorted(project_dir.rglob("*")):
-        if not p.is_file() or p.name.lower() in skip or not path_within_scoped(p, project_dir, []):
+        try:
+            rel_parts = p.relative_to(project_dir).parts
+        except ValueError:
+            continue
+        if any(part in _SCAN_IGNORE_DIRS or part.startswith(".butler-workflow") for part in rel_parts[:-1]):
+            continue
+        if not p.is_file() or p.name.lower() in skip or not path_within_scoped(p, root_resolved, []):
             continue
         st = p.stat()
         sizes[str(p)] = st.st_size

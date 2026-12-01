@@ -10,7 +10,6 @@ import { StringDecoder } from 'string_decoder';
 
 // Refresh expired device tokens via Qoder openapi (defaults to CN origin when omitted).
 const DEFAULT_API_BASE = 'https://openapi.qoder.com.cn';
-
 async function refreshQoderToken(refreshToken, apiBase) {
   let text;
   try {
@@ -35,8 +34,8 @@ async function refreshQoderToken(refreshToken, apiBase) {
 }
 
 export class QoderSDKCore {
-  // profile: { defaultCli, authProfile, identityLabel, sdkVersion, apiBase,
-  // language } — supplied by the product adapter; everything else below is
+  // profile: { defaultCli, authProfile, identityLabel, sdkVersion,
+  // apiBase, language } — supplied by the product adapter; everything else below is
   // product-independent. apiBase: openapi origin for deviceToken refresh
   // (default CN); language: QODER_AGENT_SDK_LANGUAGE value (default zh-CN).
   constructor(config, profile) {
@@ -55,6 +54,9 @@ export class QoderSDKCore {
     this.configDir = config.configDir || null;
     this.nativeInit = null;
     this.nativeResult = null;
+    this.effectiveModel = null;
+    this.stderrTail = '';
+    this.userSent = false;
     this.onEvent = config.onEvent;
     this.hasToolUse = false;
     this.hasGeneratedOutput = false;
@@ -128,6 +130,20 @@ export class QoderSDKCore {
     return refreshQoderToken(refreshToken, this._profile.apiBase);
   }
 
+  _redactAuth(data) {
+    let text = String(data).replace(/eyJ[A-Za-z0-9_.=-]+/g, '[redacted]');
+    for (const secret of [this._tokenData?.token, this._tokenData?.refreshToken]) {
+      if (secret) text = text.replaceAll(secret, '[redacted]');
+    }
+    return text;
+  }
+
+  _workerError(message, code = 'E_BACKEND_TRANSIENT') {
+    const tail = this._redactAuth(this.stderrTail).trim();
+    return Object.assign(new Error(tail ? `${message}\nQoder stderr: ${tail}` : message),
+      {code, beforeSend: !this.userSent});
+  }
+
   async start() {
     this._checkCliExists();
 
@@ -172,6 +188,7 @@ export class QoderSDKCore {
       '--output-format', 'stream-json',
       '--input-format', 'stream-json',
       '--permission-mode', this.permissionMode,
+      '--permission-prompt-tool', 'stdio',
       '--model', this._spawnModelId,
     ];
     if (this.resumeSessionId) spawnArgs.push('--resume', this.resumeSessionId);
@@ -190,6 +207,7 @@ export class QoderSDKCore {
         ...(this.configDir && this._profile.authProfile === 'qoder' ? {HOME: this.configDir} : {}),
         // nativeProfile 原生鉴权与 QODER_AGENT_SDK_ENTRYPOINT 所需的 payload file 互斥（同时设会 exit 41）
         ...(this._nativeProfile ? {} : {QODER_AGENT_SDK_ENTRYPOINT: 'sdk-ts'}),
+        QODER_EXPOSE_TOKEN_USAGE: '1',
         QODER_AGENT_SDK_VERSION: this._profile.sdkVersion,
         QODER_AGENT_SDK_LANGUAGE: this._profile.language || 'zh-CN',
         ...(this._payloadFile ? {QODER_SDK_AUTH_PAYLOAD_FILE: this._payloadFile} : {}),
@@ -201,23 +219,16 @@ export class QoderSDKCore {
     // device/refresh tokens redacted before anything touches disk.
     if (this.rawLogPath) {
       const self = this;
-      const redactAuth = (data) => {
-        let text = String(data);
-        for (const secret of [self._tokenData?.token, self._tokenData?.refreshToken]) {
-          if (secret) text = text.replaceAll(secret, "[redacted]");
-        }
-        return text;
-      };
       const origWrite = child.stdin.write.bind(child.stdin);
       child.stdin.write = (data, ...rest) => {
-        try { appendFileSync(self.rawLogPath, `[host->cli ${new Date().toISOString()}] ${redactAuth(data)}`); } catch {}
+        try { appendFileSync(self.rawLogPath, `[host->cli ${new Date().toISOString()}] ${self._redactAuth(data)}`); } catch {}
         return origWrite(data, ...rest);
       };
       child.stdout.on('data', (chunk) => {
-        try { appendFileSync(self.rawLogPath, `[cli->host ${new Date().toISOString()}] ${redactAuth(chunk)}`); } catch {}
+        try { appendFileSync(self.rawLogPath, `[cli->host ${new Date().toISOString()}] ${self._redactAuth(chunk)}`); } catch {}
       });
       child.stderr.on('data', (chunk) => {
-        try { appendFileSync(self.rawLogPath, `[cli-stderr ${new Date().toISOString()}] ${redactAuth(chunk)}`); } catch {}
+        try { appendFileSync(self.rawLogPath, `[cli-stderr ${new Date().toISOString()}] ${self._redactAuth(chunk)}`); } catch {}
       });
     }
 
@@ -228,7 +239,7 @@ export class QoderSDKCore {
 
     // An early CLI exit can close stdin before the initialize write settles.
     child.stdin.on('error', () => {});
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
       this._alive = false;
       this._state = 'exited';
       // Keep the streamed assistant text: a dying CLI must not take the partial
@@ -241,7 +252,7 @@ export class QoderSDKCore {
       if (this._pendingReject) {
         const reject = this._pendingReject;
         this._pendingResolve = null; this._pendingReject = null;
-        reject(new Error(`Qoder CLI exited with code ${code}`));
+        reject(this._workerError(`Qoder CLI exited with code ${code}`));
       }
       // Settle any pending initialize handshake too.
       for (const [reqId, resolve] of this._pendingControlResolve.entries()) {
@@ -253,7 +264,10 @@ export class QoderSDKCore {
     child.stdout.on('data', (chunk) => this._processStdout(chunk));
     // Drain stderr so a chatty CLI cannot block on a full pipe; when rawLogPath
     // is configured its own listener records the redacted stderr evidence.
-    child.stderr.on('data', () => {});
+    const stderrDecoder = new StringDecoder('utf-8');
+    child.stderr.on('data', chunk => {
+      this.stderrTail = (this.stderrTail + stderrDecoder.write(chunk)).slice(-8192);
+    });
 
     // Initialize handshake: _sendControl returns a sync reqId; the resolver is
     // keyed on it so _handleMessage fires only when THAT control_response
@@ -262,12 +276,12 @@ export class QoderSDKCore {
     await new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this._pendingControlResolve.delete(initReqId);
-        reject(new Error('Qoder initialize timeout'));
+        reject(this._workerError('Qoder initialize timeout'));
       }, 60000);
       this._pendingControlResolve.set(initReqId, (response) => {
         clearTimeout(timeout);
         if (response?.subtype === 'success') resolve();
-        else reject(new Error(`Qoder initialize error: ${JSON.stringify(response)}`));
+        else reject(this._workerError(`Qoder initialize error: ${this._redactAuth(JSON.stringify(response))}`));
       });
     });
 
@@ -302,7 +316,7 @@ export class QoderSDKCore {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this._pendingControlResolve.delete(reqId);
-        reject(new Error(`Qoder ${subtype} timeout`));
+        reject(this._workerError(`Qoder ${subtype} timeout`));
       }, timeoutMs);
       this._pendingControlResolve.set(reqId, (response) => {
         clearTimeout(timeout);
@@ -401,13 +415,23 @@ export class QoderSDKCore {
       if (subtype === 'fetch_job_token') {
         // Answer with the device token; may be requested multiple times.
         this._sendControlResponse(msg.request_id, { token: this._tokenData.token });
+      } else if (subtype === 'can_use_tool') {
+        // accept_edits auto-approves its authorized tools inside the CLI. Remaining
+        // callbacks require interactive approval, which this driver cannot grant.
+        const decision = this.permissionMode === 'bypass_permissions'
+          ? { behavior: 'allow', updatedInput: msg.request?.input ?? {} }
+          : { behavior: 'deny', message: '该工具需要交互审批，当前权限档未授权。' };
+        this._sendControlResponse(msg.request_id, decision);
       }
       return;
     }
 
     // CLI → Host: assistant message
     if (msg.type === 'assistant') {
-      if (msg.message?.model && msg.message.model !== '<synthetic>') this.hasGeneratedOutput = true;
+      if (msg.message?.model && msg.message.model !== '<synthetic>') {
+        this.hasGeneratedOutput = true;
+        this.effectiveModel = msg.message.model;
+      }
       if (msg.message?.content?.some(block => block.type === 'tool_use')) this.hasToolUse = true;
       const content = msg.message?.content;
       if (Array.isArray(content)) {
@@ -452,19 +476,13 @@ export class QoderSDKCore {
       if (msg.subtype === 'init' || (msg.system && msg.system.subtype === 'init')) {
         this._initReceived = true;
         this.nativeInit = msg;
+        if (this.userSent && typeof msg.model === 'string') this.effectiveModel = msg.model;
       }
       return;
     }
   }
 
-  /**
-   * Switch the active model on this adapter.
-   * The next sendTurn will use the new modelId (passed as --model argv to the CLI).
-   * No process restart needed — Qoder SDK reads --model fresh each invocation.
-   * @param {string} modelId
-   * @param {object} [opts] - { effortLevel? }
-   * @returns {Promise<{ok, oldModel, newModel, reason}>}
-   */
+  /** Schedule a set_model control request for the next turn. */
   async switchModel(modelId, opts = {}) {
     if (!modelId) return { ok: false, reason: 'modelId required' };
     const oldModel = this.modelId;
@@ -480,12 +498,19 @@ export class QoderSDKCore {
     this.turnIds.push(turnId);
     this.currentTurnId = turnId;
     this._currentAssistantText = '';
+    this.nativeResult = null;
+    this.effectiveModel = null;
+    this.hasGeneratedOutput = false;
+    this.hasToolUse = false;
 
     // Wait for system/init (session-init hook takes ~10-18s) so early user prompts aren't treated as context.
     const initDeadline = Date.now() + 25000;
     const sendTurnStart = Date.now();
-    while (!this._initReceived && Date.now() < initDeadline) {
+    while (!this._initReceived && this.isAlive() && Date.now() < initDeadline) {
       await new Promise(r => setTimeout(r, 200));
+    }
+    if (!this.isAlive()) {
+      throw this._workerError('Qoder adapter exited before session/init');
     }
     if (process.env.QODER_DEBUG) {
       console.error(`[qoder-sendTurn] initReceived=${this._initReceived} after ${Date.now() - sendTurnStart}ms wait`);
@@ -503,7 +528,11 @@ export class QoderSDKCore {
             if (strategy === 'live'
                 || models.some(m => this._matchesTarget(m, this.modelId))) break;
           }
-        } catch {}
+        } catch (err) {
+          if (process.env.QODER_DEBUG) {
+            console.error(`[qoder-get_models] strategy=${strategy} failed: ${err?.message || err}`);
+          }
+        }
       }
       const row = models.find(m => this._matchesTarget(m, this.modelId));
       if (models.length && !row) {
@@ -512,12 +541,14 @@ export class QoderSDKCore {
       const nativeKey = row ? (row.modelId || row.value) : this.modelId;
       const modelResp = await this._controlOnce('set_model', { model: nativeKey }, 30000);
       if (modelResp?.subtype !== 'success') {
-        throw new Error(`Qoder set_model error: ${JSON.stringify(modelResp)}`);
+        throw this._workerError(`Qoder set_model error: ${this._redactAuth(JSON.stringify(modelResp))}`,
+          'E_ACCOUNT_MODEL_UNAVAILABLE');
       }
       this._spawnModelId = this.modelId;
     }
 
     this._sendUserMessage(content, attachments);
+    this.userSent = true;
     if (process.env.QODER_DEBUG) {
       console.error(`[qoder-sendTurn] user msg sent, content len=${content?.length || 0}`);
     }
@@ -527,6 +558,9 @@ export class QoderSDKCore {
 
   // Wait for native result, stopTurn(), kill(), or child exit (long silence only marks 'unresponsive').
   _awaitResult() {
+    if (!this.isAlive()) {
+      return Promise.reject(this._workerError('Qoder adapter exited before result wait'));
+    }
     return new Promise((resolve, reject) => {
       this._pendingResolve = resolve;
       this._pendingReject = reject;
@@ -600,6 +634,9 @@ export class QoderSDKCore {
     }
     // Do NOT mark 'idle' — wait for 'exit' event to confirm stop.
     const pidGone = child ? await this._verifyPidGone(child.pid, 3000) : true;
+    if (this._payloadFile && existsSync(this._payloadFile)) {
+      try { rmSync(this._payloadFile); } catch {}
+    }
     const writesStopped = pidGone; // one-shot: 进程死了就停写
     const confirmationType = pidGone
       ? (this._isLongConnection ? 'adapter_stop_request_sent' : 'process_tree_exit_and_writes_stopped')

@@ -73,7 +73,7 @@ for backend in ('qoder', 'qoder_cn', 'qoderwork_cn'):
 assert (backend_runtime.DRIVERS_DIR / 'qoder_turn.mjs').is_file()
 panel = mcp_server.PICKER_PAGE
 assert 'guanjia-model-picker' in panel_assets.render_panel_html(panel)
-for name in ('watch_hidden.py', 'watch_workflow.py', 'watch_run.ps1'):
+for name in ('watch_hidden.py', 'watch_workflow.py'):
     assert (panel.parent.parent / name).is_file()
 assert mcp_context.allowed_roots() == ([str(allowed)], str(config)), mcp_context.allowed_roots()
 """, str(installed), str(config), str(allowed), cwd=base, env=env,

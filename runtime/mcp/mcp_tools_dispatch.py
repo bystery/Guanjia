@@ -2,16 +2,14 @@
 """MCP tools: guanjia_dispatch and guanjia_stop."""
 from __future__ import annotations
 
-import json
 import os
 import sys
 import time
 from pathlib import Path
 
-from butler_lib.fs_safety import read_json_dict
-
 from butler_lib import readiness as executor_readiness
 from butler_lib import (
+    db,
     dispatch_contract,
     dispatch_queue,
     dispatch_template,
@@ -22,16 +20,17 @@ from butler_lib import (
     orders,
     parent_chain,
     project_rules,
-    recovery,
+    queue_store,
+    runs_store,
     runtime_config,
 )
 from butler_lib.backend_browser import SITE_ADAPTERS
 from butler_lib.backends import backend_name, get_backend
 from butler_lib.path_security import anchor_path, realpath as _realpath, within as _within
+from butler_lib.runner_common import cancelled_chain, refused_chain
 from butler_lib.storage import now_iso, write_json
 from butler_lib.tool_errors import ToolError as _ToolError
 from .mcp_context import McpContext, check_session_access, require, require_run_scope, resolve_run_id
-from .result_presenter import read_result_record as _read_result_record
 
 DISPATCH_INPUT_SCHEMA = {
     "type": "object",
@@ -144,8 +143,6 @@ def _inherit_continue_from(ctx: McpContext, args: dict) -> tuple[dict, dict | No
         **args,
         "cwd": previous["cwd"],
         "managedSession": True,
-        "model": args.get("model") or previous.get("model"),
-        "effort": args.get("effort") or previous.get("effort"),
         "contextWindow": args.get("contextWindow") or previous.get("contextWindow"),
         "access": args.get("access", previous.get("access")),
     }
@@ -203,6 +200,12 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             "detail": f"账号由统一队列自动分配，请在配置面板 {runtime_config.panel_url()} 配置账号。",
         }
 
+    if orders.has_model_settings(args):
+        return {
+            "accepted": False, "error": orders.PANEL_MODEL_SETTINGS_CODE,
+            "detail": orders.PANEL_MODEL_SETTINGS_DETAIL, "isError": True,
+        }
+
     scope = ctx.session_scope(args)
     args, previous = _inherit_continue_from(ctx, args)
     raw_backend = args.get("backend")
@@ -235,8 +238,6 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             raise _ToolError("E_NATIVE_SESSION_UNSUPPORTED", "当前执行者未接入原生会话管理")
         if args.get("access") not in (None, *executor_policy.ACCESS_MODES):
             raise _ToolError("E_MANAGED_OPTIONS", "管理型会话必须保留执行者，并使用支持的权限档")
-        if args.get("effort") not in (None, "product_default", *adapter.managed_efforts):
-            raise _ToolError("E_MANAGED_EFFORT", "请使用该思考档对应的原生模型 ID")
     if roots and not _within(cwd_raw, roots):
         return {
             "accepted": False,
@@ -272,7 +273,7 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
         order["allowedPaths"] = allowed_paths
     for key in (
         "taskId", "expectedArtifacts", "expectedReply", "acceptance", "projectContext",
-        "model", "effort", "contextWindow", "access", "conversationId", "targetId",
+        "contextWindow", "access", "conversationId", "targetId",
     ):
         if args.get(key) is not None:
             order[key] = args[key]
@@ -294,8 +295,6 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
         order.update(managedSession=True, ownerSessionId=args.get("ownerSessionId"))
         if web_direct:
             policy = executor_policy.read(backend)
-            if not previous and not executor_policy.ordered_models(policy):
-                order.setdefault("model", policy.get("defaultModel") or adapter.default_model)
             order.setdefault("access", executor_policy.execution_access(policy))
     if not cwd.is_dir():
         return {
@@ -316,157 +315,84 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
 
 def _submit_dispatch(ctx: McpContext, order: dict, previous: dict | None, *,
                      managed: bool, web_direct: bool) -> dict:
-    backend = order.get("backend")
-    pinned_backend = None
-    queue_verdict = None
-    admitted = False
-    if not web_direct:
-        pinned_backend = backend_name(order.get("pinnedBackend"))
-        pinned_account = None
-        if previous is not None:
-            pinned_backend = backend_name(previous.get("backend"))
-            if pinned_backend is None:
-                return {
-                    "accepted": False,
-                    "error": "E_UNKNOWN_BACKEND",
-                    "detail": f"上轮执行者 {previous.get('backend')!r} 不在当前支持列表，无法续聊；请新开任务由统一队列分配",
-                    "isError": True,
-                }
-            pinned_account = previous.get("managedAccount") or previous.get("account")
-            if not pinned_account:
-                return {
-                    "accepted": False,
-                    "error": "E_MANAGED_IDENTITY_UNVERIFIED",
-                    "detail": "上轮订单缺少可钉住的账号记录，无法续聊；请新开任务由统一队列分配",
-                    "isError": True,
-                }
-            try:
-                managed_cli.resumable_turn(ctx.runs_root(), previous)
-            except (TypeError, ValueError) as exc:
-                raise _continue_error(str(exc) if isinstance(exc, ValueError) else "E_BAD_MANAGED_RUN_ID") from exc
-        verdict = dispatch_queue.admit(order["runId"], pinned_backend=pinned_backend, pinned_account=pinned_account)
-        if not verdict.get("accepted"):
-            return _queue_admit_rejection(verdict)
-        queue_verdict = verdict
-        admitted = True
-        if pinned_backend:
-            order["pinnedBackend"] = str(pinned_backend)
-        if pinned_account:
-            order["pinnedAccount"] = str(pinned_account)
-    else:
-        unavailable = _availability_precheck(backend)
+    root = ctx.runs_root()
+    if web_direct:
+        unavailable = _availability_precheck(order["backend"])
         if unavailable is not None:
             return unavailable
+    pinned_backend = backend_name(order.get("pinnedBackend"))
+    pinned_account = order.get("pinnedAccount")
+    if previous is not None:
+        pinned_backend = backend_name(previous.get("backend"))
+        pinned_account = previous.get("managedAccount") or previous.get("account")
+        if not pinned_backend or not pinned_account:
+            raise _continue_error("E_MANAGED_IDENTITY_UNVERIFIED")
+        order.update(pinnedBackend=pinned_backend, pinnedAccount=pinned_account)
 
-    try:
-        return _launch_dispatch(ctx, order, previous, managed=managed, pinned_backend=pinned_backend,
-                                queue_verdict=queue_verdict)
-    except Exception:
-        if admitted:
+    verdict = None
+    with db.transaction() as conn:
+        unique, _ = orders.check_duplicate_request(order, conn=conn)
+        if not unique:
+            return _queue_admit_rejection({"error_code": "E_DUPLICATE_REQUEST",
+                                           "error": "该 requestId 已有派工记录"})
+        if order.get("parentRunId"):
             try:
-                dispatch_queue.cancel(order["runId"])
-            except Exception as cleanup_exc:
-                ctx.log(f"queue cancel after pre-launch failure for {order['runId']}: {cleanup_exc!r}")
-        raise
+                parent_chain.validate_parent(root, order["parentRunId"], order, conn=conn)
+            except ValueError as exc:
+                raise _ToolError(str(exc), "parentRunId 归属校验未通过") from exc
+        if not web_direct:
+            verdict = dispatch_queue.admit_in_transaction(conn, order["runId"],
+                                                          pinned_backend=pinned_backend,
+                                                          pinned_account=pinned_account)
+            if not verdict.get("accepted"):
+                return _queue_admit_rejection(verdict)
+        if managed:
+            try:
+                managed_cli.reserve(conn, root, order, previous)
+            except ValueError as exc:
+                raise _continue_error(str(exc)) from exc
+        orders.record_dispatch(conn, order, root)
+    return _launch_dispatch(ctx, order, queue_verdict=verdict)
 
 
-def _launch_dispatch(ctx: McpContext, order: dict, previous: dict | None, *, managed: bool,
-                     pinned_backend: str | None, queue_verdict: dict | None) -> dict:
-    root = ctx.runs_root()
-    if managed:
-        reserve_order = order if (pinned_backend is None) else {**order, "backend": pinned_backend}
-        try:
-            managed_cli.reserve(root, reserve_order, previous)
-        except ValueError as exc:
-            raise _continue_error(str(exc)) from exc
-        if reserve_order is not order:
-            reserve_order.pop("backend", None)
-            order.update(reserve_order)
-    run_dir = root / order["runId"]
-    run_dir.mkdir(parents=True, exist_ok=False)
-    order_path = run_dir / "order.json"
-    write_json(order_path, order)
-    if order.get("parentRunId"):
-        parent_chain.register_child(root, order["parentRunId"], order["runId"])
-    Path(order["promptFile"]).write_text(dispatch_template.render_dispatch_prompt(order), encoding="utf-8")
-    monitor.write_expected(run_dir, order["runId"], order["requestId"])
-    log_path = run_dir / "dispatch-runner.log"
-    chain_path = run_dir / "chain-result.json"
-    identity = {"runId": order["runId"], "requestId": order["requestId"], "backend": order.get("backend")}
+def _launch_dispatch(ctx: McpContext, order: dict, *, queue_verdict: dict | None) -> dict:
+    run = order["runId"]
+    run_dir = ctx.runs_root() / run
     try:
-        ctx.spawn_runner_detached(
-            [*ctx.runner_command, str(order_path), str(chain_path)],
-            log_path,
-        )
+        run_dir.mkdir(parents=True, exist_ok=False)
+        Path(order["promptFile"]).write_text(dispatch_template.render_dispatch_prompt(order), encoding="utf-8")
+        ctx.spawn_runner_detached([*ctx.runner_command, run], run_dir / "dispatch-runner.log")
     except OSError as exc:
-        ctx.log(f"runner failed to start for {order['runId']}: {exc}")
+        ctx.log(f"runner failed to start for {run}: {exc}")
         error = "E_RUNNER_START"
-        try:
-            dispatch_queue.cancel(order["runId"])
-        except Exception as cleanup_exc:
-            ctx.log(f"queue cancel after runner-start failure: {cleanup_exc!r}")
-        write_json(
-            chain_path,
-            {**identity, "order": order, "accepted": False, "error": error, "receipt": {"accepted": False, "dispatchState": "not_sent", "error_code": error}},
-        )
-        return {
-            "runId": order["runId"],
-            "accepted": False,
-            "error": error,
-            "detail": "派工进程未启动，请重试一次；仍失败请查看该 run 目录下的 dispatch-runner.log",
-            "isError": True,
-        }
-    return _dispatch_response(order, run_dir, queue_verdict=queue_verdict)
+        with db.transaction() as conn:
+            queue_store.remove_pending(conn, run)
+            runs_store.finish(conn, run, refused_chain(order, error, str(exc)))
+        return {"runId": run, "accepted": False, "error": error, "isError": True,
+                "detail": "派工进程未启动，请查看该 run 目录下的 dispatch-runner.log"}
+    return _dispatch_response(order, queue_verdict=queue_verdict)
 
 
-def _dispatch_response(order: dict, run_dir: Path, *, queue_verdict: dict | None = None) -> dict:
-    out = {
-        "runId": order["runId"],
-        "status": "submitted",
-        "queued": bool((queue_verdict or {}).get("queued")),
-    }
+def _dispatch_response(order: dict, *, queue_verdict: dict | None = None) -> dict:
+    out = {"runId": order["runId"], "status": "submitted", "queued": bool((queue_verdict or {}).get("queued"))}
     if os.name == "nt":
-        out["completionMonitor"] = _completion_monitor(run_dir / "chain-result.json", order)
+        out["completionMonitor"] = _completion_monitor(order)
     if order.get("taskId") is not None:
         out["taskId"] = order["taskId"]
     return out
 
 
-def _completion_monitor(chain_path: Path, order: dict) -> dict:
+def _completion_monitor(order: dict) -> dict:
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     wrapper = Path(__file__).with_name("watch_hidden.py")
-    result, run, request = str(chain_path), order["runId"], order["requestId"]
-    if pythonw.is_file() and wrapper.is_file():
-        return {
-            "program": str(pythonw),
-            "args": ["-X", "utf8", str(wrapper), result, run, request],
-            "watchdogSeconds": monitor.DEFAULT_WATCHDOG_SECONDS,
-            "autoConfirm": True,
-            "liveness": {
-                "checkIntervalSeconds": observation.CHECK_INTERVAL_SECONDS,
-                "stallSeconds": observation.stall_seconds(order.get("backend")),
-                "event": "guanjia.stalled",
-            },
-        }
     return {
-        "program": "powershell.exe",
-        "args": [
-            "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-File",
-            str(wrapper.with_name("watch_run.ps1")), "-ResultFile", result, "-RunId", run, "-RequestId", request,
-        ],
+        "program": str(pythonw if pythonw.is_file() else Path(sys.executable)),
+        "args": ["-X", "utf8", str(wrapper), str(runtime_config.data_dir()), order["runId"], order["requestId"]],
         "watchdogSeconds": monitor.DEFAULT_WATCHDOG_SECONDS,
-        "autoConfirm": False,
+        "autoConfirm": True,
+        "liveness": {"checkIntervalSeconds": observation.CHECK_INTERVAL_SECONDS,
+                     "stallSeconds": observation.stall_seconds(order.get("backend")), "event": "guanjia.stalled"},
     }
-
-
-def _record_cancel_request(run_dir: Path, run_id: str) -> dict:
-    path = run_dir / "cancel-request.json"
-    existing = _read_result_record(path, "CANCEL_REQUEST")
-    if isinstance(existing, dict) and existing.get("requestedAt"):
-        return existing
-    request = {"runId": run_id, "requestedAt": now_iso(), "source": "guanjia_stop"}
-    write_json(path, request)
-    return request
 
 
 def _stop_wait_seconds(args: dict) -> int:
@@ -476,74 +402,53 @@ def _stop_wait_seconds(args: dict) -> int:
     return max(0, min(_STOP_WAIT_MAX_SECONDS, value))
 
 
-def _stop_receipt(run_dir: Path) -> dict | None:
-    receipt = _read_result_record(run_dir / "receipt.json", "RECEIPT")
-    if receipt is None:
-        chain = _read_result_record(run_dir / "chain-result.json", "CHAIN_RESULT")
-        if chain is not None:
-            receipt = chain.get("receipt") or {"error": chain.get("error"), "needs_review": True}
-    return receipt
-
-
-def _stop_terminal_response(run_id: str, receipt: dict, *, status: str | None = None) -> dict:
-    unknown = receipt.get("dispatchState") == "unknown" or receipt.get("needs_review") is True
-    out = {"runId": run_id, "stoppable": False, "reason": "execution_unknown" if unknown else "already_finished"}
-    if status:
-        out["status"] = status
+def _stop_terminal_response(row, *, waited=False) -> dict:
+    out = {"runId": row["run_id"], "stoppable": False,
+           "reason": "execution_unknown" if row["state"] == "unknown" else "already_finished"}
+    if waited:
+        out["status"] = "cancelled" if row["state"] == "cancelled" else "terminal"
     return out
-
-
-def _await_cancel(run_dir: Path, run_id: str, wait_s: int, *, note: str) -> dict:
-    deadline = time.monotonic() + wait_s
-    while True:
-        receipt = _stop_receipt(run_dir)
-        if receipt is not None and dispatch_contract.settlement_state(receipt) is not None:
-            status = "cancelled" if receipt.get("dispatchState") == dispatch_contract.CANCELLED else "terminal"
-            return _stop_terminal_response(run_id, receipt, status=status)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(_STOP_POLL_SECONDS, remaining))
-    repair = recovery.repair_cancelled_terminal(run_dir, run_id)
-    if repair.get("state") == "repaired":
-        receipt = _stop_receipt(run_dir) or {"dispatchState": dispatch_contract.CANCELLED}
-        return _stop_terminal_response(run_id, receipt, status="cancelled")
-    return {
-        "runId": run_id,
-        "stoppable": True,
-        "status": "cancel_requested",
-        "note": f"{note}，{wait_s} 秒内未见终态回执。{_CANCEL_GRACE_NOTE}",
-    }
 
 
 def _tool_stop(ctx: McpContext, args: dict) -> dict:
     root, run_id, bad = ctx.located_run(args, stoppable=False)
     if bad is not None:
         return bad
-    run_dir = root / run_id
     wait_s = _stop_wait_seconds(args)
-    verdict = recovery.terminal_verdict(run_dir, run_id=run_id)
-    if verdict.get("terminal"):
-        return _stop_terminal_response(run_id, _stop_receipt(run_dir) or {})
-    if dispatch_queue.is_pending(run_id):
-        _record_cancel_request(run_dir, run_id)
-        if dispatch_queue.cancel(run_id).get("removed"):
-            return {"runId": run_id, "cancelled": True, "fromQueue": True, "note": "已取消排队任务，未发送任何执行者。"}
-    receipt = _stop_receipt(run_dir)
-    if receipt is not None:
-        _record_cancel_request(run_dir, run_id)
-        return _await_cancel(run_dir, run_id, wait_s, note="已请求停止")
-    order = read_json_dict(run_dir / "order.json")
-    if order.get("managedSession"):
-        _record_cancel_request(run_dir, run_id)
-        return _await_cancel(run_dir, run_id, wait_s, note="已请求原生停止（已生成内容保留）")
-    if str(order.get("backend") or "").endswith("_web"):
-        site = str(order.get("backend") or "")[: -len("_web")]
-        adapter_cls = SITE_ADAPTERS.get(site)
-        cap = getattr(adapter_cls, "upload_capability", None)
-        cancellable = bool(cap.get("cancellable")) if isinstance(cap, dict) else False
-        if cancellable:
-            _record_cancel_request(run_dir, run_id)
-            return _await_cancel(run_dir, run_id, wait_s, note="已请求取消（已生成内容保留）")
-        return {"runId": run_id, "stoppable": False, "reason": "cancel_unsupported", "advice": "该站点暂不支持取消，任务继续至自然终态并按实际结果落账。"}
-    return {"runId": run_id, "stoppable": False, "reason": "execution_cancel_unavailable", "advice": "本工具不强杀，请等待终止回执或查询同一 runId。"}
+    with db.transaction() as conn:
+        row = runs_store.get(run_id, conn=conn)
+        if row["finished_at"] is not None:
+            return _stop_terminal_response(row)
+        order = runs_store.order_of(row)
+        latest = runs_store.latest_attempt(run_id, conn=conn)
+        attempt_id = latest["attempt_id"] if latest is not None else None
+        if queue_store.remove_pending(conn, run_id):
+            runs_store.request_cancel(conn, run_id)
+            runs_store.finish(conn, run_id, cancelled_chain(order), attempt_id=attempt_id)
+            return {"runId": run_id, "cancelled": True, "fromQueue": True,
+                    "note": "已取消排队任务，未发送任何执行者。"}
+        backend = row["backend"] or ""
+        if backend.endswith("_web"):
+            site = SITE_ADAPTERS.get(backend.removesuffix("_web"))
+            cap = getattr(site, "upload_capability", None)
+            if not isinstance(cap, dict) or not cap.get("cancellable"):
+                return {"runId": run_id, "stoppable": False, "reason": "cancel_unsupported",
+                        "advice": "该站点暂不支持取消，任务继续至自然终态并按实际结果落账。"}
+        elif not order.get("managedSession"):
+            return {"runId": run_id, "stoppable": False, "reason": "execution_cancel_unavailable",
+                    "advice": "本工具不强杀，请等待终止回执或查询同一 runId。"}
+        stamp = runs_store.request_cancel(conn, run_id)
+    if stamp is None:
+        return _stop_terminal_response(runs_store.get(run_id))
+    write_json(runs_store.directory(row) / "cancel-request.json",
+               {"runId": run_id, "requestedAt": now_iso(), "source": "guanjia_stop"})
+    deadline = time.monotonic() + wait_s
+    while True:
+        row = runs_store.get(run_id)
+        if row["finished_at"] is not None:
+            return _stop_terminal_response(row, waited=True)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"runId": run_id, "stoppable": True, "status": "cancel_requested",
+                    "note": f"已请求停止，{wait_s} 秒内未见终态回执。{_CANCEL_GRACE_NOTE}"}
+        time.sleep(min(_STOP_POLL_SECONDS, remaining))

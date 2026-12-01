@@ -76,7 +76,11 @@ class LocalPicker:
                                  "style-src 'unsafe-inline'; connect-src 'self'; "
                                  "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
                 self.end_headers()
-                self.wfile.write(content)
+                try:
+                    self.wfile.write(content)
+                except ConnectionError:
+                    # Closing the browser can interrupt a pending snapshot response.
+                    return
 
             def _json(self, status, value):
                 self._send(status, json.dumps(value, ensure_ascii=False).encode("utf-8"),

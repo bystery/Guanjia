@@ -9,7 +9,7 @@ const DEFAULT_CLI = process.execPath + '|' + (process.env.GUANJIA_QCN_RUNTIME ||
 const PROFILE = {
   defaultCli: DEFAULT_CLI,
   authProfile: 'qoder_cn',
-  identityLabel: 'Qoder',
+  identityLabel: 'Qoder CN',
   sdkVersion: '1.0.56-alpha.6',
 };
 

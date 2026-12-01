@@ -103,12 +103,32 @@ class McpAndWorkflowTests(unittest.TestCase):
         run_id = good.get("runId")
         self.assertEqual(good.get("status"), "submitted")
         try:
-            order = json.loads((self._base / "runs" / run_id / "order.json").read_text(encoding="utf-8"))
+            from butler_lib import runs_store
+            order = runs_store.order_of(runs_store.get(run_id))
             self.assertEqual(order.get("pinnedBackend"), "zcode")
             self.assertIsNone(order.get("pinnedAccount"))
         finally:
             if run_id:
                 dispatch_queue.cancel(run_id)
+
+    def test_dispatch_and_workflow_reject_model_settings_before_launch(self):
+        from runtime.mcp import mcp_tools_workflow
+
+        for field in ("model", "effort"):
+            for selection in ({}, {"backend": "codex"}, {"backend": "deepseek_web"},
+                              {"continueFrom": "missing-run"}):
+                result = mcp_tools_dispatch._tool_dispatch(
+                    mcp_server._context, {"goal": "x", "cwd": str(self._base), field: "", **selection})
+                self.assertEqual(result["error"], "E_QUEUE_MODEL_EFFORT_FORBIDDEN")
+                self.assertNotIn("runId", result)
+            for selection in ({}, {"backend": "codex"}, {"backend": "deepseek_web"},
+                              {"pinnedBackend": "codex"}):
+                task = {"id": "test", "goal": "x", field: "product_default", **selection}
+                result = mcp_tools_workflow._prepare_workflow_plan(
+                    {"tasks": [task]}, str(self._base), [self._base])
+                self.assertEqual(result["error"], "E_QUEUE_MODEL_EFFORT_FORBIDDEN")
+                with self.assertRaisesRegex(ValueError, "E_QUEUE_MODEL_EFFORT_FORBIDDEN"):
+                    workflow_runner.build_task_order(task, {"cwd": str(self._base)})
 
     def test_workflow_allows_reply_only_cli_task_and_pinned_backend(self):
         from runtime.mcp import mcp_tools_workflow
@@ -152,18 +172,29 @@ class McpAndWorkflowTests(unittest.TestCase):
                 dispatch_queue.cancel(run_id)
 
     def test_result_does_not_leak_internals(self):
+        from butler_lib import db, runs_store
+
         rid = "w-butler-" + "b" * 32
-        run_dir = self._base / "runs" / rid
+        runs_root = self._base / "runs"
+        run_dir = runs_root / rid
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "receipt.json").write_text(json.dumps({
+        order = {
+            "runId": rid, "turnId": "turn-" + rid, "requestId": "req-" + rid,
+            "cwd": str(self._base), "backend": "codex", "round": 1,
+        }
+        receipt = {
             "runId": rid, "accepted": True, "dispatchState": "completed",
             "ok": True, "reply": "offline reply", "elapsed_ms": 1,
-        }, ensure_ascii=False), encoding="utf-8")
-        (run_dir / "chain-result.json").write_text(json.dumps({
-            "runId": rid, "run_id": rid, "accepted": True,
+        }
+        chain = {
+            "runId": rid, "run_id": rid, "order": order, "accepted": True,
             "dispatchState": "completed", "reply": "offline reply",
-            "artifacts": [{"path": "out.txt"}],
-        }, ensure_ascii=False), encoding="utf-8")
+            "receipt": receipt,
+            "acceptance": {"pass": True, "verified": True, "artifacts": [{"path": "out.txt"}]},
+        }
+        with db.transaction() as conn:
+            runs_store.insert_run(conn, runs_root, order)
+            runs_store.finish(conn, rid, chain)
         # 辅助文件带内部字段/堆栈样本：结果投影既不能读取它，也不能回显它。
         (run_dir / "attempts.json").write_text(json.dumps({
             "attempts": [{"n": 1, "error": "Traceback (most recent call last): boom"}],
@@ -180,10 +211,13 @@ class McpAndWorkflowTests(unittest.TestCase):
         self.assertNotIn("Traceback", text)
 
     def test_isolation_groups_and_wc_ignore(self):
-        plan = {"cwd": str(self._base), "tasks": [
+        serial_plan = {"cwd": str(self._base), "tasks": [
             {"id": "t1", "backend": None, "goal": "g1"},
             {"id": "t2", "backend": None, "goal": "g2"},
         ]}
+        self.assertEqual(workflow_runner._isolation_groups(serial_plan), {})
+
+        plan = {**serial_plan, "maxParallel": 2}
         groups = workflow_runner._isolation_groups(plan)
         self.assertIn(str(self._base.resolve()), groups)
         self.assertEqual({task["id"] for task in groups[str(self._base.resolve())]},

@@ -156,6 +156,22 @@ def _reference_index(data_dir: Path) -> _References:
                 for row in conn.execute("SELECT backend, meta_json FROM account_pools").fetchall():
                     if _BACKEND.fullmatch(row["backend"]):
                         _collect(json.loads(row["meta_json"]), row["backend"], refs, "账号池")
+                for row in conn.execute(
+                    "SELECT backend, account, order_json, receipt_json, result_meta_json FROM runs"
+                ).fetchall():
+                    backend = row["backend"] if isinstance(row["backend"], str) and _BACKEND.fullmatch(row["backend"]) else None
+                    if row["account"]:
+                        ref = _ref(row["account"])
+                        if ref:
+                            refs.add(backend, ref, "run 证据")
+                    for raw_json in (row["order_json"], row["receipt_json"], row["result_meta_json"]):
+                        if raw_json:
+                            _collect(json.loads(raw_json), backend, refs, "run 证据")
+                for row in conn.execute("SELECT backend, account FROM sessions").fetchall():
+                    backend = row["backend"] if isinstance(row["backend"], str) and _BACKEND.fullmatch(row["backend"]) else None
+                    ref = _ref(row["account"])
+                    if ref:
+                        refs.add(backend, ref, "run 证据")
         except Exception as exc:
             refs.failures.append(f"guanjia.db: {exc}")
     try:

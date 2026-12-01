@@ -119,11 +119,16 @@ class QueueAndRotationTests(unittest.TestCase):
             third = dispatch_queue.record_outcome(
                 backend, account, category="model_unavailable", model=model)
             self.assertEqual(third["modelFailCount"].get(mid), 3)
-            self.assertAlmostEqual(third["modelSkippedUntil"][mid], NOW + TWELVE_H,
-                                   delta=1.0)
-            self.assertAlmostEqual(
-                dispatch_queue.skipped_models(backend, account)[mid],
-                NOW + TWELVE_H, delta=1.0)
+            self.assertLessEqual(NOW + TWELVE_H * 0.75, third["modelSkippedUntil"][mid])
+            self.assertLessEqual(third["modelSkippedUntil"][mid], NOW + TWELVE_H * 1.25)
+            self.assertEqual(dispatch_queue.skipped_models(backend, account)[mid], third["modelSkippedUntil"][mid])
+
+            reset = NOW + 7200
+            observed = dispatch_queue.record_outcome(
+                backend, account, category="model_unavailable", model="M2", reset_at=reset)
+            self.assertEqual(observed["modelFailCount"]["m2"], 0)
+            self.assertLessEqual(reset + 1, observed["modelSkippedUntil"]["m2"])
+            self.assertLessEqual(observed["modelSkippedUntil"]["m2"], reset + 15)
 
     def test_record_outcome_rate_limited(self):
         backend, account = "codex", "acct-rate"
@@ -131,26 +136,36 @@ class QueueAndRotationTests(unittest.TestCase):
             first = dispatch_queue.record_outcome(
                 backend, account, category="rate_limited", retry_after_s=5)
             self.assertEqual(first["status"], dispatch_queue.STATUS_BUSY_PAUSE)
-            self.assertEqual(first["busyUntil"], NOW + 30.0)  # clamp 下界 30s
-            self.assertEqual(first["rateLimitStreak"], 1)
+            self.assertLessEqual(NOW + 3.75, first["busyUntil"])
+            self.assertLessEqual(first["busyUntil"], NOW + 6.25)
 
             upper = dispatch_queue.record_outcome(
                 "codex", "acct-rate-upper", category="rate_limited",
                 retry_after_s=999)
-            self.assertEqual(upper["busyUntil"], NOW + 60.0)  # clamp 上界 60s
+            self.assertLessEqual(NOW + 999 * 0.75, upper["busyUntil"])
+            self.assertLessEqual(upper["busyUntil"], NOW + 999 * 1.25)
+            for _ in range(2):
+                result = dispatch_queue.record_outcome(
+                    backend, account, category="rate_limited", retry_after_s=5)
+            self.assertEqual(result["status"], dispatch_queue.STATUS_BUSY_PAUSE)
+            self.assertEqual(result["skippedUntil"], 0.0)
 
-            second = dispatch_queue.record_outcome(
-                backend, account, category="rate_limited", retry_after_s=5)
-            self.assertEqual(second["rateLimitStreak"], 2)
-            self.assertEqual(second["skippedUntil"], 0.0)
-
-            third = dispatch_queue.record_outcome(
-                backend, account, category="rate_limited", retry_after_s=5)
-            self.assertEqual(third["status"], dispatch_queue.STATUS_SKIPPED_12H)
-            self.assertAlmostEqual(third["skippedUntil"], NOW + TWELVE_H, delta=1.0)
-            self.assertEqual(third["rateLimitStreak"], 0)
-            self.assertEqual(dispatch_queue.account_skip_state(backend, account)["status"],
-                             dispatch_queue.STATUS_SKIPPED_12H)
+        from butler_lib import db
+        with db.transaction() as conn:
+            conn.execute("UPDATE account_states SET last_account_fail_at = ?, "
+                         "account_fail_count = 2 WHERE backend = ? AND account = ?",
+                         (NOW - 1801, backend, account))
+        with self._frozen_clock():
+            dispatch_queue.record_outcome(backend, account, category="rate_limited")
+            auth = dispatch_queue.record_outcome(backend, account, category="account_unavailable")
+            self.assertEqual(auth["accountFailCount"], 1)
+            transient = dispatch_queue.record_outcome(backend, account, category="transient")
+            next_transient = dispatch_queue.record_outcome(backend, account, category="transient")
+            queued = dispatch_queue.record_outcome(backend, account, category="queued")
+            self.assertEqual(queued, next_transient)
+            self.assertEqual(transient["transientFailCount"], 1)
+            self.assertEqual(next_transient["transientFailCount"], 2)
+            self.assertEqual(queued["accountFailCount"], 1)
 
     def test_record_outcome_task_failed_keeps_counters(self):
         backend, account = "codex", "acct-task"
@@ -162,7 +177,6 @@ class QueueAndRotationTests(unittest.TestCase):
             after = dispatch_queue.record_outcome(
                 backend, account, category="task_failed", reason="业务失败")
             self.assertEqual(after["accountFailCount"], 0)
-            self.assertEqual(after["rateLimitStreak"], 1)
             self.assertEqual(after["modelFailCount"], {})
             self.assertEqual(after["busyUntil"], rate["busyUntil"])
 
@@ -215,7 +229,6 @@ class QueueAndRotationTests(unittest.TestCase):
             self.assertEqual(cleared["busyUntil"], 0.0)
             self.assertEqual(cleared["skippedUntil"], 0.0)
             self.assertEqual(cleared["accountFailCount"], 0)
-            self.assertEqual(cleared["rateLimitStreak"], 0)
             self.assertEqual(cleared["modelFailCount"], {})
             self.assertEqual(cleared["modelSkippedUntil"], {})
             self.assertEqual(dispatch_queue.skipped_models(backend, account), {})
@@ -249,6 +262,52 @@ class QueueAndRotationTests(unittest.TestCase):
         self.assertEqual([attempt["model"] for attempt in result["attempts"]], [m1, m2])
         self.assertEqual(repick.call_count, 0)
         self.assertEqual(dispatch_queue.skipped_models(backend, account), {})
+
+    def test_continuation_requeues_without_holding_slot_or_excluding_bound_account(self):
+        backend, account, model = "qoder", "resume-account", "Auto"
+        entry = {"account": account}
+        run_dir = self.tmp / "run-resume"
+        run_dir.mkdir()
+        order = {"runId": "run-resume", "backend": backend, "cwd": str(self.tmp), "account": account,
+                 "managedSession": True, "nativeSessionId": "native-session",
+                 "pinnedAccount": account, "model": model}
+        queued = {"accepted": False, "dispatchState": contract.NOT_SENT, "providerCode": 10605}
+        completed = {"accepted": True, "dispatchState": contract.COMPLETED, "reply": "done"}
+        clock = mock.Mock()
+        clock.time.return_value = NOW
+        delays = []
+
+        def advance(_run_dir, delay):
+            if delay > 0:
+                snap = dispatch_queue.snapshot()
+                self.assertEqual(snap["activeSlots"], 0)
+                self.assertEqual(snap["queuedTasks"], 1)
+                self.assertTrue(dispatch_queue.admit("another-run")["accepted"])
+                self.assertEqual(dispatch_queue.repick_slot("another-run")["state"], "launch")
+                dispatch_queue.release_run("another-run")
+                delays.append(delay)
+                clock.time.return_value += delay
+            return True
+
+        with self._isolated_pool({backend: [entry]}), \
+                mock.patch.object(dispatch_queue, "time", clock), \
+                mock.patch.object(dispatch_runner, "time", clock), \
+                mock.patch.object(dispatch_runner, "_pool_entry", return_value=entry), \
+                mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=[queued] * 4 + [completed]), \
+                mock.patch.object(dispatch_runner, "_poll_wait", side_effect=advance):
+            dispatch_queue.set_config({"maxConcurrency": 1})
+            self.assertTrue(dispatch_queue.admit(order["runId"], pinned_backend=backend,
+                                                 pinned_account=account)["accepted"])
+            self.assertEqual(dispatch_queue.repick_slot(order["runId"])["state"], "launch")
+            result = dispatch_runner.orchestrate_order(order, run_dir, "continue")
+            self.assertEqual(dispatch_queue.snapshot()["queuedTasks"], 0)
+            self.assertEqual(dispatch_queue.snapshot()["activeSlots"], 0)
+
+        self.assertTrue(result["accepted"])
+        self.assertEqual(delays, [15.0] * 4)
+        self.assertEqual([(row["account"], row["model"]) for row in result["attempts"]],
+                         [(account, model)] * 5)
+        self.assertEqual(dispatch_queue.account_skip_state(backend, account)["status"], dispatch_queue.STATUS_ACTIVE)
 
     def test_orchestrate_order_rate_limit_switches_account(self):
         backend = "codex"
@@ -292,9 +351,8 @@ class QueueAndRotationTests(unittest.TestCase):
             self.assertTrue(verdict["accepted"])
             self.assertEqual(dispatch_queue.cancel("run-busy"), {"removed": True})
 
-            for _ in range(2):
-                dispatch_queue.record_outcome(
-                    backend, account, category="rate_limited", retry_after_s=5)
+            for _ in range(3):
+                dispatch_queue.record_outcome(backend, account, category="account_unavailable")
             verdict = dispatch_queue.admit(
                 "run-pinned", pinned_backend=backend, pinned_account=account)
             self.assertFalse(verdict["accepted"])
@@ -317,7 +375,8 @@ class QueueAndRotationTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(row["status"], dispatch_queue.STATUS_BUSY_PAUSE)
-        self.assertAlmostEqual(row["untilMs"], (NOW + 30.0) * 1000, delta=1000)
+        self.assertLessEqual(int((NOW + 3.75) * 1000), row["untilMs"])
+        self.assertLessEqual(row["untilMs"], int((NOW + 6.25) * 1000))
         self.assertIsInstance(row["modelSkippedUntil"], dict)
 
     # ------------------------------------------------------------------
@@ -335,7 +394,7 @@ class QueueAndRotationTests(unittest.TestCase):
         import threading
         import uuid
 
-        from butler_lib import execution
+        from butler_lib import db, execution, runs_store
         from butler_lib import accounts, backend_runtime, catalog, executor_policy
         from butler_lib.backends import REGISTRY, get_backend
 
@@ -381,6 +440,8 @@ class QueueAndRotationTests(unittest.TestCase):
         }
         run_dir = runs_root / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
+        with db.transaction() as conn:
+            runs_store.insert_run(conn, runs_root, order)
 
         def _no_repick(*args, **kwargs):
             raise AssertionError("首轮不得调用 dispatch_queue.repick_slot（X=1 自锁回归）")
@@ -424,6 +485,49 @@ class QueueAndRotationTests(unittest.TestCase):
         finally:
             dispatch_queue.cancel(run_id)
             self._restore_env()
+
+    # ------------------------------------------------------------------
+    # 用例 8：真实 create_time 下保活不误删 + pinned_backend 不被其它后端拖入死循环
+    # ------------------------------------------------------------------
+    def test_pinned_backend_repick_stops_when_only_other_backends_idle(self):
+        from butler_lib import process_identity
+
+        entries = {
+            "zcode": [{"account": "z1", "enabled": True}, {"account": "z2", "enabled": True}],
+            "codex": [{"account": "c1", "enabled": True}],
+        }
+        pid = os.getpid()
+        ctime = process_identity.create_time(pid)
+        with self._isolated_pool(entries):
+            dispatch_queue.set_config({
+                "maxConcurrency": 10,
+                "scaffolds": {"zcode": {"maxAccountInFlight": 1}, "codex": {"maxAccountInFlight": 1}},
+            })
+            dispatch_queue.admit("r-hold", pinned_backend="zcode")
+            hold = dispatch_queue._poll_once("r-hold", pid, ctime)
+            dispatch_queue.admit("r-pin", pinned_backend="zcode")
+            pin = dispatch_queue._poll_once("r-pin", pid, ctime)
+            self.assertEqual(hold["state"], "launch")
+            self.assertEqual(pin["state"], "launch")
+
+            # 真实 process_identity 下不得误删活槽位；peer 满载应先排队重试。
+            wait = dispatch_queue.repick_slot(
+                "r-pin", excluded_accounts=[("zcode", pin["account"])], pinned_backend="zcode"
+            )
+            self.assertEqual(wait["state"], "wait")
+            self.assertTrue(wait["retryable"])
+
+            # 当仅剩的 zcode 账号也被排除而 codex 空闲时，必须停止重试并清理排队行。
+            dispatch_queue.release_slot("r-hold")
+            stop = dispatch_queue.repick_slot(
+                "r-pin",
+                excluded_accounts=[("zcode", pin["account"]), ("zcode", hold["account"])],
+                pinned_backend="zcode",
+            )
+            self.assertEqual(stop["state"], "wait")
+            self.assertFalse(stop["retryable"])
+            self.assertEqual(stop["error_code"], "E_NO_AVAILABLE_ACCOUNT")
+            self.assertFalse(dispatch_queue.is_pending("r-pin"))
 
 
 if __name__ == "__main__":

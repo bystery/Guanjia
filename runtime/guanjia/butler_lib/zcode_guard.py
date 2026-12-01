@@ -19,7 +19,7 @@ from .runtime_config import data_dir
 from .storage import write_json
 
 COOLDOWN_SECONDS = 300
-MAX_QUEUE_SECONDS = 120
+_BUSY_RETRY_SECONDS = 5
 
 
 def _slot_directory(key: str) -> Path:
@@ -61,7 +61,10 @@ def _active_hold(path: Path) -> dict | None:
     if (type(expiry) not in (int, float) or not math.isfinite(expiry)
             or state.get("reason") not in ("in_flight", "model_http_405")):
         raise ValueError("Invalid ZCode admission state")
-    return state if expiry > time.time() else None
+    if expiry > time.time():
+        return state
+    path.unlink(missing_ok=True)
+    return None
 
 
 def _native_405(result: dict) -> bool:
@@ -92,12 +95,12 @@ def guarded_run_driver(
     driver: Callable[[], dict], *, timeout_s: int | None, cancel_file: Path, account: str
 ) -> dict:
     """Keep one slot per account across the native turn, usage readback and teardown.
-    timeout_s=None 完成驱动：排队不设固定上限（槽位空出或用户取消即止），
-    在途保护靠心跳续期，崩溃后按宽限期自动失效。account 决定隔离目录：
-    不同 ZCode 账号可真实并发，同账号轮次仍串行保护共享数据根。"""
+    同账号忙碌时立即返回 E_BACKEND_QUEUED，交由统一队列先释放全局槽位再重排，
+    避免占着 active_slots 轮询 active.lock 死等。"""
     directory = _slot_directory(account)
     state_path = directory / "hold.json"
-    deadline = None if timeout_s is None else time.monotonic() + min(MAX_QUEUE_SECONDS, max(0, timeout_s))
+    if cancel_file.is_file():
+        return _refuse("E_CANCELLED_BEFORE_SEND", "排队期间收到停止请求。", dispatchState=CANCELLED)
     storage_error = "无法读取或保存 ZCode 派工保护状态，任务尚未发送。"
     try:
         directory.mkdir(parents=True, exist_ok=True)
@@ -107,14 +110,9 @@ def guarded_run_driver(
 
     with handle:
         try:
-            while not cancel_file.is_file() and not _try_lock(handle):
-                if deadline is None:
-                    time.sleep(0.2)
-                    continue
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return _refuse("E_ZCODE_QUEUE_TIMEOUT", "ZCode 派工排队超时，任务尚未发送。")
-                time.sleep(min(0.2, remaining))
+            if not _try_lock(handle):
+                return _refuse("E_BACKEND_QUEUED", "ZCode 同账号正忙，释放并发槽位等待重排。",
+                               isQueued=True, retryAfterSeconds=_BUSY_RETRY_SECONDS)
             if cancel_file.is_file():
                 return _refuse("E_CANCELLED_BEFORE_SEND", "排队期间收到停止请求。",
                                dispatchState=CANCELLED)
@@ -153,6 +151,10 @@ def guarded_run_driver(
             heartbeat.start()
         try:
             result = driver()
+        except BaseException:
+            # 驱动未产出回执即异常崩溃（例如启动参数/IO 失败），清掉本次 in_flight 占位防止误锁 300s。
+            state_path.unlink(missing_ok=True)
+            raise
         finally:
             if heartbeat is not None:
                 stop.set()

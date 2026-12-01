@@ -8,9 +8,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import db, fs_safety, process_usage
-from .dispatch_contract import settlement_state
-from .storage import RESERVED_RUNS_NAMES, now_iso
+from . import db, fs_safety, process_usage, runs_store
+from .storage import now_iso
 
 RETRY_KEY = "gc.session_retry"
 RETRY_SCHEMA = "butler-session-gc-retry/1"
@@ -276,76 +275,65 @@ class _Context:
 class _References:
     def __init__(self):
         self.sids = set()
+        self.inflight_sessions = set()
         self.profiles = set()  # 受保护档案的 resolve 字符串
         self.notes = []
 
 
-def _settled(receipt: dict) -> bool:
-    if not receipt:
-        return False
-    if settlement_state(receipt) is not None:
-        return True
-    chain_receipt = receipt.get("receipt")
-    return isinstance(chain_receipt, dict) and settlement_state(chain_receipt) is not None
-
-
-def _load_pools_for_gc(data_dir: Path) -> dict:
-    pools = _read_json(data_dir / "account-pools.json")
-    if db.db_path(data_dir).is_file():
-        try:
-            with db.connect(data_dir) as conn:
-                for row in conn.execute("SELECT backend, meta_json FROM account_pools").fetchall():
-                    pools.setdefault(row["backend"], []).append(json.loads(row["meta_json"]))
-        except Exception:
-            pass
+def _load_pools_for_gc(conn, data_dir: Path) -> dict:
+    pools = _read_json(data_dir / "account-pools.json") if (data_dir / "account-pools.json").is_file() else {}
+    if conn is not None:
+        for row in conn.execute("SELECT backend, meta_json FROM account_pools").fetchall():
+            pools.setdefault(row["backend"], []).append(json.loads(row["meta_json"]))
     return pools
 
 
 def _scan_references(runs_root: Path, data_dir: Path) -> _References:
-    """收集受保护的 native 会话/账号：非终态或仍为续聊链头的 run。"""
+    """从 guanjia.db 收集受保护的 native 会话/账号：未定态或仍为续聊链头的 run。"""
     refs = _References()
-    if not runs_root.is_dir():
+    if not db.db_path(data_dir).is_file():
         return refs
-    pools = _load_pools_for_gc(data_dir)
-    heads = set()
-    managed_dir = runs_root / "managed-sessions"
-    if managed_dir.is_dir():
-        for pointer in managed_dir.glob("*.json"):
-            last_run = _read_json(pointer).get("lastRunId")
-            if isinstance(last_run, str) and last_run:
-                heads.add(last_run)
-    try:
-        children = sorted(runs_root.iterdir())
-    except OSError:
-        refs.notes.append("runs root unreadable; in-flight protection incomplete")
-        return refs
-    for child in children:
-        if not child.is_dir() or child.name in RESERVED_RUNS_NAMES:
-            continue
-        order = _read_json(child / "order.json")
-        receipt = _read_json(child / "receipt.json")
-        chain = _read_json(child / "chain-result.json")
-        turn = _read_json(child / "native-turn.json")
-        resumable_head = child.name in heads
-        # 未定态（含无回执/unknown/取消未决）一律按在途保护；已定态但仍是
-        # managed-sessions 指针链头的 run 可被续聊，其会话同样保留。
-        in_flight = turn.get("state") == "running" or not (
-            _settled(receipt) or _settled(chain))
+    with db.connect(data_dir) as conn:
+        pools = _load_pools_for_gc(conn, data_dir)
+        heads = {
+            row["last_run_id"]
+            for row in conn.execute("SELECT last_run_id FROM sessions WHERE last_run_id IS NOT NULL").fetchall()
+            if row["last_run_id"]
+        }
+        rows = conn.execute(
+            """SELECT run_id, state, finished_at, session_key, backend, account,
+                      native_session_id, order_json, receipt_json, result_meta_json
+               FROM runs"""
+        ).fetchall()
+    for row in rows:
+        in_flight = row["finished_at"] is None or row["state"] in ("queued", "running", "unknown")
+        resumable_head = row["run_id"] in heads
         if not in_flight and not resumable_head:
             continue
-        backend = (order.get("backend") or chain.get("backend")
-                   or receipt.get("backend") or turn.get("backend"))
+        if in_flight and row["session_key"]:
+            refs.inflight_sessions.add(row["session_key"])
+        order = runs_store.decode(row["order_json"])
+        receipt = runs_store.decode(row["receipt_json"])
+        meta = runs_store.decode(row["result_meta_json"])
+        backend = row["backend"] or order.get("backend") or receipt.get("backend")
         directory = backend if backend in NATIVE_ACCOUNT_BACKENDS else None
-        for source in (receipt, chain, turn, order):
-            sid = (source.get("native_session_id") or source.get("nativeSessionId")
-                   or source.get("conversationId"))
+        for sid in (
+            row["native_session_id"],
+            receipt.get("native_session_id"),
+            receipt.get("nativeSessionId"),
+            receipt.get("conversationId"),
+            order.get("nativeSessionId"),
+            meta.get("native_session_id"),
+        ):
             if isinstance(sid, str) and sid:
                 refs.sids.add(sid)
         if directory is None:
             continue
-        names = {value for value in (order.get("account"), order.get("managedAccount"),
-                                     receipt.get("account"), chain.get("account"),
-                                     turn.get("account")) if isinstance(value, str) and value}
+        names = {
+            value for value in (
+                row["account"], order.get("account"), order.get("managedAccount"), receipt.get("account"),
+            ) if isinstance(value, str) and value
+        }
         for name in names:
             refs.profiles.add(str((data_dir / "native-accounts" / directory / name).resolve()))
         for entry in pools.get(str(backend)) or []:
@@ -488,6 +476,68 @@ def _scan_codex(ctx: _Context) -> None:
     ctx.note("codex: auth.json/sessions/*.sqlite 为凭据与会话权威，保留；只回收 logs/cache")
 
 
+_CREDENTIAL_NAMES = frozenset({
+    ".credential-secret", "credential-secret", "credentials.json", "credential.json",
+    "auth.json", "auth.v1.dat", "auth-v2.dat", "product.json", "local state",
+})
+
+
+def _plugins_dirs(store: Path) -> list[Path]:
+    """会话隔离根内深度不超过 3 的 plugins 目录（<sid>/<home>/plugins）。"""
+    found: list[Path] = []
+    queue: list[tuple[Path, int]] = [(store, 0)]
+    while queue:
+        base, depth = queue.pop()
+        if depth > 2:
+            continue
+        try:
+            children = sorted(base.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if _is_link(child) or not child.is_dir():
+                continue
+            if child.name == "plugins":
+                found.append(child)
+            elif depth < 2:
+                queue.append((child, depth + 1))
+    return found
+
+
+def _contains_credentials(root: Path) -> bool:
+    for path in _iter_files(root):
+        if path.name.casefold() in _CREDENTIAL_NAMES:
+            return True
+    return False
+
+
+def _scan_workbuddy_plugins(ctx: _Context) -> None:
+    managed_dir = ctx.runs_root / "managed-sessions"
+    if not managed_dir.is_dir() or _is_link(managed_dir):
+        return
+    try:
+        entries = sorted(path for path in managed_dir.iterdir() if path.is_dir() and not _is_link(path))
+    except OSError:
+        return
+    for session_dir in entries:
+        sid = session_dir.name
+        in_flight = sid in ctx.refs.inflight_sessions
+        for plugins in _plugins_dirs(session_dir):
+            home = plugins.parent
+            busy = in_flight or ctx.profile_busy(home, "workbuddy") or ctx.profile_busy(home, "workbuddy_ai")
+            for name in ("cache", "marketplaces"):
+                target = plugins / name
+                if not target.is_dir() or _is_link(target):
+                    continue
+                reason = ("session in use" if busy
+                          else "contains credentials" if _contains_credentials(target)
+                          else None)
+                ctx.consider(
+                    _Candidate(target, "workbuddy", "plugin-cache", _newest_mtime(target), sid, str(home)),
+                    reason,
+                )
+
+
 def _scan_workbuddy(ctx: _Context) -> None:
     for backend in ("workbuddy", "workbuddy_ai"):
         for profile in _profile_dirs(ctx, backend):
@@ -495,8 +545,8 @@ def _scan_workbuddy(ctx: _Context) -> None:
                 ctx.consider(_Candidate(path, backend, "account-profile",
                                         _newest_mtime(path), None, str(profile)),
                              "account credential")
-    ctx.note("workbuddy/workbuddy_ai: 档案仅 auth.json/product.json，无会话；"
-             "会话 home 由 runs_gc/_remove_session_entry + _gc_orphan_sessions 回收")
+    _scan_workbuddy_plugins(ctx)
+    ctx.note("workbuddy/workbuddy_ai: 保留账号凭据；回收 managed-sessions 内过期 plugins 缓存，会话 home 随 run 回收")
     _report_managed_sessions(ctx)
 
 
@@ -511,14 +561,16 @@ def _report_managed_sessions(ctx: _Context) -> None:
         ctx.report["errors"] += 1
         ctx.note(f"managed-sessions unreadable ({_os_reason(exc)})")
         return
-    without_pointer = sorted(entry.name for entry in entries
-                             if not (managed_dir / (entry.name + ".json")).is_file())
+    known = set()
+    if db.db_path(ctx.data_dir).is_file():
+        with db.connect(ctx.data_dir) as conn:
+            known = {row["session_key"] for row in conn.execute("SELECT session_key FROM sessions").fetchall()}
+    without_pointer = sorted(entry.name for entry in entries if entry.name not in known)
     ctx.report["managedSessions"] = {"entries": len(entries),
                                      "withoutPointer": len(without_pointer),
                                      "examples": without_pointer[:5]}
     if without_pointer:
-        ctx.note("managed-sessions: 存在没有 <sid>.json 指针的会话 home，现有 GC 只按指针"
-                 "枚举，属覆盖缺口，交由主控评估（本模块不删）")
+        ctx.note("managed-sessions: 存在未登记到 SQLite sessions 表的会话 home，将由 runs_gc 孤儿清扫按宽限窗处理")
 
 
 # ---------------------------------------------------------------------------

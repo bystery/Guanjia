@@ -13,6 +13,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 # --- self-bootstrap: make the shipped runtime importable without installation.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime" / "guanjia"))
@@ -34,6 +35,25 @@ class OutcomeContractTests(unittest.TestCase):
         outcome = executor_contract.outcome_from_receipt(receipt)
         self.assertIsInstance(outcome, executor_contract.TurnOutcome)
         return outcome.category
+
+    def test_quota_reset_epoch_and_non_quota_failures(self) -> None:
+        now = 1700000000
+        base = {"accepted": False, "dispatchState": "not_sent", "error_code": "E_QUOTA_EXHAUSTED"}
+        with patch.object(executor_contract.time, "time", return_value=now):
+            for fields in ({"retryAt": "2023-11-14T23:13:20Z"},
+                           {"nextResetAt": (now + 3600) * 1000},
+                           {"resetsAt": now + 3600}, {"retryAfterSeconds": 3600}):
+                outcome = executor_contract.outcome_from_receipt({**base, **fields})
+                self.assertEqual(outcome.reset_at, now + 3600)
+            invalid = {"resetsAt": now + 367 * 86400, "retryAt": now, "retryAfterSeconds": float("inf")}
+            self.assertIsNone(executor_contract.outcome_from_receipt({**base, **invalid}).reset_at)
+            queued = executor_contract.outcome_from_receipt({**base, "providerCode": 10605, "waitTime": 75})
+            self.assertEqual((queued.category, queued.retry_after_s), ("queued", 75))
+            false_queue = {**base, "isQueued": True, "serviceAvailable": False, "queueCount": 0}
+            self.assertEqual(self._category(false_queue), "transient")
+            concurrent = {**base, "httpStatus": 429, "error": "Concurrency limit exceeded"}
+            self.assertEqual(self._category(concurrent), "rate_limited")
+            self.assertEqual(self._category({"accepted": False, "httpStatus": 503}), "transient")
 
     def test_completed_with_failure_signals_not_ok(self) -> None:
         base = {"accepted": False, "dispatchState": COMPLETED}

@@ -146,8 +146,9 @@
         markSaveState("saving");
         try {
           const result = await call("settings", "guanjia_executor_settings", {
-            backend: snapshot.backend, rankedModels: true, allowedModels: snapshot.allowedModels,
-            modelOptions: snapshot.modelOptions, ...(snapshot.access ? { access: snapshot.access } : {}) });
+            backend: snapshot.backend,
+            ...(snapshot.allowedModels.length ? { rankedModels: true, allowedModels: snapshot.allowedModels, modelOptions: snapshot.modelOptions } : {}),
+            ...(snapshot.access ? { access: snapshot.access } : {}) });
           if (snapshot.backend === backend.value) {
             settings = result.settings || settings;
             currentPolicy = result;
@@ -257,7 +258,7 @@
         : group.legacy == null ? "" : `${name} ${group.legacy}%`).filter(Boolean).join(" · ");
     }
     function quotaText(quota) {
-      const messages = { identity_unknown: "账号身份未核实", authenticated: "登录已核实，余额未知", unsupported: "此配置未接入余额查询", no_plan: "无 Coding Plan 套餐", authentication_required: "登录已失效", unknown: "余额未知" };
+      const messages = { identity_unknown: "账号身份未核实", authenticated: "登录已核实，余额未知", unsupported: "此配置未接入余额查询", no_plan: "无 Coding Plan 套餐", authentication_required: "登录已失效", validation_required: "需验证账号", banned: "账号已被封禁", unknown: "余额未知" };
       if (!quota) return "余额尚未查询";
       const stamp = quota.observedAt || quota.checkedAt;
       const time = stamp ? ` · ${new Date(stamp).toLocaleString()}` : "";
@@ -480,7 +481,8 @@
 
     function accountState(account) {
       if (account.enabled === false) return "disabled";
-      if (account.loginStatus === "authentication_required") return "invalid";
+      if (account.loginStatus === "authentication_required" ||
+          ["validation_required", "banned"].includes(account.quota?.status)) return "invalid";
       if (account.rateLimitedUntil && Date.parse(account.rateLimitedUntil) > Date.now()) return "cooling";
       if (account.quota?.exhausted === true || (account.exhaustedUntil && Date.parse(account.exhaustedUntil) > Date.now())) return "exhausted";
       return ["observed", "previously_used", "browser_confirmed"].includes(account.loginStatus) ? "active" : "unverified";
@@ -488,6 +490,8 @@
     function accountName(account) { return account.account === "default" && account.nickname === "default" ? "本机登录" : account.nickname || account.account; }
     function compactQuota(quota) {
       if (backend.value === "gemini_web") return "Gemini 额度暂无可靠数据";
+      if (quota?.status === "validation_required") return "需验证账号";
+      if (quota?.status === "banned") return "账号已被封禁";
       if (!quota || quota.status !== "observed") return quota?.status === "authentication_required" ? "需登录" : "额度未查询";
       if (quota.remainingCredits != null) return `${quota.remainingCredits} 积分`;
       if (quota.remainingQuota != null) return `${quota.remainingQuota} 额度`;
@@ -507,7 +511,6 @@
     }
     function fmtClock(seconds) { const total = Math.max(0, Math.floor(Number(seconds) || 0)); return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`; }
     function fmtHm(seconds) { const total = Math.max(0, Math.floor(Number(seconds) || 0)); return `${String(Math.floor(total / 3600)).padStart(2, "0")}:${String(Math.floor(total % 3600 / 60)).padStart(2, "0")}`; }
-    // 队列状态胶囊：'队列中 ×X · 在飞 n/X' / '短喘息 mm:ss' / '跳过中（剩余 hh:mm · 原因）' / '已停用'
     function queueBadge(row, account) {
       const disabled = account?.enabled === false || (row && (row.status === "DISABLED" || row.enabled === false));
       if (disabled) return { label: "已停用", tone: "off" };
@@ -519,7 +522,7 @@
         return { label: `跳过中（剩余 ${fmtHm(remainS())} · ${reason}）`, tone: "warn", clear: true, kind: "skip", reason, untilMs: row.untilMs };
       }
       if (status === "BUSY_PAUSE") {
-        return { label: `短喘息 ${fmtClock(remainS())}`, tone: "warn", clear: true, kind: "breath", untilMs: row.untilMs };
+        return { label: `短暂冷却 ${fmtClock(remainS())}`, tone: "warn", clear: true, kind: "breath", untilMs: row.untilMs };
       }
       const slots = [queueScaffolds[row.backend]?.maxAccountInFlight, row.maxAccountInFlight, queueScaffolds[backend.value]?.maxAccountInFlight]
         .find(value => Number.isInteger(Number(value)) && Number(value) >= 1);
@@ -534,6 +537,9 @@
       const tone = badge ? badge.tone : (state === "active" ? "ok" : state === "invalid" ? "bad" : "off");
       const stateLabel = STATUS_LABEL[state] || "待核实";
       const skipMap = row?.modelSkippedUntil && typeof row.modelSkippedUntil === "object" ? row.modelSkippedUntil : {};
+      const validationUrl = account.quota?.validationUrl;
+      const verification = /^https:\/\//i.test(validationUrl || "")
+        ? ` <a href="${esc(validationUrl)}" target="_blank" rel="noopener noreferrer">打开验证页</a>` : "";
       const skipLines = Object.entries(skipMap)
         .filter(([, epochS]) => Number(epochS) * 1000 > Date.now())
         .map(([modelId, epochS]) => `跳过模型：${esc(modelId)}（剩余 ${fmtClock(Math.max(0, Math.round((Number(epochS) * 1000 - Date.now()) / 1000)))}）`)
@@ -542,7 +548,7 @@
         <div class="acct-head">
           <div class="acct-identity">
             <div class="acct-name"><span class="name">${esc(name)}</span><i class="dot ${tone === "ok" ? "ready" : tone === "bad" ? "error" : ""}" title="${esc(stateLabel)}"></i>${badge ? `<span class="pill pill-${badge.tone}" title="${esc(badge.label)}"${badge.untilMs ? ` data-until="${badge.untilMs}" data-reason="${esc(badge.reason || "")}" data-kind="${badge.kind || ""}"` : ""}>${esc(badge.label)}</span>` : ""}</div>
-            <div class="acct-quota">${esc(compactQuota(account.quota))}</div>
+            <div class="acct-quota">${esc(compactQuota(account.quota))}${verification}</div>
             ${skipLines ? `<div class="acct-sub"><span class="skip-note">${skipLines}</span></div>` : ""}
           </div>
           <div class="acct-actions">
@@ -702,7 +708,14 @@
         modelOrder.querySelector('.inline-opts #b-inline-effort')?.focus({ preventScroll: true });
         return;
       }
-      if (action === "remove") { chosenModels.splice(index, 1); modelOptions.delete(id); }
+      if (action === "remove") {
+        if (chosenModels.length === 1) {
+          showToast("至少保留一个可用模型", "error");
+          return;
+        }
+        chosenModels.splice(index, 1);
+        modelOptions.delete(id);
+      }
       else { const target = index + (action === "up" ? -1 : 1); [chosenModels[index], chosenModels[target]] = [chosenModels[target], chosenModels[index]]; }
       scheduleAutoSave(); renderModelOrder();
       const target = action === "up" ? index - 1 : action === "down" ? index + 1 : index;
@@ -891,40 +904,47 @@
     }
 
     // 队列总览：snapshot() 是唯一事实源；写入在飞时只丢弃过期 config 回写
+    let queueDeadlineTimer;
     async function refreshQueue() {
       const seq = queueConfigSeq, busy = queueWriteBusy;
       try {
         const snap = await call("queue-snapshot", "", {});
-        if (!snap || typeof snap !== "object") throw new Error("队列快照无效");
+        if (!Array.isArray(snap?.rows)) throw new Error("队列快照无效");
         queueSnap = snap;
         const next = new Map();
-        for (const row of snap.rows || []) {
+        for (const row of snap.rows) {
           if (row && row.account) next.set(`${row.backend}/${row.account}`, row);
         }
         queueAccounts = next;
         if (!busy && seq === queueConfigSeq) adoptConfig(snap);
+        clearTimeout(queueDeadlineTimer);
+        const now = Date.now();
+        const deadlines = snap.rows.flatMap(row => [
+          row.untilMs, ...Object.values(row.modelSkippedUntil || {}).map(value => value * 1000),
+        ]).filter(value => value > now);
+        if (deadlines.length) {
+          queueDeadlineTimer = setTimeout(() => {
+            if (!document.hidden) void refreshQueue();
+          }, Math.min(Math.min(...deadlines) - now + 50, 2_147_483_647));
+        }
       } catch (error) {
-        queueSnap = null; queueAccounts = new Map();
+        console.error("读取队列快照失败", error);
       }
       paintQueue(); renderAccounts();
     }
-    let cooldownRefreshInFlight = false;
+    document.addEventListener("visibilitychange", () => {
+      if (initialized && !document.hidden) void refreshQueue();
+    });
+
     setInterval(() => {
       const pills = document.querySelectorAll('#account-list [data-until]');
-      if (!pills.length) return;
-      let expired = false;
       for (const pill of pills) {
         const until = Number(pill.dataset.until);
         const remaining = Number.isFinite(until) ? Math.max(0, Math.round((until - Date.now()) / 1000)) : 0;
         const reason = pill.dataset.reason ? ` · ${pill.dataset.reason}` : "";
         pill.textContent = pill.dataset.kind === "breath"
-          ? `短喘息 ${fmtClock(remaining)}`
+          ? `短暂冷却 ${fmtClock(remaining)}`
           : `跳过中（剩余 ${fmtHm(remaining)}${reason}）`;
-        if (remaining <= 0) expired = true;
-      }
-      if (expired && !cooldownRefreshInFlight) {
-        cooldownRefreshInFlight = true;
-        void refreshQueue().finally(() => { cooldownRefreshInFlight = false; });
       }
     }, 1000);
 
