@@ -71,6 +71,7 @@ def _orch_summary(cwd: Path) -> dict:
         "verified": buckets["verified"],
         "failed": buckets["failed"],
         "blocked": buckets["blocked"],
+        "cancelled": buckets["cancelled"],
         "not_started": buckets["not_started"],
         "in_flight": in_flight,
         "escalate": buckets["escalate"],
@@ -207,7 +208,17 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path) -> dict:
 
 
 def _tool_result(ctx: McpContext, args: dict) -> dict:
-    return _slim_result(_result_payload(ctx, args, auto_ack=True))
+    payload = _result_payload(ctx, args, auto_ack=True)
+    if payload.get("error") == "E_RUN_NOT_FOUND":
+        from .mcp_tools_workflow import workflow_task_result
+
+        raw = str(require(args, "runId")).strip()
+        row = runs_store.get(raw)
+        if row is not None:
+            payload = result_for_run(ctx, args, ctx.runs_root(), raw, runs_store.order_of(row), auto_ack=True)
+        elif (task := workflow_task_result(ctx, args, raw)) is not None:
+            return task
+    return _slim_result(payload)
 
 
 def _tool_wait(ctx: McpContext, args: dict) -> dict:
@@ -220,16 +231,29 @@ def _tool_wait(ctx: McpContext, args: dict) -> dict:
     wait_seconds = args.get("waitSeconds", 15)
     if type(wait_seconds) is not int or not 0 <= wait_seconds <= 25:
         raise _ToolError("E_BAD_WAIT_SECONDS", "waitSeconds 必须为 0 到 25 的整数（查询等待，不是任务执行期限）")
+    from .mcp_tools_workflow import workflow_task_result
+
     root = ctx.runs_root()
     run_id, order, bad = resolve_run_id(root, raw)
-    if bad is not None:
+    if bad is not None and bad["error"] != "E_RUN_NOT_FOUND":
         return bad
+    run_id = run_id or raw
     deadline = time.monotonic() + wait_seconds
-    while (row := runs_store.get(run_id)) is not None and row["finished_at"] is None:
+    while True:
+        row = runs_store.get(run_id)
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if row is None:
+            task = workflow_task_result(ctx, args, run_id)
+            if task is None:
+                # The workflow may have registered its run since the first read.
+                row = runs_store.get(run_id)
+                if row is None:
+                    return bad or {"runId": run_id, "error": "E_RUN_NOT_FOUND", "isError": True}
+            elif task["terminal"] or remaining <= 0:
+                return task
+        if row is not None and (row["finished_at"] is not None or remaining <= 0):
             break
-        time.sleep(min(0.25, remaining))
+        time.sleep(min(0.25, max(0, remaining)))
     payload = result_for_run(ctx, args, root, run_id, order)
     slim = _slim_result(payload)
     if payload.get("found") is not True:

@@ -32,7 +32,8 @@ def execute(order: dict, timeout_s: int | None = None) -> dict:
         return _reject(errors[0]["code"], errors)
     if order.get("parentRunId"):
         try:
-            parent_chain.validate_parent(root, order["parentRunId"], order)
+            project_order = {**order, "cwd": order.get("originalCwd") or order["cwd"]}
+            parent_chain.validate_parent(root, order["parentRunId"], project_order)
         except ValueError as exc:
             return _reject("E_PARENT_RUN_INVALID", [{"code": str(exc)}])
     if not Path(order["cwd"]).is_dir():

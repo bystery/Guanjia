@@ -143,20 +143,21 @@ TOOLS = [
     },
     {
         "name": "guanjia_dispatch",
-        "description": "委托统一队列并返回 runId；completionMonitor 挂后台，退出后读 guanjia_result；续聊传 continueFrom 与 cwd。",
+        "description": "默认派工工具，独立任务可并发派发。CLI 写任务在临时副本执行，验收通过且无冲突后自动合回原 cwd。只读与网页任务在原 cwd 执行。",
         "inputSchema": mcp_tools_dispatch.DISPATCH_INPUT_SCHEMA,
     },
     {
         "name": "guanjia_result",
-        "description": "按 runId 查状态、回复与验收。",
+        "description": "查询单轮或 DAG 子任务结果，包含自动验收与合回结果，冲突时返回 diff 路径。",
         "inputSchema": _schema(
-            {"runId": {"type": "string", "description": "派工回执的 runId"}, "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}},
+            {"runId": {"type": "string", "description": "派工或 DAG 子任务回执的 runId"},
+             "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}},
             ["runId"],
         ),
     },
     {
         "name": "guanjia_wait",
-        "description": "限时等一次；terminal=false 勿重派。",
+        "description": "限时等待派工或 DAG 子任务，包括尚未开始的子任务。terminal=false 时继续等同一 runId。",
         "inputSchema": _schema(
             {"runId": {"type": "string"}, "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}, "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 25, "description": "等待秒数 0-25"}},
             ["runId"],
@@ -166,17 +167,31 @@ TOOLS = [
         "name": "guanjia_stop",
         "description": "停止在途任务。cancel_requested 仅表示已请求，alive 非终态；不可取消或已终态返回 stoppable=false。",
         "inputSchema": _schema(
-            {"ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}, "runId": {"type": "string", "description": "runId（必填）"}},
+            {"ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC},
+             "runId": {"type": "string", "description": "runId（必填）"}},
             ["runId"],
         ),
     },
     {
         "name": "guanjia_workflow",
-        "description": "异步运行多任务计划；提交后挂 watch_workflow.py 后台，完成读 workflow-summary.json。",
+        "description": "异步编排有依赖的多任务 DAG。CLI 写任务通过验收且无冲突后合回原 cwd，下游读取最新 cwd。分别挂载子任务和工作流汇总监控。",
         "inputSchema": _schema(
             {
                 "ownerSessionId": {"type": "string", "description": _OWNER_DESC},
-                "plan": {"type": "object", "description": "计划 {original_request, plan_revision, maxParallel?, tasks:[{id, backend?, goal, deps, stage, outputs}]}；maxParallel 1–16；共享目录隔离"},
+                "plan": {
+                    "type": "object",
+                    "description": "静态 DAG 计划，支持 tasks 或分阶段 stages。",
+                    "properties": {
+                        "maxParallel": {"type": "integer", "minimum": 1, "maximum": 16},
+                        "tasks": {"type": "array", "items": _schema({
+                            "id": {"type": "string"},
+                            "goal": {"type": "string"},
+                            "deps": {"type": "array", "items": {"type": "string"}},
+                            "stage": {"type": "integer", "minimum": 0},
+                            "readOnly": {"type": "boolean", "default": False},
+                        }, ["id", "goal"])},
+                    },
+                },
                 "cwd": {"type": "string", "description": "工作目录（绝对路径）"},
             },
             ["plan"],

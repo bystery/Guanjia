@@ -1,6 +1,7 @@
 """Project workflow pointers shared by MCP and garbage collection."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -27,7 +28,19 @@ def add(cwd: Path, entry: dict) -> None:
             item for item in items or []
             if not isinstance(item, dict) or item.get("workflowId") != entry["workflowId"]
         ]
-        db.write_kv(conn, _key(cwd), [entry, *remaining][:MAX_ENTRIES])
+        db.write_kv(conn, _key(cwd), [entry, *remaining])
+
+
+def entries() -> list[tuple[Path, dict]]:
+    with db.connect() as conn:
+        return [
+            (Path(row["key"][len(_PREFIX):]), item)
+            for row in conn.execute(
+                "SELECT key, value_json FROM kv_settings WHERE key LIKE ?", (_PREFIX + "%",)
+            )
+            for item in json.loads(row["value_json"])
+            if isinstance(item, dict)
+        ]
 
 
 def projects() -> list[Path]:

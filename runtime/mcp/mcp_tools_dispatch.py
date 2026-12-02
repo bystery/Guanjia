@@ -38,6 +38,7 @@ DISPATCH_INPUT_SCHEMA = {
     "properties": {
         "goal": {"type": "string", "description": "任务目标"},
         "cwd": {"type": "string", "description": "工作目录"},
+        "readOnly": {"type": "boolean", "default": False, "description": "只读任务在原 cwd 执行。默认写任务在临时副本执行，验收通过且无冲突后自动合回"},
         "attachments": {"type": "array", "items": {"type": "string"}, "description": "已授权材料绝对路径"},
         "backend": {"type": "string", "description": "可选：指定执行者（如 deepseek_web/gemini_web/codex/qoder_cn）；留空由统一队列自动分配"},
         "access": {"type": "string", "enum": ["full", "accept-edits"], "description": "执行权限档"},
@@ -137,8 +138,12 @@ def _inherit_continue_from(ctx: McpContext, args: dict) -> tuple[dict, dict | No
         or (explicit_backend is not None and backend_name(explicit_backend) != previous["backend"])
     ):
         raise _continue_error("E_MANAGED_SCOPE_MISMATCH", args=args, previous=previous)
+    prior_read_only = previous.get("readOnly", False)
+    if "readOnly" in args and args["readOnly"] != prior_read_only:
+        raise _ToolError("E_MANAGED_WORKSPACE_MODE", "续聊须保持上一轮的 readOnly 工作目录模式")
     merged = {
         **args,
+        "readOnly": prior_read_only,
         "cwd": previous["cwd"],
         "managedSession": True,
         "ownerSessionId": (args["ownerSessionId"] if args.get("ownerSessionId") is not None
@@ -206,6 +211,8 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             "detail": orders.PANEL_MODEL_SETTINGS_DETAIL, "isError": True,
         }
 
+    if type(args.get("readOnly", False)) is not bool:
+        raise _ToolError("E_BAD_READ_ONLY", "readOnly 必须为布尔值")
     args, previous = _inherit_continue_from(ctx, args)
     scope = ctx.session_scope(args)
     raw_backend = args.get("backend")
@@ -263,6 +270,7 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
     if args.get("ownerSessionId"):
         order["ownerSessionId"] = args["ownerSessionId"]
     order["goal"] = goal
+    order["readOnly"] = args.get("readOnly", False)
     if attachments:
         order["attachments"] = attachments
     if web_direct:
@@ -304,6 +312,8 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             "cwd": str(cwd),
             "isError": True,
         }
+    if _within(cwd, [runtime_config.data_dir() / "workcopies", runtime_config.data_dir() / "workspaces"]):
+        raise _ToolError("E_WORKCOPY_CWD_INTERNAL", "请使用原项目 cwd")
     if web_direct and (error := orders.validate_options(args, backend)):
         return {"accepted": False, "error": error, "isError": True}
     valid, errors = orders.validate_order_contract(order)
@@ -428,6 +438,14 @@ def _stop_terminal_response(row, *, waited=False) -> dict:
 def _tool_stop(ctx: McpContext, args: dict) -> dict:
     root, run_id, bad = ctx.located_run(args, stoppable=False)
     if bad is not None:
+        if bad.get("error") == "E_RUN_NOT_FOUND" and parent_chain.RUN_ID_RE.fullmatch(run_id):
+            from .mcp_tools_workflow import stop_workflow_task
+
+            pending = stop_workflow_task(ctx, args, run_id)
+            if runs_store.get(run_id) is not None:
+                return _tool_stop(ctx, args)
+            if pending is not None:
+                return pending
         return bad
     wait_s = _stop_wait_seconds(args)
     with db.transaction() as conn:
@@ -435,6 +453,8 @@ def _tool_stop(ctx: McpContext, args: dict) -> dict:
         if row["finished_at"] is not None:
             return _stop_terminal_response(row)
         order = runs_store.order_of(row)
+        if args.get("ownerSessionId") and not ctx.record_visible(order, ctx.session_scope(args)):
+            raise _ToolError("E_SESSION_SCOPE_MISMATCH", "当前主会话不能停止该派工")
         latest = runs_store.latest_attempt(run_id, conn=conn)
         attempt_id = latest["attempt_id"] if latest is not None else None
         if queue_store.remove_pending(conn, run_id):

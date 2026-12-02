@@ -27,6 +27,10 @@ except ImportError:  # 以 `python butler_lib/orchestrator.py` 直接运行时
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
 
+def cancel_path(state_dir: Path, run_id: str) -> Path:
+    return state_dir / f"cancel-{run_id}.json"
+
+
 def task_buckets(tasks: dict) -> dict:
     """任务状态分桶的单一权威（编排器 summary 与 MCP guanjia_status 共用，
     防两套判定漂移）：verified / failed / blocked / not_started(pending+ready) /
@@ -38,6 +42,7 @@ def task_buckets(tasks: dict) -> dict:
         "verified": by("verified"),
         "failed": by("failed"),
         "blocked": by("blocked"),
+        "cancelled": by("cancelled"),
         "not_started": sorted(by("pending") + by("ready")),
         "escalate": sorted(
             t for t, x in tasks.items()
@@ -86,6 +91,7 @@ class Orchestrator:
             info = self.dag.task(tid) or {}
             tasks[tid] = {
                 "status": "pending",
+                "run_id": orders.new_run_id(),
                 "goal": info.get("goal", ""),
                 "stage": info.get("stage", 0),
                 "attempts": 0,
@@ -116,8 +122,23 @@ class Orchestrator:
     def _save(self, state: dict) -> None:
         """原子写（与 workflow_runner._mark_task_queue_state 共用 .queue-wait.lock，消除并发覆盖）。"""
         with file_lock(self.state_path.with_suffix(".queue-wait.lock")):
+            if self.state_path.is_file():
+                disk = json.loads(self.state_path.read_text(encoding="utf-8"))
+                for tid, task in state["tasks"].items():
+                    saved = disk["tasks"].get(tid, {})
+                    if task["status"] == "dispatched" and task.get("run_id") == saved.get("run_id"):
+                        task.pop("queueWait", None)
+                        if "queueWait" in saved:
+                            task["queueWait"] = saved["queueWait"]
             state["updated_at"] = _now()
             write_json(self.state_path, state)
+
+    def initialize(self) -> dict:
+        state = self._load()
+        if state is None:
+            state = self._new_state()
+            self._save(state)
+        return state
 
   # ---------- 执行 ----------
 
@@ -128,11 +149,7 @@ class Orchestrator:
             return {"error": "E_NO_EXECUTOR"}
         if not self.dag.is_valid():
             return {"error": "E_INVALID_PLAN", "details": self.dag.errors()}
-        state = self._load()
-        if state is None:
-            state = self._new_state()
-            self._save(state)
-        return self._run_loop(state, max_stages, parallel=parallel)
+        return self._run_loop(self.initialize(), max_stages, parallel=parallel)
 
     def resume(self, parallel: bool = False) -> dict:
         """校验 plan_revision 与 plan_fingerprint 后处置 dispatched 任务并逐阶段不动点恢复。"""
@@ -189,6 +206,7 @@ class Orchestrator:
             "attempt": state["tasks"][tid]["attempts"],
             "run_id": state["tasks"][tid]["run_id"],
             "backend": task.get("backend", ""),
+            "required_dependencies": self._all_deps(tid),
             "verified_tasks": {
                 dep: (row["updated_at"], row.get("run_id"))
                 for dep, row in state["tasks"].items() if row["status"] == "verified"
@@ -200,30 +218,22 @@ class Orchestrator:
         return task, ctx
 
     @staticmethod
-    def _call_executor(task: dict, ctx: dict, executor) -> tuple[bool, str, list, str]:
-        """只跑 executor（可在线程中调用，不触状态）。返回 (ok, error, artifacts, run_id)。
-        run_id：executor 返回值可携带的 "run_id"（原始 runId 关联），缺省 ""。"""
+    def _call_executor(task: dict, ctx: dict, executor) -> tuple[str, str, list, str]:
+        """Execute a task and return its terminal status, error, artifacts and run ID."""
         result = executor(task, ctx)
         if not isinstance(result, dict):
             raise TypeError("E_BAD_EXECUTOR_RESULT: executor 必须返回任务回执")
         run_id = str(result.get("run_id") or ctx["run_id"])
+        if result.get("cancelled"):
+            return "cancelled", str(result["error"]), [], run_id
         if not result.get("submitted"):
-            return False, str(result.get("error") or "not submitted"), [], run_id
+            return "failed", str(result.get("error") or "not submitted"), [], run_id
         if not result.get("verified"):
-  # submitted/verified 分离：提交了但未验证 = failed，不冒称完成
-            return False, str(result.get("error") or "submitted but not verified"), [], run_id
-        return True, "", list(result.get("artifacts", [])), run_id
-
-    def _dispatch(self, tid: str, state: dict) -> tuple[bool, str, list, str]:
-        """调用注入的 executor。返回 (ok, error, artifacts, run_id)。"""
-        task, ctx = self._task_ctx(tid, state)
-        try:
-            return self._call_executor(task, ctx, self.executor)
-        except Exception as exc:
-            return self._executor_failure(state["tasks"][tid], exc)
+            return "failed", str(result.get("error") or "submitted but not verified"), [], run_id
+        return "verified", "", list(result.get("artifacts", [])), run_id
 
     @staticmethod
-    def _executor_failure(task_state: dict, exc: Exception) -> tuple[bool, str, list, str]:
+    def _executor_failure(task_state: dict, exc: Exception) -> tuple[str, str, list, str]:
         trace = traceback.format_exc()
         run_id = task_state["run_id"]
         row = runs_store.get(run_id)
@@ -237,21 +247,18 @@ class Orchestrator:
         error = f"{code}: {type(exc).__name__}: {exc}"
         Orchestrator._trace(task_state, "executor_exception", run_id=run_id,
                             detail=error, traceback=trace)
-        return False, error, [], run_id
+        return "failed", error, [], run_id
 
-    def _apply_result(self, st: dict, tid: str, ok: bool, err: str, artifacts: list,
+    def _apply_result(self, st: dict, tid: str, status: str, err: str, artifacts: list,
                       run_id: str, done: set, failed: set) -> None:
         """将单次 executor 结果落入任务状态与 history（仅主线程调用，不含 blocked 传播）。"""
         st["run_id"] = run_id
         st.pop("queueWait", None)
-        if ok:
-            st["status"] = "verified"
-            st["artifacts"] = artifacts
-            st["error"] = ""
+        st.update(status=status, artifacts=artifacts, error=err, updated_at=_now())
+        if status == "verified":
             done.add(tid)
+            failed.discard(tid)
         else:
-            st["status"] = "failed"
-            st["error"] = err
             failed.add(tid)
   # attempts 轨迹带 runId，原 runId 关联在状态文件 history 可见
             st.setdefault("history", []).append(
@@ -265,7 +272,8 @@ class Orchestrator:
             bt = tasks.get(bid)
             if bt and bt["status"] in ("pending", "ready"):
                 bt["status"] = "blocked"
-                bt["error"] = "blocked by %s" % sorted(failed)
+                bt["error"] = "blocked by %s" % sorted(failed.intersection(self._all_deps(bid)))
+                bt["updated_at"] = _now()
 
     def _all_deps(self, tid: str) -> set:
         """tid 的全部传递依赖 id 集合（不含自身）。"""
@@ -297,10 +305,12 @@ class Orchestrator:
                 continue
             history = t.setdefault("history", [])
             history.append(
-                {"error": t.get("error", ""), "attempts": t.get("attempts", 0), "at": _now()}
+                {"run_id": t.get("run_id"), "status": t["status"],
+                 "error": t.get("error", ""), "attempts": t.get("attempts", 0), "at": _now()}
             )
             t["attempts"] = t.get("attempts", 0) + 1
             t["status"] = "pending"
+            t["run_id"] = orders.new_run_id()
             t["error"] = ""
             t["updated_at"] = _now()
             recovered.add(tid)
@@ -332,7 +342,7 @@ class Orchestrator:
             action = d.get("action")
             if action in ("settle_done", "settle_failed"):
                 accepted = action == "settle_done"
-                t["status"] = "verified" if accepted else "failed"
+                t["status"] = "verified" if accepted else d["status"]
                 t["error"] = "" if accepted else str(d.get("error") or "receipt accepted=False")
                 t.pop("queueWait", None)
                 if accepted:
@@ -385,107 +395,80 @@ class Orchestrator:
         if result["status"] == "unknown":
             return {"action": "needs_review", "run_id": run_id, "detail": "投递终态未知，保持原任务等待核对。"}
         return {"action": "settle_done" if result["accepted"] else "settle_failed", "run_id": run_id,
+                "status": "cancelled" if result["status"] == "cancelled" else "failed",
                 "error": chain.get("error"), "artifacts": result["artifacts"]}
 
     def _run_loop(self, state: dict, max_stages: int | None, recover: bool = False,
                   parallel: bool = False, no_recover: set | None = None) -> dict:
         tasks = state["tasks"]
-        done = {tid for tid, t in tasks.items() if t["status"] == "verified"}
-        failed = {tid for tid, t in tasks.items() if t["status"] == "failed"}
-  # 本次恢复已重置过的任务（每个至多重置一次，防无限重试）
+        done = {tid for tid, task in tasks.items() if task["status"] == "verified"}
+        failed = {tid for tid, task in tasks.items() if task["status"] in ("failed", "cancelled")}
         recovered: set = set()
-  # 证据门控补账为 failed 的任务：本轮 resume 不再自动重试（终态=回执事实）
-        no_recover = no_recover or set()
-
-        stages = self.dag.stages()
-        if max_stages is not None:
-            stages = stages[:max_stages]
-
-        barrier_down = False  # fail-closed：失败后不再启动后续阶段
-        for stage_no in stages:
-            while True:
-                if recover:
-  # 仅 resume：逐趟重扫本阶段 failed/blocked（不动点迭代）——
-  # 同阶段 A failed→B blocked（B deps A）时，A 派发 verified 后
-  # 下一趟即解锁 B；每个任务由 recovered 保证至多重置一次。
-                    self._recover_stage(stage_no, state, done, recovered, no_recover)
-                ready_now = set(self.dag.ready(done))
-                cand = [
-                    tid
-                    for tid in self.dag.all_ids()
-                    if tid in ready_now
-                    and self._stage_of(tid) == stage_no
-                    and tasks[tid]["status"] in ("pending", "ready")
-                ]
-                if not cand:
+        workers = self.max_parallel if parallel else 1
+        stages = self.dag.stages()[:max_stages]
+        in_flight = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for stage in stages:
+                while True:
+                    cancelled = set()
+                    for tid, task in tasks.items():
+                        rid = task.get("run_id")
+                        if task["status"] in ("pending", "ready") and rid and cancel_path(self.state_dir, rid).is_file():
+                            task.update(status="cancelled", error="E_CANCELLED_BEFORE_SEND", updated_at=_now())
+                            cancelled.add(tid)
+                    if cancelled:
+                        failed.update(cancelled)
+                        self._propagate_blocked(tasks, cancelled)
+                        self._save(state)
+                    if recover:
+                        self._recover_stage(stage, state, done, recovered, no_recover)
+                    self._propagate_blocked(tasks, failed - recovered)
+                    ready = [
+                        tid for tid in self.dag.ready(done)
+                        if self._stage_of(tid) == stage and tasks[tid]["status"] in ("pending", "ready")
+                    ]
+                    available = workers - len(in_flight)
+                    for tid in ready[:available]:
+                        self._begin_dispatch(tasks[tid])
+                        self._save(state)
+                        task, ctx = self._task_ctx(tid, state)
+                        future = pool.submit(self._call_executor, task, ctx, self.executor)
+                        in_flight[future] = tid, time.monotonic()
+                    if not in_flight:
+                        break
+                    finished, _ = concurrent.futures.wait(
+                        in_flight, timeout=0.25, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for future in finished:
+                        tid, started = in_flight.pop(future)
+                        task = tasks[tid]
+                        try:
+                            result = future.result()
+                        except Exception as exc:
+                            result = self._executor_failure(task, exc)
+                        self._apply_result(task, tid, *result, done, failed)
+                        if result[0] != "verified":
+                            self._propagate_blocked(tasks, {tid})
+                        task["wall_ms"] = int((time.monotonic() - started) * 1000)
+                        self._save(state)
+                if any(tasks[tid]["status"] == "failed" and self._stage_of(tid) == stage for tid in failed):
+                    for tid, task in tasks.items():
+                        if self._stage_of(tid) > stage and task["status"] in ("pending", "ready"):
+                            task.update(status="blocked", error=f"blocked by stage {stage}", updated_at=_now())
+                    self._save(state)
                     break
-                if parallel:
-  # 阶段内并行（候选含恢复循环产物），收齐后统一写状态；
-  # 本批有失败 → barrier 下，本阶段剩余照跑、后续阶段不再启动。
-                    if self._dispatch_batch(cand, state, done, failed):
-                        barrier_down = True
-                    continue
-                tid = cand[0]
-                st = tasks[tid]
-                self._begin_dispatch(st)
-                self._save(state)
-
-                ok, err, artifacts, run_id = self._dispatch(tid, state)
-                self._apply_result(st, tid, ok, err, artifacts, run_id, done, failed)
-                if not ok:
-                    barrier_down = True
-  # 失败阻塞传播：blocked_by(failed) 全标 blocked（含后续阶段）
-                    self._propagate_blocked(tasks, failed)
-                st["updated_at"] = _now()
-                self._save(state)
-  # barrier 已下：同阶段剩余 ready 照跑（while 循环继续），循环自然结束后不再进下一阶段
-            if barrier_down:
-                break
+                if any(self._stage_of(tid) == stage and task["status"] == "dispatched"
+                       for tid, task in tasks.items()):
+                    break
         return self._summary_from_state(state)
 
     @staticmethod
     def _begin_dispatch(task_state: dict) -> None:
         task_state.pop("queueWait", None)
-        task_state.update(status="dispatched", run_id=orders.new_run_id(), updated_at=_now())
+        task_state.update(status="dispatched", updated_at=_now())
+        if not task_state.get("run_id"):
+            task_state["run_id"] = orders.new_run_id()
         task_state["attempts"] += 1
-
-    def _dispatch_batch(self, cand: list, state: dict, done: set, failed: set) -> bool:
-        """阶段内并行派发一批同阶段任务：主线程先记 dispatched，回收结果后统一写回并传播 blocked。"""
-        tasks = state["tasks"]
-        t0: dict = {}
-        for tid in cand:
-            self._begin_dispatch(tasks[tid])
-            t0[tid] = time.monotonic()
-        self._save(state)
-
-        workers = max(1, min(len(cand), self.max_parallel))
-        results: dict = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {}
-            for tid in cand:
-                task, ctx = self._task_ctx(tid, state)  # 主线程构造，线程不读 state
-                futs[pool.submit(self._call_executor, task, ctx, self.executor)] = tid
-            for fut in concurrent.futures.as_completed(futs):
-                tid = futs[fut]
-                try:
-                    results[tid] = fut.result()
-                except Exception as exc:
-                    results[tid] = self._executor_failure(tasks[tid], exc)
-
-        any_failed = False
-        for tid in cand:
-            ok, err, artifacts, run_id = results[tid]
-            st = tasks[tid]
-            self._apply_result(st, tid, ok, err, artifacts, run_id, done, failed)
-            if not ok:
-                any_failed = True
-            st["wall_ms"] = int((time.monotonic() - t0[tid]) * 1000)
-            st["updated_at"] = _now()
-        if any_failed:
-  # 失败阻塞传播：收齐本批后统一做（barrier 语义不变）
-            self._propagate_blocked(tasks, failed)
-        self._save(state)
-        return any_failed
 
     def _summary_from_state(self, state: dict) -> dict:
         tasks = state.get("tasks", {})

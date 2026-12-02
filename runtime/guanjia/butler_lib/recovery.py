@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from . import db, dispatch_contract, observation, process_identity, queue_store, runs_store
+from . import db, dispatch_contract, observation, process_identity, queue_store, runs_store, workcopy
 from .fs_safety import read_json_dict
 from .runner_common import cancelled_chain, refused_chain
 from .storage import STATE_FILENAME
@@ -67,6 +67,11 @@ def settle_runs(root: Path, *, run_ids=None, now=None) -> dict:
                 continue
             attempt = runs_store.latest_attempt(run_id, conn=conn)
             chain = _orphan_chain(row, attempt)
+            order = runs_store.order_of(row)
+            if row["runner_pid"] and workcopy.uses_workspace(order):
+                delivery = workcopy.abandon(order, runs_store.directory(row))
+                if delivery is not None:
+                    chain["workspace"] = delivery
             attempt_id = attempt["attempt_id"] if attempt is not None else None
             if runs_store.finish(conn, run_id, chain, attempt_id=attempt_id, at=now):
                 queue_store.remove_pending(conn, run_id)

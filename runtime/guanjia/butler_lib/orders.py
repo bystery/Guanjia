@@ -273,6 +273,8 @@ def _artifact_path_errors(order: dict, cwd: str, allowed_paths: list) -> list[di
 
 def validate_order_contract(order: dict) -> tuple[bool, list[dict]]:
     errors: list[dict] = []
+    if type(order.get("readOnly", False)) is not bool:
+        return False, [{"code": "E_BAD_READ_ONLY", "detail": "readOnly 必须为布尔值"}]
     cwd = str(order.get("cwd") or "")
     allowed_paths = order.get("allowedPaths") or []
     exp = order.get("expectedArtifacts", [])

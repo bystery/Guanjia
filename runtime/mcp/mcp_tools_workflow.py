@@ -16,15 +16,17 @@ import time
 import uuid
 from pathlib import Path
 
-from butler_lib import dag, orders, session_access, workflow_index
+from butler_lib import dag, orders, process_identity, runs_store, session_access, workflow_index
+from butler_lib.orchestrator import Orchestrator, cancel_path
+from butler_lib.workcopy import workflow_parallelism
 from butler_lib.backends import backend_name, get_backend
 from butler_lib.dag import Dag, normalize_plan
 from butler_lib.dispatch_queue import DIRECT_WEB_BACKENDS as _WEB_DIRECT_BACKENDS
 from butler_lib.path_security import anchor_path, realpath as _realpath, within as _within
-from butler_lib.storage import STATE_FILENAME
+from butler_lib.storage import STATE_FILENAME, file_lock, write_json
 from butler_lib.tool_errors import ToolError as _ToolError
 
-from .mcp_context import McpContext, check_session_access, require
+from .mcp_context import McpContext, RUN_ID_RE, check_session_access, require
 
 def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
     """校验允许根并将 plan.cwd、各 task.cwd 与 allowedPaths 归一化为真实绝对路径。"""
@@ -43,6 +45,8 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
             return {"ok": False, "error": "E_BAD_PLAN",
                     "detail": "taskId 不合法（须为 1-64 位字母/数字/下划线/连字符）: %r"
                               % (t.get("id"),)}
+        if type(t.get("readOnly", False)) is not bool:
+            return {"ok": False, "error": "E_BAD_READ_ONLY", "detail": f"task[{t['id']}].readOnly 必须为布尔值"}
         if orders.has_model_settings(t):
             return {"ok": False, "error": orders.PANEL_MODEL_SETTINGS_CODE,
                     "detail": f"task[{t['id']}]：{orders.PANEL_MODEL_SETTINGS_DETAIL}"}
@@ -83,7 +87,9 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
             return {"ok": False, "error": "E_TASK_CWD_OUTSIDE_ALLOWED_ROOTS",
                     "detail": "task[%s].cwd 不在任何允许根内或无法解析: %s"
                               % (t.get("id"), t_cwd)}
-        t["cwd"] = effective  # 校验路径=执行路径：落盘前改写为绝对真实路径
+        if not Path(effective).is_dir():
+            return {"ok": False, "error": "E_CWD_MISSING", "detail": f"task[{t['id']}].cwd: {effective}"}
+        t["cwd"] = effective
         ap = t.get("allowedPaths") or []
         if ap:
             new_ap = []
@@ -183,16 +189,10 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     if dag_errors:
         return {"accepted": False, "error": "E_BAD_PLAN",
                 "detail": "任务依赖非法: " + "; ".join(dag_errors), "isError": True}
-    from butler_lib.workflow_runner import (workflow_dependency_warnings,
-                                                workflow_parallelism)
     try:
         workflow_parallelism(plan)
     except (OSError, ValueError, TypeError) as exc:
         raise _ToolError("E_WORKFLOW_PARALLEL_SCOPE", str(exc)) from exc
-  # 依赖断链预警（只警告不阻断）：并行+共享目录+deps 边时 workcopy 隔离会让
-  # 上游产物对下游不可见，提交回执明确提示改法（用户就是要并行互不相干任务
-  # 时可忽略）。
-    dep_warnings = workflow_dependency_warnings(plan)
     scope = ctx.session_scope(args)
     for task in plan["tasks"]:
         _check_task_access(task)
@@ -223,11 +223,12 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
                 "detail": "stateDir 已存在: %s: %s" % (state_dir, exc),
                 "isError": True}
     plan_path = state_dir / "plan.json"
-    plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(plan_path, plan)
+    state = Orchestrator(plan, state_dir).initialize()
     summary_path = state_dir / "workflow-summary.json"
     log_path = state_dir / "workflow-runner.log"
 
-    ctx.spawn_runner_detached(
+    process, _ = ctx.spawn_runner_detached(
         [*ctx.workflow_runner_command, str(plan_path),
          str(state_dir), str(summary_path)], log_path)
 
@@ -239,20 +240,18 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
         "summaryFile": str(summary_path),
     })
 
-    monitor_info = _completion_monitor(state_dir)
+    runner = _monitor_identity(process)
+    monitor_info = _completion_monitor(state_dir, 0, runner)
     receipt = {
         "workflowId": state_dir.name, "stateDir": str(state_dir),
         "planFile": str(plan_path), "summaryFile": str(summary_path),
         "runnerLog": str(log_path),
         "status": "workflow_submitted_async",
         "completionMonitor": monitor_info,
-        "note": (f"立即把 {monitor_info['args'][2]} {state_dir}（见 completionMonitor）挂成宿主后台任务；"
-                 "workflow-summary.json 落盘时它输出完成事件并退出（唤醒主会话）。"
-                 '也可用 guanjia_status(cwd=<stateDir>, detail="full") 查询编排现状'
-                 "（orchestrator-state.json）；结果摘要在 <stateDir>/workflow-summary.json"),
+        "taskCompletionMonitors": _task_monitors(state_dir, state["tasks"], 0, runner),
+        "note": ("立即将 completionMonitor 和 taskCompletionMonitors 各自挂为宿主后台任务。"
+                 "子任务终态独立通知，工作流汇总见 summaryFile。"),
     }
-    if dep_warnings:
-        receipt["warnings"] = dep_warnings  # 断链预警：不阻断，供主会话转告用户
     return receipt
 
 
@@ -342,27 +341,122 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
   # 索引里的 summaryFile 不作写入路径——索引可被允许根内
   # 的会话篡改，照写等于任意路径建目录+覆写文件。summary 一律落在 stateDir 之下
   # （write_summary 本就只写这一个文件），索引字段仅作展示回显。
-    summary_path = str(state_dir / "workflow-summary.json")
+    summary_file = state_dir / "workflow-summary.json"
+    previous_summary = summary_file.stat().st_mtime_ns if summary_file.is_file() else 0
+    summary_path = str(summary_file)
     log_path = state_dir / "workflow-resume.log"
-    ctx.spawn_runner_detached(
+    process, _ = ctx.spawn_runner_detached(
         [*ctx.workflow_runner_command, "--resume",
          str(state_dir), str(summary_path)], log_path)
+    runner = _monitor_identity(process)
     return {
         "status": "workflow_resume_submitted_async",
         "workflowId": str(entry.get("workflowId") or ""),
         "stateDir": str(state_dir), "summaryFile": summary_path,
         "resumeLog": str(log_path),
-        "completionMonitor": _completion_monitor(state_dir),
-        "note": ("续跑已分离启动（--resume），回执稍后落 summaryFile；编排现状用 "
-                 'guanjia_status(cwd=<stateDir>, detail="full") 轮询'),
+        "completionMonitor": _completion_monitor(state_dir, previous_summary, runner),
+        "taskCompletionMonitors": _task_monitors(state_dir, state["tasks"], previous_summary, runner),
+        "note": ("立即将 completionMonitor 和 taskCompletionMonitors 各自挂为宿主后台任务。"
+                 "续跑汇总见 summaryFile。"),
     }
 
 
-def _completion_monitor(state_dir: Path) -> dict:
-    watcher = Path(__file__).with_name("watch_workflow.py")
+def _watch_command(script: str, *args) -> dict:
+    watcher = Path(__file__).with_name(script)
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     watch_prog = str(pythonw if (os.name == "nt" and pythonw.is_file()) else sys.executable)
     return {
         "program": watch_prog,
-        "args": ["-X", "utf8", str(watcher), str(state_dir)],
+        "args": ["-X", "utf8", str(watcher), *map(str, args)],
     }
+
+
+def _monitor_identity(process) -> tuple[int, int]:
+    if process is None:
+        return 0, 0
+    created = process_identity.create_time(process.pid)
+    return (-1, 0) if process.poll() is not None else (process.pid, created or 0)
+
+
+def _completion_monitor(state_dir: Path, previous_summary: int, runner: tuple[int, int]) -> dict:
+    return _watch_command("watch_workflow.py", state_dir, previous_summary, *runner)
+
+
+def _task_monitors(state_dir: Path, tasks: dict, previous_summary: int, runner: tuple[int, int]) -> list:
+    return [
+        {"taskId": tid, "runId": task.get("run_id"),
+         "completionMonitor": _watch_command(
+             "watch_hidden.py", "--workflow", state_dir, tid, previous_summary,
+             task.get("run_id") or "", *runner,
+         )}
+        for tid, task in tasks.items()
+        if not previous_summary or task["status"] not in ("verified", "cancelled")
+    ]
+
+
+def _workflow_task(ctx: McpContext, args: dict, run_id: str) -> tuple[Path, str, dict] | None:
+    from butler_lib.fs_safety import is_link_or_junction
+
+    if not RUN_ID_RE.fullmatch(run_id):
+        return None
+    for cwd, entry in workflow_index.entries():
+        directory = Path(entry["stateDir"])
+        state_file = directory / STATE_FILENAME
+        if directory.resolve().parent != cwd.resolve() or any(
+            is_link_or_junction(path) for path in (directory, state_file)
+        ):
+            continue
+        try:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        for tid, task in state["tasks"].items():
+            snapshot = task if task.get("run_id") == run_id else next(
+                (old for old in task.get("history", [])
+                 if old.get("run_id") == run_id and "status" in old), None
+            )
+            if snapshot is None:
+                continue
+            if args.get("ownerSessionId") is not None and not ctx.record_visible(
+                state["plan"], ctx.session_scope(args)
+            ):
+                raise _ToolError("E_SESSION_SCOPE_MISMATCH", "当前主会话无权访问该工作流子任务")
+            return directory, tid, snapshot
+    return None
+
+
+def workflow_task_result(ctx: McpContext, args: dict, run_id: str) -> dict | None:
+    located = _workflow_task(ctx, args, run_id)
+    if located is None:
+        return None
+    directory, tid, task = located
+    status = task["status"]
+    terminal = status in ("verified", "failed", "cancelled", "blocked")
+    result = {"runId": run_id, "workflowId": directory.name, "taskId": tid,
+              "status": "queued" if status in ("pending", "ready") else status,
+              "taskStatus": status, "terminal": terminal}
+    if terminal:
+        result["accepted"] = status == "verified"
+    if task.get("error"):
+        result["error"] = task["error"]
+    return result
+
+
+def stop_workflow_task(ctx: McpContext, args: dict, run_id: str) -> dict | None:
+    located = _workflow_task(ctx, args, run_id)
+    if located is None:
+        return None
+    directory, tid, snapshot = located
+    state_file = directory / STATE_FILENAME
+    with file_lock(state_file.with_suffix(".queue-wait.lock")):
+        task = json.loads(state_file.read_text(encoding="utf-8"))["tasks"][tid]
+        if task.get("run_id") != run_id:
+            return {"runId": run_id, "stoppable": False, "status": snapshot["status"],
+                    "reason": "already_finished"}
+        if task["status"] not in ("pending", "ready", "dispatched"):
+            return {"runId": run_id, "stoppable": False, "status": task["status"],
+                    "reason": "already_finished"}
+        if runs_store.get(run_id) is not None:
+            return None
+        write_json(cancel_path(directory, run_id), {"runId": run_id, "taskId": tid})
+        return {"runId": run_id, "stoppable": True, "status": "cancel_requested"}

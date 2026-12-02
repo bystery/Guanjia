@@ -19,8 +19,9 @@ from butler_lib.runtime_config import data_dir, runs_root
 from butler_lib.storage import file_lock, site_lock, write_json
 from butler_lib import orders
 from butler_lib.backends import backend_name
-from butler_lib import workcopy
+from butler_lib.workcopy import workflow_parallelism
 from butler_lib.runner_common import (
+    cancelled_chain,
     exception_chain,
     prepare_run_input,
     write_runner_pid,
@@ -29,14 +30,6 @@ from butler_lib.runner_common import (
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 
 SUMMARY_SCHEMA = "butler-workflow-summary/1"
-
-# Re-export workcopy isolation primitives for callers & tests.
-_isolation_groups = workcopy.isolation_groups
-isolation_map = workcopy.isolation_map
-workflow_parallelism = workcopy.workflow_parallelism
-workflow_dependency_warnings = workcopy.workflow_dependency_warnings
-_wc_ignore = workcopy.wc_ignore
-
 
 class _WorkflowAlreadyRunning(Exception):
     pass
@@ -58,7 +51,7 @@ def _norm_outputs_to_expected(outputs) -> list:
 
 
 def _new_ledger() -> dict:
-    return {"lock": threading.Lock(), "results": {}, "completed_at": {}}
+    return {"lock": threading.Lock(), "results": {}}
 
 
 def _chain_result_payload(chain: dict, rid: str) -> dict:
@@ -102,6 +95,16 @@ def _handoff_text(task: dict, ctx: dict, ledger: dict) -> str:
     return "【上游任务完整交接（工作流自动传递，请在其基础上继续，勿重复已完成工作）】\n" + "\n".join(blocks)
 
 
+def _task_cwd(task: dict, plan: dict, default_cwd: str | None) -> Path:
+    cwd = str(task.get("cwd") or plan.get("cwd") or default_cwd or "").strip()
+    if not cwd:
+        raise ValueError(f"E_MISSING_CWD: task[{task.get('id')}] 无 cwd（task/plan 顶层均未提供）")
+    if not os.path.isabs(cwd):
+        base = str(plan.get("cwd") or default_cwd or "").strip()
+        cwd = os.path.join(base, cwd) if base else cwd
+    return Path(cwd).resolve()
+
+
 def build_task_order(
     task: dict,
     plan: dict,
@@ -118,21 +121,16 @@ def build_task_order(
     goal = str(task.get("goal") or "")
     if extra_context:
         goal = goal + "\n\n" + extra_context
-    cwd = str(task.get("cwd") or plan.get("cwd") or default_cwd or "").strip()
-    if not cwd:
-        raise ValueError(f"E_MISSING_CWD: task[{task.get('id')}] 无 cwd（task/plan 顶层均未提供）")
-    if not os.path.isabs(cwd):
-        base = str(plan.get("cwd") or default_cwd or "").strip()
-        cwd = os.path.join(base, cwd) if base else cwd
-    cwd = str(Path(cwd).resolve())
+    cwd = _task_cwd(task, plan, default_cwd)
 
     order = orders.build_order(
-        backend, goal, Path(cwd), nl=goal, tag="workflow",
+        backend, goal, cwd, nl=goal, tag="workflow",
         mode="default_auto", include_none_backend=backend is None, run_id=run_id,
     )
     order["requestId"] = "req-mcpwf-" + uuid.uuid4().hex[:8]
     order["goal"] = goal
     order["taskId"] = task.get("id")
+    order["readOnly"] = task.get("readOnly", False)
     if task.get("pinnedBackend"):
         pinned = backend_name(task.get("pinnedBackend"))
         if pinned is None:
@@ -186,7 +184,9 @@ def build_task_order(
     if task.get("managedSession") or order.get("expectedReply") is not None:
         scope = plan.get("sessionScope") or ""
         owner = scope.removeprefix("owner:") if scope.startswith("owner:") else None
-        order.update(managedSession=True, ownerSessionId=owner)
+        order["managedSession"] = True
+        if owner:
+            order["ownerSessionId"] = owner
 
     valid, errors = orders.validate_order_contract(order)
     if not valid:
@@ -205,6 +205,7 @@ def _chain_to_task_result(chain, order: dict) -> dict:
     result = {"submitted": submitted, "verified": verified, "artifacts": arts, "run_id": run_id}
     if not verified:
         result["error"] = str(chain.get("error") or chain.get("one_line_report") or "not accepted")
+        result["cancelled"] = (chain.get("receipt") or {}).get("dispatchState") == "cancelled"
     return result
 
 
@@ -214,7 +215,7 @@ def _mark_task_queue_state(state_dir, task_id: str, run_id: str, position) -> No
         with file_lock(path.with_suffix(".queue-wait.lock")):
             state = json.loads(path.read_text(encoding="utf-8"))
             row = (state.get("tasks") or {}).get(task_id) if isinstance(state, dict) and isinstance(state.get("tasks"), dict) else None
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or row.get("run_id") != run_id or row["status"] != "dispatched":
                 return
             if position is None:
                 row.pop("queueWait", None)
@@ -230,8 +231,9 @@ def _mark_task_queue_state(state_dir, task_id: str, run_id: str, position) -> No
         sys.stderr.write(f"E_WORKFLOW_QUEUE_MARK_FAILED: {type(exc).__name__}: {exc}\n")
 
 
-def _execute_task(task: dict, ctx: dict, plan: dict, default_cwd, ledger: dict, *, queued: bool) -> dict:
-    from . import managed_cli
+def _execute_task(task: dict, ctx: dict, plan: dict, default_cwd, ledger: dict, *,
+                  queued: bool) -> dict:
+    from . import managed_cli, orchestrator
     from .fs_safety import rmtree_force
 
     handoff = _handoff_text(task, ctx, ledger)
@@ -240,6 +242,9 @@ def _execute_task(task: dict, ctx: dict, plan: dict, default_cwd, ledger: dict, 
     except (OSError, ValueError) as exc:
         raise ValueError(f"E_ORDER_BUILD_FAILED: {exc}") from exc
     run_id = order["runId"]
+    state_dir = Path(ctx["state_dir"])
+    if orchestrator.cancel_path(state_dir, run_id).is_file():
+        return _chain_to_task_result(cancelled_chain(order), order)
     root = runs_root()
     admission = dispatch_queue.capture_admission() if queued else None
     directory = prepare_run_input(order)
@@ -260,11 +265,18 @@ def _execute_task(task: dict, ctx: dict, plan: dict, default_cwd, ledger: dict, 
         rmtree_force(directory)
         raise
 
-    state_dir = ctx.get("state_dir")
+    if orchestrator.cancel_path(state_dir, run_id).is_file():
+        from . import queue_store
+
+        with db.transaction() as conn:
+            queue_store.remove_pending(conn, run_id)
+            runs_store.request_cancel(conn, run_id)
+            chain = cancelled_chain(order)
+            runs_store.finish(conn, run_id, chain)
+        return _chain_to_task_result(chain, order)
 
     def mark(position) -> None:
-        if state_dir:
-            _mark_task_queue_state(state_dir, str(task.get("id")), run_id, position)
+        _mark_task_queue_state(state_dir, str(task.get("id")), run_id, position)
 
     chain = _run_worker_subprocess(run_id, root, queued=queued, mark=mark)
     result = _chain_to_task_result(chain, order)
@@ -272,7 +284,6 @@ def _execute_task(task: dict, ctx: dict, plan: dict, default_cwd, ledger: dict, 
         payload = _chain_result_payload(chain, run_id)
         with ledger["lock"]:
             ledger["results"][str(task.get("id"))] = payload
-            ledger["completed_at"][str(task.get("id"))] = time.time()
     return result
 
 
@@ -341,13 +352,11 @@ def make_workflow_executor(plan: dict, default_cwd: str | None = None, ledger: d
 
     if ledger is None:
         ledger = _new_ledger()
-    iso_map = isolation_map(plan)
 
     def executor(task: dict, ctx: dict) -> dict:
         backend = task.get("backend") or ctx.get("backend")
         if backend and backend_name(backend) is None:
             return {"submitted": False, "verified": False, "artifacts": [], "error": f"E_UNKNOWN_BACKEND: {backend}"}
-        workcopy.ensure_work_copy(task, ctx, iso_map, plan, ledger)
         return _execute_task(task, ctx, plan, default_cwd, ledger, queued=not backend)
 
     return executor
@@ -369,22 +378,25 @@ def _summary_base(plan: dict, state_dir, mode: str = "run") -> dict:
     }
 
 
-def _finalize_summary(summary: dict, result: dict, orch, state_dir, ledger: dict) -> dict:
+def _finalize_summary(summary: dict, result: dict, orch) -> dict:
     incomplete = sorted(
         set(result.get("failed") or [])
         | set(result.get("blocked") or [])
         | set(result.get("not_started") or [])
+        | set(result.get("cancelled") or [])
     )
     if incomplete:
         summary["incomplete"] = incomplete
     if orch is not None:
-        wc_root = Path(state_dir) / "workcopies"
-        paths = [str(p.resolve()) for p in sorted(wc_root.iterdir()) if p.is_dir()] if wc_root.is_dir() else []
-        summary["final_delivery"] = {
-            "mode": "executor_managed",
-            "notes": ["插件未自动合并或应用产物。工作副本会按保留期回收，请及时提取需要保留的文件。"],
-        }
-        summary["work_copies"] = {"created": ledger.get("created") or [], "paths": paths, "cleaned": False}
+        state = orch._load()
+        if state is not None:
+            delivery = {}
+            for task_id, task in state["tasks"].items():
+                rid = task.get("run_id")
+                chain = runs_store.result_of(runs_store.get(rid)) if rid else None
+                if chain and chain.get("workspace"):
+                    delivery[task_id] = {"runId": rid, **chain["workspace"]}
+            summary["final_delivery"] = delivery
     return summary
 
 
@@ -415,7 +427,7 @@ def _execute_orchestrator(plan: dict, state_dir: Path, *, mode: str, summary_pat
                     "traceback": exception_chain(exc)["traceback"],
                 }
             summary.update(result)
-            _finalize_summary(summary, result, orch, state_dir, ledger)
+            _finalize_summary(summary, result, orch)
             summary["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
             if summary_path:
                 write_summary(summary_path, summary)
@@ -433,6 +445,24 @@ def run_workflow(plan: dict, state_dir, summary_path=None) -> dict:
     return _execute_orchestrator(plan, Path(state_dir), mode="run", summary_path=summary_path)
 
 
+def _legacy_handoffs(state_dir: Path, tasks: dict) -> list[str]:
+    if not any(row["status"] not in ("verified", "cancelled") for row in tasks.values()):
+        return []
+    legacy_root = state_dir.resolve() / "workcopies"
+    paths = []
+    for task_id, task in tasks.items():
+        if task["status"] != "verified":
+            continue
+        copy = legacy_root / task_id
+        if copy.parent != legacy_root:
+            raise ValueError(f"E_BAD_TASK_ID: {task_id!r}")
+        rid = task.get("run_id")
+        row = runs_store.get(rid) if rid else None
+        if copy.is_dir() or row is not None and Path(row["cwd"]) == copy:
+            paths.append(str(copy))
+    return paths
+
+
 def run_resume(state_dir, summary_path=None) -> dict:
     state_dir = Path(state_dir)
     try:
@@ -440,11 +470,20 @@ def run_resume(state_dir, summary_path=None) -> dict:
         with file_lock(state_path.with_suffix(".queue-wait.lock")):
             state = json.loads(state_path.read_text(encoding="utf-8"))
         plan = state.get("plan") if isinstance(state, dict) else None
-        if not isinstance(plan, dict) or not isinstance(plan.get("tasks"), list):
-            raise ValueError("orchestrator-state.json 缺 plan 或 plan.tasks 非数组")
+        if not isinstance(plan, dict) or not isinstance(plan.get("tasks"), list) or not isinstance(state.get("tasks"), dict):
+            raise ValueError("orchestrator-state.json 需要 plan、plan.tasks 与任务状态")
+        legacy = _legacy_handoffs(state_dir, state["tasks"])
     except (ValueError, FileNotFoundError) as exc:
         summary = _summary_base({}, state_dir, mode="resume")
         summary.update({"error": "E_BAD_PLAN", "detail": f"{type(exc).__name__}: {exc}"})
+        if summary_path:
+            write_summary(summary_path, summary)
+        return summary
+    if legacy:
+        summary = _summary_base(plan, state_dir, mode="resume")
+        summary.update(error="E_WORKFLOW_LEGACY_WORKCOPIES",
+                       detail="旧版工作副本缺少可验证的集成基线。请先核对并整合旧副本中的交付，再为剩余任务提交工作流。",
+                       legacyWorkcopies=legacy)
         if summary_path:
             write_summary(summary_path, summary)
         return summary

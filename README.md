@@ -23,10 +23,9 @@ Cursor / Antigravity 等支持 stdio MCP 的宿主）。主代理通过 `guanjia
 
 - **默认使用 `full` 全自动执行权限。** 任务以本机已登录账号身份读写项目和运行命令。
   如需限制权限，在面板选中对应执行者，将执行权限切换为「允许编辑」(`accept-edits`)。
-- 并发工作流需要隔离同一项目时，使用 Git worktree。非 Git 项目或暂无提交时使用过滤后的目录副本，
-  跳过 `.env`、`*.pem`、`*.key` 等常见凭据。隔离任务的 `allowedPaths`、`expectedArtifacts`
-  及文件验收路径须位于任务原工作目录内，派工时会映射到各自副本。工作流结束后，GC 按保留期
-  （默认一天）回收副本。需保留的文件请在期限内从摘要列出的副本路径提取。
+- `guanjia_dispatch` 和 `guanjia_workflow` 的 `readOnly` 默认 `false`。CLI 写任务使用独立的临时 Git worktree，普通目录使用过滤后的临时副本。只读与网页直连任务直接使用原 `cwd`。
+- 写任务基于启动时的实际文件视图执行，自动验收通过且无冲突时，增量三路合回原 `cwd`，保留用户的 HEAD 和暂存区。副本结算后立即回收。冲突返回 `E_WORKCOPY_CONFLICT` 并保存两侧 diff 和 `conflict.diff`，由主对话处理。运行目录保留 `task.diff`。
+- DAG 下游任务在上游验收并合回后启动，从最新的原 `cwd` 读取所有上游文件改动。独立任务分别派工，存在前后依赖时使用工作流。
   执行者仍拥有当前用户权限，详情见 [安全说明](SECURITY.md)。
 
 ## 环境要求
@@ -42,6 +41,8 @@ Cursor / Antigravity 等支持 stdio MCP 的宿主）。主代理通过 `guanjia
    `GUANJIA_PICKER_PORT` 覆盖），登录各脚手架账号即可；安装路径、允许目录、默认模型与执行者放行均会自动就绪，模型顺序可在面板按需调整。
 3. 对话里直接交办任务；派发回执带完成监视命令，挂后台即可在完成时唤醒主对话。
 4. 配好后无需再选模型/脚手架/账号；`deepseek_web` / `gemini_web` 为网页咨询直连旁路。
+
+> 注：在 Windows 上使用 `Qoder CLI CN 1.1.26` 和 `1.1.75-hotfix.1`，通过 `--plugin-dir` 加载临时 `PostToolUse` Hook，并接入本地 stdio MCP 探针。`1.1.26` 的 MCP 已完成 `initialize` 和 `tools/list`。临时 CLI 配置没有完整登录态，会话未进入工具执行阶段，未观察到 `tools/call` 和 Hook 退出事件。MCP matcher 与 `asyncRewake` 唤醒仍待实测，当前沿用回执中的 `completionMonitor` 和 `taskCompletionMonitors`。
 
 ### 其他标准 MCP 宿主
 

@@ -39,19 +39,19 @@ _PENDING_HINT_MAX_AGE_S = 24 * 3600.0
 _PENDING_HINT_MAX_SHOWN = 3
 
 
-def _scan_pending(root: Path, cwd: Path) -> list:
+def _scan_pending(root: Path, cwd: Path, owner: str) -> list:
     now = time.time()
-    root = root.resolve()
-    state = db.get_kv("hook.pending_scan", {})
+    key = "hook.pending_scan:" + json.dumps([owner, os.path.normcase(str(cwd))])
+    state = db.get_kv(key, {})
     if now - state.get("last_scan", 0) < _PENDING_SCAN_COOLDOWN_S:
         return []
     with db.transaction() as conn:
-        state = db.read_kv(conn, "hook.pending_scan", {})
+        state = db.read_kv(conn, key, {})
         if now - state.get("last_scan", 0) < _PENDING_SCAN_COOLDOWN_S:
             return []
-        pending = managed_cli.pending_for_project(conn, root, cwd, None)
+        pending = managed_cli.pending_for_project(conn, root.resolve(), cwd, owner)
         shown = _fresh_pending(pending, state, now)
-        db.write_kv(conn, "hook.pending_scan", {**state, "last_scan": now})
+        db.write_kv(conn, key, {**state, "last_scan": now})
         return shown
 
 
@@ -92,20 +92,16 @@ def _recovery() -> str:
     ):
         raise ValueError("UserPromptSubmit session_id 无效")
     runtime_config.save_host_context(owner, cwd)
-    context = (
-        f"本轮主会话 ownerSessionId 为 {owner}；"
-        "派工 guanjia_dispatch 传它，查询/停止传 runId 可省略。"
-    )
+    context = f"管家 ownerSessionId={owner}"
     if isinstance(cwd, str) and Path(cwd).is_absolute():
-        context += f" 宿主工作区 cwd 为 {cwd}。"
+        context += f" · cwd={cwd}"
         configured = os.environ.get("GUANJIA_RUNS_ROOT")
         root = Path(configured) if configured else runtime_config.data_dir() / "runs"
-        shown = _scan_pending(root, Path(cwd).resolve())
+        shown = _scan_pending(root, Path(cwd).resolve(), owner)
         if shown:
             ids = ", ".join(item["runId"] for item in shown)
             context += (
-                f" 待验收管家轮次（最近 {len(shown)} 条）：{ids}；"
-                "用 guanjia_result 按 runId 回读终态即自动签收，独立验收后继续。"
+                f" · 待验收 runId={ids}（guanjia_result）"
             )
     return context
 

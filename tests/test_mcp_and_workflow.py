@@ -7,10 +7,14 @@ runtime/mcp，并显式摘掉宿主注入的运行时根/数据根环境变量�
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -205,24 +209,480 @@ class McpAndWorkflowTests(unittest.TestCase):
         self.assertNotIn('"receipt"', text)
         self.assertNotIn("Traceback", text)
 
-    def test_isolation_groups_and_wc_ignore(self):
-        serial_plan = {"cwd": str(self._base), "tasks": [
-            {"id": "t1", "backend": None, "goal": "g1"},
-            {"id": "t2", "backend": None, "goal": "g2"},
+    def _git(self, cwd, *args):
+        env = os.environ.copy()
+        env.pop("GIT_CONFIG_COUNT", None)
+        env.pop("GIT_CONFIG_PARAMETERS", None)
+        return subprocess.run(
+            ["git", "-C", str(cwd), "-c", "user.name=Test", "-c", "user.email=test@localhost", *args],
+            text=True, encoding="utf-8", capture_output=True, check=True, timeout=15, env=env,
+        ).stdout.strip()
+
+    def _repo(self, name):
+        repo = self._base / name
+        repo.mkdir()
+        self._git(repo, "init", "-b", "original")
+        (repo / "shared.txt").write_text("first\n" + "middle\n" * 20 + "last\n", encoding="utf-8")
+        (repo / "dirty.txt").write_text("original\n", encoding="utf-8")
+        (repo / "staged.txt").write_text("original\n", encoding="utf-8")
+        (repo / "old.bin").write_bytes(b"\x00\x80old")
+        (repo / "delete.txt").write_text("delete me\n", encoding="utf-8")
+        (repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+        self._git(repo, "add", ".")
+        self._git(repo, "commit", "-m", "baseline")
+        return repo
+
+    def _local_executor(self, handler):
+        from contextlib import ExitStack
+        from butler_lib import accounts, backend_runtime, catalog, execution
+
+        config = dispatch_queue.config_read()
+        self.addCleanup(dispatch_queue.set_config, config)
+        dispatch_queue.set_config({"maxConcurrency": 5, "scaffolds": {"zcode": {"maxAccountInFlight": 5}}})
+        for i in range(3):
+            account = f"{self._testMethodName}-{i}"
+            (self._base / "native-accounts" / "zcode" / account).mkdir(parents=True, exist_ok=True)
+            accounts.save_account("zcode", [], account, {"nativeProfile": account}, add=True)
+
+        def execute(order, run_dir, prompt, **_):
+            handler(order, Path(order["cwd"]), prompt)
+            return {"accepted": True, "dispatchState": "completed", "reply": order["goal"],
+                    "backend": order["backend"], "account": order.get("account"), "projectPath": order["cwd"],
+                    "nativeSessionId": order.get("nativeSessionId") or "native-" + order["runId"]}
+
+        stack = ExitStack()
+        stack.enter_context(patch.object(backend_runtime.Backend, "installed", return_value=True))
+        stack.enter_context(patch.object(backend_runtime.Backend, "availability", return_value={"available": True}))
+        stack.enter_context(patch.object(catalog, "account_model_offers", return_value={}))
+        stack.enter_context(patch.object(execution, "orchestrate_order", side_effect=execute))
+        return stack
+
+    def test_isolated_writers_preserve_conflict_and_deliver_to_original(self):
+        from butler_lib import dispatch_worker, runs_store
+
+        repo = self._repo("dispatch-repo")
+        (repo / "dirty.txt").write_text("working\n", encoding="utf-8")
+        (repo / "staged.txt").write_text("staged\n", encoding="utf-8")
+        self._git(repo, "add", "staged.txt")
+        (repo / "staged.txt").write_text("working-after-stage\n", encoding="utf-8")
+        (repo / "private-work.txt").write_text("untracked\n", encoding="utf-8")
+        (repo / "ignored.txt").write_text("stage despite ignore\n", encoding="utf-8")
+        self._git(repo, "add", "-f", "ignored.txt")
+        head = self._git(repo, "rev-parse", "HEAD")
+        index = (repo / ".git" / "index").read_bytes()
+        remotes = self._git(repo, "remote", "-v")
+        barrier = threading.Barrier(3)
+        collision = threading.Barrier(3)
+        conflict_recorded = threading.Event()
+        paths = {}
+
+        def modify(order, cwd, prompt):
+            goal = order["goal"]
+            paths[goal] = cwd
+            if goal in ("read", "review", "deepseek_web", "gemini_web"):
+                self.assertEqual(cwd, repo)
+                self.assertFalse(any((self._base / "workcopies").glob("w-butler-*")))
+                if goal == "review":
+                    self.assertEqual((cwd / "independent.txt").read_text(encoding="utf-8"), "separate file\n")
+                return
+            self.assertNotEqual(cwd, repo)
+            self.assertIn(str(cwd), prompt)
+            self.assertEqual((cwd / "dirty.txt").read_text(encoding="utf-8"), "working\n")
+            self.assertEqual((cwd / "ignored.txt").read_text(encoding="utf-8"), "stage despite ignore\n")
+            self.assertEqual((cwd / "staged.txt").read_text(encoding="utf-8"), "working-after-stage\n")
+            self.assertEqual((cwd / "private-work.txt").read_text(encoding="utf-8"), "untracked\n")
+            if goal == "continuation":
+                self.assertEqual(order["nativeSessionId"], "native-" + first["runId"])
+                self.assertEqual(cwd, paths["file"])
+                self.assertEqual((cwd / "late.txt").read_text(encoding="utf-8"), "user edit\n")
+                return
+            if goal == "single":
+                (cwd / "single.txt").write_text("single\n", encoding="utf-8")
+                self.assertFalse((repo / "single.txt").exists())
+                return
+            if goal in ("conflict-later", "post-conflict"):
+                if goal == "conflict-later":
+                    collision.wait(30)
+                    self.assertTrue(conflict_recorded.wait(30))
+                (cwd / f"{goal}.txt").write_text(goal, encoding="utf-8")
+                return
+            if goal == "draft":
+                (cwd / "draft.txt").write_text("unfinished", encoding="utf-8")
+                (cwd / "draft.bin").write_bytes(b"\x00\xff\x00")
+                (cwd / "dirty.txt").unlink()
+                return
+            target = cwd / ("independent.txt" if goal == "file" else "shared.txt")
+            if goal == "file":
+                self.assertEqual(order["allowedPaths"], [str(target)])
+                target.write_text("separate file\n", encoding="utf-8")
+                (cwd / "old.bin").write_bytes(b"\x00\xffnew")
+                (cwd / "delete.txt").unlink()
+            else:
+                current = target.read_text(encoding="utf-8")
+                old = "last" if goal == "bottom" else ("middle" if goal.startswith("conflict") else "first")
+                target.write_text(current.replace(old, goal, 1), encoding="utf-8")
+            if goal.startswith("conflict"):
+                collision.wait(30)
+            else:
+                barrier.wait(20)
+
+        with self._local_executor(modify), concurrent.futures.ThreadPoolExecutor(5) as pool:
+            jobs = {}
+            def spawn(cmd, _log):
+                rid = cmd[-1]
+                jobs[rid] = pool.submit(dispatch_worker.run, rid)
+                return None, True
+
+            def submit(goal, **extra):
+                receipt = mcp_tools_dispatch._tool_dispatch(mcp_server._context, {
+                    "goal": goal, "cwd": str(repo), "ownerSessionId": "git-owner",
+                    **({} if "continueFrom" in extra else {"backend": "zcode"}), **extra,
+                })
+                self.assertEqual(receipt["status"], "submitted", receipt)
+                return receipt
+
+            def result(receipt):
+                chain = jobs[receipt["runId"]].result(timeout=30)
+                self.assertFalse(Path(chain.get("executionCwd") or repo / "unused").is_dir())
+                return mcp_tools_query._tool_result(mcp_server._context, {"runId": receipt["runId"]})
+
+            with patch.object(mcp_server._context, "spawn_runner_detached", side_effect=spawn), \
+                    patch.object(mcp_tools_dispatch, "_availability_precheck", return_value=None):
+                read_receipt = submit("read", readOnly=True)
+                readonly = result(read_receipt)
+                order = runs_store.order_of(runs_store.get(read_receipt["runId"]))
+                monitor = mcp_tools_dispatch._completion_monitor(order)
+                watched = subprocess.run([sys.executable, *monitor["args"]], encoding="utf-8",
+                                         capture_output=True, check=True, timeout=10)
+                self.assertEqual(json.loads(watched.stdout)["outcome"], "succeeded")
+                print(watched.stdout.strip())
+                self.assertNotIn("workspace", readonly)
+                for backend in ("deepseek_web", "gemini_web"):
+                    web = result(submit(backend, backend=backend))
+                    self.assertEqual(web["status"], "ok", web)
+                    self.assertNotIn("workspace", web)
+                self.assertEqual(self._git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+                single = result(submit("single"))
+                self.assertEqual(single["workspace"]["state"], "merged")
+                self.assertEqual((repo / "single.txt").read_text(encoding="utf-8"), "single\n")
+                first = submit("file", allowedPaths=[str(repo / "independent.txt")],
+                               expectedArtifacts=[{"path": str(repo / "independent.txt"), "contains": "separate file"}])
+                runs = [first, submit("top"), submit("bottom")]
+                results = [result(receipt) for receipt in runs]
+                self.assertEqual({item["workspace"]["state"] for item in results}, {"merged"}, results)
+                self.assertEqual(len({paths[g] for g in ("file", "top", "bottom")}), 3)
+                self.assertEqual((repo / "shared.txt").read_text(encoding="utf-8").splitlines()[::21], ["top", "bottom"])
+                self.assertEqual((repo / "old.bin").read_bytes(), b"\x00\xffnew")
+                self.assertFalse((repo / "delete.txt").exists())
+                self.assertTrue(Path(results[0]["artifacts"][0]).is_file())
+                self.assertEqual(set(results[0]["workspace"]["changedFiles"]), {"independent.txt", "old.bin", "delete.txt"})
+                task_diff = Path(results[0]["workspace"]["taskDiffFile"]).read_text(encoding="utf-8")
+                self.assertIn("GIT binary patch", task_diff)
+                self.assertIn("deleted file mode", task_diff)
+                self.assertEqual(result(submit("review", readOnly=True))["status"], "ok")
+                (repo / "late.txt").write_text("user edit\n", encoding="utf-8")
+                self.assertEqual(result(submit("continuation", continueFrom=first["runId"]))["status"], "ok")
+
+                receipts = [submit(f"conflict-{suffix}") for suffix in ("one", "two", "later")]
+                conflicts = [result(receipt) for receipt in receipts[:2]]
+                by_state = {item["workspace"]["state"]: item for item in conflicts}
+                self.assertEqual(set(by_state), {"merged", "conflict"}, conflicts)
+                item = by_state["conflict"]
+                self.assertEqual(item["errorCode"], "E_WORKCOPY_CONFLICT")
+                self.assertEqual(item["workspace"]["conflictFiles"], ["shared.txt"])
+                for key in ("taskDiffFile", "integrationSideDiffFile", "conflictDiffFile"):
+                    self.assertIn("conflict-", Path(item["workspace"][key]).read_text(encoding="utf-8"))
+                winner = by_state["merged"]["reply"]
+                lines = (repo / "shared.txt").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(lines, ["top", winner, *["middle"] * 19, "bottom"])
+                conflict_recorded.set()
+                self.assertEqual(result(receipts[2])["workspace"]["state"], "merged")
+                self.assertEqual(result(submit("post-conflict"))["workspace"]["state"], "merged")
+
+                expected = [{"path": "draft.txt", "contains": "verified"}]
+                attempt = submit("draft", expectedArtifacts=expected)
+                failure = result(attempt)
+                self.assertEqual(failure["workspace"]["state"], "rejected")
+                self.assertEqual(failure["errorCode"], "E_ACCEPTANCE_FAILED")
+                self.assertFalse((repo / "draft.txt").exists())
+                self.assertFalse((repo / "draft.bin").exists())
+                self.assertEqual((repo / "dirty.txt").read_text(encoding="utf-8"), "working\n")
+                self.assertEqual((repo / "staged.txt").read_text(encoding="utf-8"), "working-after-stage\n")
+                self.assertEqual((repo / "private-work.txt").read_text(encoding="utf-8"), "untracked\n")
+                self.assertEqual((repo / "late.txt").read_text(encoding="utf-8"), "user edit\n")
+                self.assertEqual(self._git(repo, "rev-parse", "HEAD"), head)
+                self.assertEqual((repo / ".git" / "index").read_bytes(), index)
+                self.assertEqual(self._git(repo, "show", ":staged.txt"), "staged")
+                self.assertEqual(self._git(repo, "branch", "--list"), "* original")
+                self.assertEqual(self._git(repo, "remote", "-v"), remotes)
+                self.assertTrue(Path(failure["workspace"]["taskDiffFile"]).is_file())
+                self.assertEqual(self._git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+                self.assertFalse(any((self._base / "workcopies").iterdir()))
+                self.assertEqual(runs_store.get(first["runId"])["cwd"], str(repo))
+                print(f"dispatch: single and three parallel writes merged; stable HEAD={head}, staged=staged; "
+                      f"worktrees=1; conflict={item['errorCode']}, accepted third={receipts[2]['runId']}")
+
+    def test_resume_reports_preexisting_workcopies_without_an_integration_baseline(self):
+        from butler_lib.orchestrator import Orchestrator
+        from butler_lib.storage import write_json
+
+        state_dir = self._base / "legacy-workflow"
+        copy = state_dir / "workcopies" / "A"
+        copy.mkdir(parents=True)
+        (copy / "verified.txt").write_text("only in the old workcopy", encoding="utf-8")
+        plan = {"cwd": str(self._base), "tasks": [
+            {"id": "A", "goal": "write", "stage": 1, "deps": []},
+            {"id": "B", "goal": "consume", "stage": 1, "deps": ["A"]},
         ]}
-        self.assertEqual(workflow_runner._isolation_groups(serial_plan), {})
+        orch = Orchestrator(plan, state_dir)
+        state = orch.initialize()
+        state["tasks"]["A"]["status"] = "verified"
+        write_json(orch.state_path, state)
+        result = workflow_runner.run_resume(state_dir)
+        self.assertEqual(result["error"], "E_WORKFLOW_LEGACY_WORKCOPIES")
+        self.assertEqual(result["legacyWorkcopies"], [str(copy)])
+        self.assertTrue((copy / "verified.txt").is_file())
 
-        plan = {**serial_plan, "maxParallel": 2}
-        groups = workflow_runner._isolation_groups(plan)
-        self.assertIn(str(self._base.resolve()), groups)
-        self.assertEqual({task["id"] for task in groups[str(self._base.resolve())]},
-                         {"t1", "t2"})
+    def test_workflow_releases_slot_and_notifies_before_slow_peer(self):
+        from butler_lib import dispatch_worker, runs_store
+        from runtime.mcp import mcp_tools_workflow
 
-        ignored = workflow_runner._wc_ignore(str(self._base),
-                                                 ["runs", "workcopies", "a.py"])
-        self.assertIn("runs", ignored)
-        self.assertIn("workcopies", ignored)
-        self.assertNotIn("a.py", ignored)
+        repo = self._repo("workflow-repo")
+        slow = threading.Event()
+        dependent = threading.Event()
+        notified = threading.Event()
+        timings = {}
+
+        def execute(order, cwd, _prompt):
+            tid = order["taskId"]
+            timings[tid] = time.monotonic()
+            self.assertEqual(cwd == repo, tid == "C")
+            if tid == "A":
+                slow.set()
+                self.assertTrue(dependent.wait(15))
+                self.assertTrue(notified.wait(15))
+            elif tid == "B":
+                self.assertTrue(slow.wait(15))
+            elif tid == "C":
+                self.assertTrue((cwd / "B.txt").is_file())
+                self.assertFalse((cwd / "A.txt").exists())
+                dependent.set()
+                return
+            elif tid == "D":
+                self.assertTrue(all((cwd / f"{upstream}.txt").is_file() for upstream in ("A", "B")))
+            (cwd / f"{tid}.txt").write_text(tid, encoding="utf-8")
+
+        plan = {"maxParallel": 2, "tasks": [
+            {"id": tid, "goal": tid, "deps": deps, "stage": 1, "backend": "zcode", "readOnly": tid == "C"}
+            for tid, deps in (("A", []), ("B", []), ("C", ["B"]), ("D", ["A", "B", "C"]),
+                              ("X", ["D"]), ("Z", ["X"]))
+        ] + [{"id": "Y", "goal": "Y", "deps": [], "stage": 2, "backend": "zcode"}]}
+        payload = {"cwd": str(repo), "plan": plan, "ownerSessionId": "workflow-owner"}
+        with patch.object(mcp_server._context, "spawn_runner_detached", return_value=(None, True)):
+            receipt = mcp_tools_workflow._tool_workflow(mcp_server._context, payload)
+        by_id = {row["taskId"]: row for row in receipt["taskCompletionMonitors"]}
+        self.assertIsNone(runs_store.get(by_id["B"]["runId"]))
+        queued = mcp_tools_query._tool_result(mcp_server._context, {"runId": by_id["B"]["runId"]})
+        self.assertEqual((queued["status"], queued["terminal"]), ("queued", False))
+        waited = mcp_tools_query._tool_wait(mcp_server._context, {"runId": by_id["B"]["runId"], "waitSeconds": 0})
+        self.assertEqual(waited, queued)
+        state_dir = Path(receipt["stateDir"])
+        ack = mcp_tools_dispatch._tool_stop(mcp_server._context, {"runId": by_id["X"]["runId"]})
+        self.assertEqual(ack["status"], "cancel_requested")
+        self.assertIsNone(runs_store.get(by_id["X"]["runId"]))
+
+        def worker(run_id, _root, *, queued, mark):
+            returned = dispatch_worker.run(run_id, on_wait=mark)
+            timings[f"{runs_store.order_of(runs_store.get(run_id))['taskId']}-done"] = time.monotonic()
+            return returned
+
+        def watch(task_id):
+            monitor = by_id[task_id]["completionMonitor"]
+            # Use console Python so stdout is captured under Windows.
+            return subprocess.Popen([sys.executable, *monitor["args"]], stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, encoding="utf-8")
+
+        with self._local_executor(execute), patch.object(workflow_runner, "_run_worker_subprocess", side_effect=worker), \
+                concurrent.futures.ThreadPoolExecutor(1) as pool, watch("B") as watcher, \
+                watch("X") as cancelled, watch("Z") as blocked:
+            job = pool.submit(workflow_runner.run_workflow, json.loads(Path(receipt["planFile"]).read_text(encoding="utf-8")),
+                              state_dir, receipt["summaryFile"])
+            for watcher_proc, wanted in ((watcher, "verified"), (cancelled, "cancelled"), (blocked, "blocked")):
+                stdout, stderr = watcher_proc.communicate(timeout=18)
+                self.assertEqual(watcher_proc.returncode, 0, (stdout, stderr))
+                self.assertEqual(json.loads(stdout)["status"], wanted)
+                if watcher_proc is watcher:
+                    self.assertNotIn("A-done", timings)
+                    notified.set()
+                print(stdout.strip())
+            result = job.result(timeout=25)
+        completed = subprocess.run([sys.executable, *receipt["completionMonitor"]["args"]],
+                                   encoding="utf-8", capture_output=True, check=True, timeout=10)
+        self.assertEqual(json.loads(completed.stdout)["type"], "guanjia.workflow.completed")
+        print(completed.stdout.strip())
+        self.assertEqual(result["verified"], ["A", "B", "C", "D", "Y"])
+        self.assertEqual(result["cancelled"], ["X"])
+        self.assertEqual(result["blocked"], ["Z"])
+        self.assertLess(timings["C"], timings["A-done"])
+        self.assertEqual(set(result["final_delivery"]), {"A", "B", "D", "Y"})
+        for tid, expected in (("X", "cancelled"), ("Z", "blocked")):
+            rid = by_id[tid]["runId"]
+            self.assertIsNone(runs_store.get(rid))
+            task = mcp_tools_query._tool_result(mcp_server._context, {"runId": rid})
+            self.assertEqual((task["status"], task["terminal"]), (expected, True))
+            self.assertEqual(mcp_tools_query._tool_wait(mcp_server._context, {"runId": rid}), task)
+            print(f"guanjia_result by runId only: {tid} {task['status']}")
+        self.assertEqual({p.name for p in repo.glob("?.txt")}, {"A.txt", "B.txt", "D.txt", "Y.txt"})
+        from butler_lib import orders, runs_gc, workcopy
+
+        residual = workcopy.Workspace(orders.build_order("zcode", "orphan", repo))
+        residual.prepare()
+        old = time.time() - 3 * 86400
+        os.utime(residual.directory, (old, old))
+        self.assertEqual(runs_gc.collect_garbage(self._base / "runs", dry_run=True)["workspaces"]["removed"], 1)
+        self.assertTrue(residual.task.is_dir())
+        self.assertEqual(runs_gc.collect_garbage(self._base / "runs")["workspaces"], {"removed": 1, "errors": []})
+        self.assertFalse(residual.directory.exists())
+        for delivery in result["final_delivery"].values():
+            self.assertTrue(Path(delivery["taskDiffFile"]).is_file())
+        self.assertEqual(self._git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+        print("workspace GC: dry run retained orphan; real GC removed checkout and kept run diffs")
+        print(f"DAG: C started {timings['A-done'] - timings['C']:.2f}s before A settled; "
+              "C read B's changes, Z was blocked, and the independent later stage ran")
+
+    def test_workflow_watchers_detect_early_resume_exit_and_read_without_lock(self):
+        from butler_lib.orchestrator import Orchestrator
+        from butler_lib.storage import file_lock, write_json
+
+        directory = self._base / "watch-resume"
+        directory.mkdir()
+        orch = Orchestrator({"tasks": [{"id": "A", "goal": "probe", "stage": 1}]}, directory)
+        state = orch.initialize()
+        summary = directory / "workflow-summary.json"
+        write_json(directory / "runner.pid", {"pid": os.getpid()})
+        write_json(summary, {"status": "previous"})
+        previous = str(summary.stat().st_mtime_ns)
+        rid = state["tasks"]["A"]["run_id"]
+        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(4)"]) as runner:
+            self.assertEqual(runner.wait(timeout=10), 4)
+            for name, args in (
+                ("watch_workflow.py", [str(directory), previous]),
+                ("watch_hidden.py", ["--workflow", str(directory), "A", previous, rid]),
+            ):
+                proc = subprocess.run(
+                    [sys.executable, "-X", "utf8", str(_RUNTIME / "mcp" / name), *args, str(runner.pid), "0"],
+                    encoding="utf-8", capture_output=True, timeout=8,
+                )
+                self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+                self.assertEqual(json.loads(proc.stdout)["error"], "E_WORKFLOW_RUNNER_EXITED")
+                print(proc.stdout.strip())
+        state["tasks"]["A"].update(status="blocked", error="upstream failed")
+        write_json(orch.state_path, state)
+        with file_lock(orch.state_path.with_suffix(".queue-wait.lock")):
+            proc = subprocess.run(
+                [sys.executable, "-X", "utf8", str(_RUNTIME / "mcp" / "watch_hidden.py"),
+                 "--workflow", str(directory), "A"], encoding="utf-8", capture_output=True,
+                check=True, timeout=8,
+            )
+        self.assertEqual(json.loads(proc.stdout)["status"], "blocked")
+
+    def test_plain_directory_copy_and_pending_hook_session_scope(self):
+        from butler_lib import db, managed_cli, orders, runs_store, workcopy
+
+        root = self._base / "runs"
+        cwd = self._base / "plain"
+        cwd.mkdir()
+        (cwd / "input.txt").write_text("baseline", encoding="utf-8")
+        orders_by_owner = {}
+        for owner in ("window-a", "window-b"):
+            order = orders.build_order("zcode", "probe", cwd)
+            order.update(ownerSessionId=owner, readOnly=True, managedSession=True)
+            with db.transaction() as conn:
+                managed_cli.reserve(conn, root, order)
+                runs_store.insert_run(conn, root, order)
+                runs_store.finish(conn, order["runId"], {"accepted": True, "receipt": {"dispatchState": "completed"}})
+            orders_by_owner[owner] = order["runId"]
+
+        def first_run(owner):
+            result = subprocess.run(
+                [sys.executable, "-X", "utf8", str(_REPO_ROOT / "bin" / "first_run.py")],
+                input=json.dumps({"session_id": owner, "cwd": str(cwd)}),
+                encoding="utf-8", capture_output=True, check=True, timeout=10,
+            )
+            return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+
+        for owner, peer in (("window-a", "window-b"), ("window-b", "window-a")):
+            context = first_run(owner)
+            self.assertIn(orders_by_owner[owner], context)
+            self.assertNotIn(orders_by_owner[peer], context)
+            print(context)
+        self.assertNotIn(orders_by_owner["window-a"], first_run("window-a"))
+
+        (cwd / ".env").write_text("ordinary directory filter", encoding="utf-8")
+        (cwd / "input.txt").write_text("first\n" + "middle\n" * 20 + "last\n", encoding="utf-8")
+        barrier = threading.Barrier(2)
+
+        def write(changed):
+            order = orders.build_order("zcode", changed, cwd)
+            workspace = workcopy.Workspace(order)
+            run_dir = root / order["runId"]
+            run_dir.mkdir()
+            copied, base = workspace.prepare()
+            target = Path(copied["cwd"])
+            try:
+                self.assertFalse((target / ".git").exists())
+                self.assertFalse((target / ".env").exists())
+                file = target / "input.txt"
+                file.write_text(file.read_text(encoding="utf-8").replace(changed, changed.upper()), encoding="utf-8")
+                (target / f"{changed}.bin").write_bytes(b"\x00\xff")
+                barrier.wait(15)
+                return workspace.settle(base, run_dir, accepted=True)
+            finally:
+                workspace.release()
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            deliveries = list(pool.map(write, ("first", "last")))
+        self.assertEqual([delivery["state"] for delivery in deliveries], ["merged", "merged"], deliveries)
+        self.assertEqual((cwd / "input.txt").read_text(encoding="utf-8").splitlines()[::21], ["FIRST", "LAST"])
+        self.assertEqual((cwd / "first.bin").read_bytes(), b"\x00\xff")
+        self.assertEqual((cwd / "last.bin").read_bytes(), b"\x00\xff")
+        self.assertEqual((cwd / ".env").read_text(encoding="utf-8"), "ordinary directory filter")
+        self.assertFalse(any((self._base / "workcopies").iterdir()))
+        print("plain directory: two concurrent copies merged line edits and binary additions")
+
+    def test_serial_workflow_isolates_writes_and_blocks_failed_handoff(self):
+        from butler_lib import dispatch_worker
+
+        repo = self._repo("serial-workflow")
+
+        def execute(order, cwd, _prompt):
+            tid = order["taskId"]
+            self.assertNotEqual(cwd, repo)
+            if tid == "second":
+                self.assertEqual((repo / "first.txt").read_text(encoding="utf-8"), "first")
+                self.assertEqual((cwd / "first.txt").read_text(encoding="utf-8"), "first")
+            self.assertNotEqual(tid, "blocked")
+            (cwd / f"{tid}.txt").write_text(tid, encoding="utf-8")
+            self.assertFalse((repo / f"{tid}.txt").exists())
+
+        def worker(run_id, _root, *, queued, mark):
+            return dispatch_worker.run(run_id, on_wait=mark)
+
+        plan = {"cwd": str(repo), "maxParallel": 1, "tasks": [
+            {"id": "first", "goal": "first", "stage": 1, "backend": "zcode"},
+            {"id": "second", "goal": "second", "stage": 1, "backend": "zcode", "deps": ["first"],
+             "expectedArtifacts": [{"path": "second.txt", "contains": "required"}]},
+            {"id": "blocked", "goal": "blocked", "stage": 1, "backend": "zcode", "deps": ["second"]},
+        ]}
+        with self._local_executor(execute), patch.object(workflow_runner, "_run_worker_subprocess", side_effect=worker):
+            summary = workflow_runner.run_workflow(plan, self._base / "serial-state")
+        self.assertEqual(summary["verified"], ["first"], summary)
+        self.assertEqual(summary["failed"], ["second"], summary)
+        self.assertEqual(summary["blocked"], ["blocked"], summary)
+        self.assertEqual(summary["final_delivery"]["second"]["state"], "rejected")
+        self.assertFalse((repo / "second.txt").exists())
+        self.assertEqual(self._git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+        print("serial DAG: first merged, second rejected after reading first, downstream blocked")
 
     def test_launch_mcp_probe_and_first_run_hook(self):
         import subprocess

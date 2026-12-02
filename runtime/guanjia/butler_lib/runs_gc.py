@@ -14,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import db, fs_safety, housekeeping, process_identity, runs_store, runtime_config, workflow_index
+from . import db, fs_safety, housekeeping, process_identity, runs_store, runtime_config, workcopy, workflow_index
 from .fs_safety import read_json_dict
 from .recovery import CANCEL_GRACE_SECONDS
 from .storage import RESERVED_RUNS_NAMES as RESERVED_NAMES
@@ -235,6 +235,11 @@ def _collect_garbage(runs_root, older_than_days: float, dry_run: bool, force_tem
                 candidates.append((run_id, row, run_dir, verdict))
         cwds = _workspace_cwds(db_rows.values())
 
+    active_copies = {row["session_key"] or row["run_id"]
+                     for row in runs_store.list_runs(states=runs_store.LIVE_STATES)}
+    workspace_gc = workcopy.collect_expired(cutoff, active=active_copies, dry_run=dry_run)
+    out["workspaces"] = workspace_gc
+    out["errors"] += len(workspace_gc["errors"])
     _gc_events(norm_root, cutoff, out, dry_run)
     candidates.sort(key=lambda item: item[3]["ageEpoch"])
 

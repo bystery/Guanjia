@@ -97,6 +97,10 @@ class RunOutcome:
             or execution == dispatch_contract.COMPLETED and artifact == "skipped"
             and chain.get("accepted", receipt.get("accepted")) is not False
         )
+        workspace = chain.get("workspace") or {}
+        if workspace.get("state") == "conflict":
+            facts["integration"] = {"status": "failed", "detail": chain["error"]}
+            return cls("failed", execution, False, facts)
         if accepted:
             state = "completed"
         elif execution == dispatch_contract.COMPLETED:

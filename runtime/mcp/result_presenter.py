@@ -45,6 +45,7 @@ _FAILURE_ACTIONS = {
     "E_SESSION_SETUP_TIMEOUT": ("执行者会话建立超时（未开始执行）", "稍后重试；并发大量派工时请降低并发或分批派工"),
     "E_BROWSER_BLOCKED": ("页面阻挡：未登录/弹窗/验证/页面未就绪", "在该浏览器登录对应站点或处理弹窗后重试"),
     "E_ACCEPTANCE_FAILED": ("执行已完成，验收未通过", "核对验收错误与现有产物，修正未通过的检查项"),
+    "E_WORKCOPY_CONFLICT": ("代码集成遇到冲突", "查看 workspace 下的双方补丁和 conflictDiffFile，核对后继续处理"),
     "E_SITE_FAILED": ("站点明确报告本轮失败（终态，不会继续执行）", "重试一次；若持续失败请查看 run 目录日志或改用其他执行者"),
     "E_DELIVERY_UNCERTAIN": ("已确认发送，但结果未被本地观察证实（远端未取消）", "继续查询同一 runId 只读补证；不要重新派工"),
     "E_EVIDENCE_INTEGRITY": ("回复证据校验失败（内容与回执不符）", "重试一次；若持续出现请反馈 run 目录日志"),
@@ -231,6 +232,8 @@ def result_for_run(
             owner_mismatch,
         )
         out.update(facts=view["facts"], configCompliant=view["configCompliant"])
+        if completion.get("workspace"):
+            out["workspace"] = completion["workspace"]
         reply = view["reply"]
         out["reply"] = reply
         if reply:
@@ -332,7 +335,7 @@ def slim_result(payload: dict) -> dict:
             out["deliveryUncertain"] = True
             if payload.get("headline"):
                 out["headline"] = payload["headline"]
-        for key in ("warnings", "replyHtmlFile"):
+        for key in ("warnings", "replyHtmlFile", "workspace"):
             if payload.get(key):
                 out[key] = payload[key]
         if payload.get("childrenSummary"):
@@ -351,7 +354,7 @@ def slim_result(payload: dict) -> dict:
             out["acceptance"] = {"errors": acceptance["errors"]}
             if acceptance.get("diagnosticsFile"):
                 out["acceptance"]["diagnosticsFile"] = acceptance["diagnosticsFile"]
-        for key in ("reply", "replyFile", "artifacts", "failureContext"):
+        for key in ("reply", "replyFile", "artifacts", "failureContext", "workspace"):
             if payload.get(key):
                 out[key] = payload[key]
         if payload.get("reason"):

@@ -39,6 +39,10 @@ def render_dispatch_prompt(order: dict) -> str | None:
     lines = []
     if cwd := order.get("cwd"):
         lines.append(f"工作目录：{cwd}")
+    if order.get("readOnly") is True:
+        lines.append("这是只读任务，请勿修改文件。")
+    if original := order.get("originalCwd"):
+        lines.append(f"原项目目录 {original} 仅用于定位。原目录中的路径请换算至上述副本，勿修改原项目、提交至其分支或推送。")
     if rules := order.get("projectInstructionsFile"):
         lines.append(f"读取并遵守项目规则：{rules}")
     if context := order.get("projectContext"):

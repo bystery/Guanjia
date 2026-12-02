@@ -159,6 +159,9 @@ def claim(run_id: str, pid: int, create_time: int | None) -> bool:
 
 def update_order(order: dict) -> None:
     with db.transaction() as conn:
+        if order.get("originalCwd"):
+            stored = order_of(get(order["runId"], conn=conn))
+            order = {**stored, "backend": order["backend"], "account": order["account"]}
         changed = conn.execute(
             """UPDATE runs SET order_json=?, backend=?, account=?, updated_at=?
                WHERE run_id=? AND finished_at IS NULL""",

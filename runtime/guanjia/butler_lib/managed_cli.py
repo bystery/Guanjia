@@ -84,11 +84,15 @@ def reserve(conn, root: Path, order: dict, previous: dict | None = None) -> None
         return
     if current is None or current["last_run_id"] != previous["runId"]:
         raise ValueError("E_MANAGED_RUN_NOT_LATEST")
-    receipt, _ = resumable_turn(root, previous, conn=conn)
+    receipt, confirmed_run_id = resumable_turn(root, previous, conn=conn)
+    confirmed = runs_store.result_of(runs_store.get(confirmed_run_id, conn=conn))
+    previous_cwd = confirmed.get("executionCwd") or previous["cwd"]
+    if not same_path(previous["cwd"], order["cwd"]):
+        raise ValueError("E_MANAGED_SCOPE_MISMATCH")
     backend = order.get("pinnedBackend") or order.get("backend")
     account = receipt.get("account")
     if (receipt.get("backend") != backend or not account
-            or not same_path(receipt.get("projectPath"), order["cwd"])
+            or not same_path(receipt.get("projectPath"), previous_cwd)
             or previous.get("managedAccount") not in (None, account)):
         raise ValueError("E_MANAGED_IDENTITY_UNVERIFIED")
     order.update(nativeSessionId=receipt["native_session_id"], managedPreviousRunId=previous["runId"],
@@ -117,7 +121,7 @@ def acknowledge_run(run_id: str) -> None:
         )
 
 
-def pending_for_project(conn, root: Path, cwd: Path, owner: str | None) -> list:
+def pending_for_project(conn, root: Path, cwd: Path, owner: str) -> list:
     """Fetch unacknowledged managed results for the first-prompt hook."""
     rows = conn.execute(
         """SELECT r.*, e.event_id, e.kind, e.payload_json
@@ -127,9 +131,9 @@ def pending_for_project(conn, root: Path, cwd: Path, owner: str | None) -> list:
                ORDER BY event_id DESC LIMIT 1
            )
            WHERE r.run_root=? AND r.cwd=? AND r.session_key IS NOT NULL
-             AND (? IS NULL OR r.owner_session_id=?) AND e.acked_at IS NULL
+             AND r.owner_session_id=? AND e.acked_at IS NULL
            ORDER BY r.created_at DESC LIMIT 20""",
-        (str(root), str(cwd), owner, owner),
+        (str(root), str(cwd), owner),
     ).fetchall()
     return [{
         "runId": row["run_id"],

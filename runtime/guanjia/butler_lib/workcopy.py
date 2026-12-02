@@ -1,285 +1,351 @@
-# -*- coding: utf-8 -*-
-"""Lazy workcopy isolation (git worktree + copytree fallback) for workflow tasks."""
+"""Isolated task workspaces and serialized delivery for dispatch and workflow."""
 from __future__ import annotations
 
 import fnmatch
 import os
 import shutil
 import subprocess
-import time
 import uuid
 from pathlib import Path
 
-from .backends import get_backend
 from .fs_safety import is_link_or_junction, rmtree_force
-from .orders import backend_name
-from .path_security import realpath, scoped_file, within
+from .parent_chain import RUN_ID_RE
+from .path_security import scoped_file
+from .runtime_config import data_dir
+from .storage import site_lock
 
 _COPY_IGNORE_DIRS = {
-    ".git", "__pycache__", ".pytest_cache", ".mypy_cache",
-    "node_modules", ".venv", "venv", ".tox", ".idea", "workcopies", "runs",
-    "dist", "build", "out", "target", ".next", ".nuxt", ".cache",
-    "coverage", ".turbo",
+    ".git", "__pycache__", ".pytest_cache", ".mypy_cache", "node_modules",
+    ".venv", "venv", ".tox", ".idea", "workcopies", "runs", "dist", "build",
+    "out", "target", ".next", ".nuxt", ".cache", "coverage", ".turbo",
 }
-_SHARED_RUNTIME_DIRS = ("node", "python")
 _SENSITIVE_COPY_FILES = (".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "id_rsa*")
 
 
-def isolation_groups(plan: dict) -> dict:
-    workers = plan.get("maxParallel", 1)
-    if isinstance(workers, int) and not isinstance(workers, bool) and workers <= 1:
-        return {}
-    groups: dict[str, list] = {}
-    for t in plan.get("tasks") or []:
-        route = t.get("backend") or t.get("pinnedBackend")
-        if route:
-            backend = backend_name(route)
-            if backend is None:
-                raise ValueError(f"E_UNKNOWN_BACKEND: task[{t.get('id')}]: {route!r}")
-            if get_backend(backend).reply_only:
-                continue
-        cwd = t.get("cwd") or plan.get("cwd")
-        if not cwd:
-            continue
-        groups.setdefault(str(Path(cwd).resolve()), []).append(t)
-    return {src: ts for src, ts in groups.items() if len(ts) >= 2 and Path(src).is_dir()}
-
-
-def isolation_map(plan: dict) -> dict[str, str]:
-    return {str(t.get("id")): src for src, ts in isolation_groups(plan).items() for t in ts}
+def wc_ignore(directory, names) -> set:
+    return {name for name in names if name in _COPY_IGNORE_DIRS
+            or name.startswith(".butler-workflow")
+            or any(fnmatch.fnmatch(name.lower(), pattern) for pattern in _SENSITIVE_COPY_FILES)
+            or is_link_or_junction(Path(directory) / name)}
 
 
 def workflow_parallelism(plan: dict) -> int:
     workers = plan.get("maxParallel", 1)
-    if type(workers) is not int or workers < 1:
-        raise ValueError("maxParallel 必须是 ≥1 的整数")
-    if workers == 1:
-        return workers
-    isolated = {t.get("id") for ts in isolation_groups(plan).values() for t in ts}
-    stages: dict = {}
+    if type(workers) is not int or not 1 <= workers <= 16:
+        raise ValueError("maxParallel 必须是 1–16 的整数")
     for task in plan["tasks"]:
-        raw_cwd = task.get("cwd") or plan.get("cwd")
-        if not isinstance(raw_cwd, str) or not Path(raw_cwd).is_absolute():
-            raise ValueError("并行任务需要独立的绝对工作目录")
-        cwd = Path(raw_cwd).resolve()
-        if any(not within(scoped_file(path, cwd), [cwd]) for path in (task.get("allowedPaths") or ())):
-            raise ValueError("并行任务的允许路径必须留在各自的工作目录内")
-        if task.get("id") in isolated:
-            cwd = cwd / "workcopies" / str(task.get("id"))
-        peers = stages.setdefault(task.get("stage", 1), [])
-        if any(cwd.is_relative_to(peer) or peer.is_relative_to(cwd) for peer in peers):
-            raise ValueError("同阶段并行任务的工作目录不能重叠")
-        peers.append(cwd)
+        if type(task.get("readOnly", False)) is not bool:
+            raise ValueError(f"E_BAD_READ_ONLY: task[{task['id']}].readOnly 必须为布尔值")
+        cwd = task.get("cwd") or plan.get("cwd")
+        if workers > 1 and (not cwd or not Path(cwd).is_absolute()):
+            raise ValueError("并行任务需要绝对工作目录")
     return workers
 
 
-def workflow_dependency_warnings(plan: dict) -> list[str]:
-    workers = plan.get("maxParallel", 1)
-    if type(workers) is not int or workers <= 1:
-        return []
-    groups = isolation_groups(plan)
-    if not groups or not any(t.get("deps") for t in plan.get("tasks") or []):
-        return []
-    involved = "；".join(
-        f"{src}（任务 {', '.join(str(t.get('id')) for t in ts)}）"
-        for src, ts in sorted(groups.items())
-    )
+def _git(cwd: Path, *args, check=True, input=None, index=None) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX",
+                 "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
+        env.pop(name, None)
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    command = ["git", "--no-optional-locks", "-C", str(cwd), "-c", f"core.hooksPath={os.devnull}",
+               "-c", "user.name=Guanjia", "-c", "user.email=guanjia@localhost",
+               "-c", "commit.gpgSign=false", "-c", "gc.auto=0", *map(str, args)]
+    result = subprocess.run(command, input=input, capture_output=True, timeout=300,
+                            env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if check and result.returncode:
+        raise RuntimeError(f"E_WORKCOPY_GIT: {command!r}\n"
+                           f"{result.stdout.decode('utf-8', 'replace')}\n"
+                           f"{result.stderr.decode('utf-8', 'replace')}")
+    return result
+
+
+def _git_text(cwd, *args) -> str:
+    return _git(cwd, *args).stdout.decode("utf-8").strip()
+
+
+def _git_paths(cwd, *args) -> list[str]:
+    return [p for p in _git(cwd, *args, "-z").stdout.decode("utf-8").split("\0") if p]
+
+
+def _remove_worktree(repository: Path, path: Path, *options: str) -> None:
+    if is_link_or_junction(path):
+        raise ValueError(f"E_WORKCOPY_UNSAFE_REMOVE: {path}")
+    if path.exists() or f"worktree {path.as_posix()}" in _git_paths(
+        repository, *options, "worktree", "list", "--porcelain"
+    ):
+        _git(repository, *options, "worktree", "remove", "--force", path)
+    _git(repository, *options, "worktree", "prune")
+
+
+def _workcopies() -> Path:
+    return data_dir().resolve() / "workcopies"
+
+
+def _git_root(cwd: Path) -> Path | None:
+    result = _git(cwd, "rev-parse", "--show-toplevel", check=False)
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", "replace")
+        if "not a git repository" not in detail:
+            raise RuntimeError(f"E_WORKCOPY_GIT_ROOT: {cwd}: {detail.strip()}")
+        return None
+    return Path(result.stdout.decode("utf-8").rstrip("\r\n")).resolve()
+
+
+def _project_write_lock(root: Path):
+    key = uuid.uuid5(uuid.NAMESPACE_URL, os.path.normcase(str(root))).hex
+    return site_lock(data_dir().resolve() / "locks" / f"project-write-{key}.lock", poll_s=0.01)
+
+
+def _copy_ignore(source: Path, directory, names) -> set:
+    excluded = wc_ignore(directory, names)
+    if Path(directory).relative_to(source).parts == ("runtime",):
+        excluded.update({"node", "python"}.intersection(names))
+    return excluded
+
+
+def _copytree(source: Path, dest: Path) -> None:
+    shutil.copytree(source, dest, ignore=lambda directory, names: _copy_ignore(source, directory, names))
+
+
+def _path_list(values, map_path):
     return [
-        f"maxParallel={workers} 且多任务共享同一目录（{involved}）且有 deps 依赖边：并行+共享目录"
-        "会做 workcopy 隔离，下游只继承最近验证的同目录上游副本。需汇总多份上游产物时，请安排串行"
-        "（maxParallel=1）或在独立目录间显式交接文件。"
+        ({**item, "path": map_path(item["path"])} if item.get("path") else item)
+        if isinstance(item, dict) else map_path(item)
+        for item in values
     ]
 
 
-def wc_ignore(_dir, names) -> set:
-    out = {
-        n
-        for n in names
-        if n in _COPY_IGNORE_DIRS or n.startswith(".butler-workflow") or n == "workcopies"
-    }
-    isjunction = getattr(os.path, "isjunction", None)
-    for n in names:
-        if n in out:
-            continue
-        if any(fnmatch.fnmatch(n.lower(), pat) for pat in _SENSITIVE_COPY_FILES):
-            out.add(n)
-            continue
-        try:
-            p = Path(_dir) / n
-            if p.is_symlink() or (isjunction and isjunction(p)):
-                out.add(n)
-        except OSError:
-            out.add(n)
-    return out
+def _map_order(order: dict, source: Path, task_root: Path, project_root: Path) -> dict:
+    cwd = task_root / source.relative_to(project_root)
 
-
-def _git_run(cwd: Path, *args, binary: bool = False):
-    return subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=not binary,
-        timeout=300,
-        encoding=None if binary else "utf-8",
-        errors=None if binary else "replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-
-
-def _git_paths(cwd: Path, *args) -> list[str]:
-    result = _git_run(cwd, *args, "-z")
-    if result.returncode != 0:
-        raise ValueError((result.stderr or "git 查询失败").strip()[:300])
-    return [item for item in (result.stdout or "").split("\0") if item]
-
-
-def _worktree_eligible(seed: Path) -> bool:
-    try:
-        result = _git_run(seed, "rev-parse", "--show-toplevel")
-    except (OSError, ValueError):
-        return False
-    if result.returncode != 0:
-        return False
-    try:
-        if Path(result.stdout.strip()).resolve() != seed.resolve():
-            return False
-        head = _git_run(seed, "rev-parse", "--verify", "--quiet", "HEAD")
-        return head.returncode == 0
-    except OSError:
-        return False
-
-
-def _copy_filtered(seed: Path, dest: Path, rel: str) -> None:
-    parts = Path(rel).parts
-    if any(part in _COPY_IGNORE_DIRS or part.startswith(".butler-workflow") for part in parts):
-        return
-    if len(parts) >= 2 and parts[0] == "runtime" and parts[1] in _SHARED_RUNTIME_DIRS:
-        return
-    if any(fnmatch.fnmatch(Path(rel).name.lower(), pat) for pat in _SENSITIVE_COPY_FILES):
-        return
-    src, dst = seed / rel, dest / rel
-    try:
-        if src.is_file() and not src.is_symlink():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-        elif not src.exists() and dst.exists() and not dst.is_dir():
-            dst.unlink()
-    except OSError as exc:
-        raise ValueError(f"E_WORKCOPY_SYNC_FAILED: {rel} ({exc})") from exc
-
-
-def _git_worktree_create(seed: Path, dest: Path) -> bool:
-    if not _worktree_eligible(seed):
-        return False
-    result = _git_run(seed, "worktree", "add", "--detach", str(dest), "HEAD")
-    result.check_returncode()
-    try:
-        dirty = _git_paths(seed, "diff", "HEAD", "--name-only")
-        untracked = _git_paths(seed, "ls-files", "--others", "--exclude-standard")
-        for rel in [*dirty, *untracked]:
-            _copy_filtered(seed, dest, rel)
-    except (OSError, ValueError):
-        _git_run(seed, "worktree", "remove", "--force", str(dest)).check_returncode()
-        raise
-    return True
-
-
-def _dep_ids_transitive(task_id: str, tasks_by_id: dict) -> list[str]:
-    seen: list[str] = []
-    stack = list((tasks_by_id.get(task_id) or {}).get("deps") or [])
-    while stack:
-        dep = str(stack.pop())
-        if dep in seen or dep not in tasks_by_id:
-            continue
-        seen.append(dep)
-        stack.extend((tasks_by_id.get(dep) or {}).get("deps") or [])
-    return seen
-
-
-def _copy_order_paths(task: dict, source: Path, dest: Path) -> dict:
     def mapped(raw: str) -> str:
-        resolved = realpath(scoped_file(raw, source))
-        if resolved is None or not Path(resolved).is_relative_to(source):
-            raise ValueError(f"E_PATH_ESCAPES: task[{task['id']}] 工作副本路径越界: {raw!r}")
-        target = dest / Path(resolved).relative_to(source)
-        target_resolved = realpath(target)
-        if target_resolved is None or not Path(target_resolved).is_relative_to(dest):
-            raise ValueError(f"E_PATH_ESCAPES: task[{task['id']}] 工作副本目标越界: {target}")
-        return str(target)
+        path = scoped_file(raw, source).resolve()
+        if path.is_relative_to(project_root):
+            target = task_root / path.relative_to(project_root)
+            if not target.resolve().is_relative_to(task_root):
+                raise ValueError(f"E_PATH_ESCAPES: {raw!r} -> {target}")
+            return str(target)
+        if project_root.is_relative_to(path):
+            raise ValueError(f"E_WORKCOPY_ALLOWED_ANCESTOR: {path} includes the original workspace")
+        return str(path)
 
-    def entry(item):
-        if isinstance(item, dict):
-            return {**item, "path": mapped(item["path"])} if item.get("path") else item
-        return mapped(str(item))
-
-    fields = {}
-    for key in ("allowedPaths", "expectedArtifacts", "outputs", "artifacts"):
-        if task.get(key) is not None:
-            fields[key] = [entry(item) for item in task[key]]
-    if task.get("acceptance") is not None:
-        fields["acceptance"] = [entry(item) for item in task["acceptance"]]
-    return fields
+    local = {**order, "cwd": str(cwd), "originalCwd": str(source)}
+    for key in ("allowedPaths", "expectedArtifacts", "artifacts", "acceptance"):
+        if key in order:
+            local[key] = _path_list(order[key], mapped)
+    if not cwd.is_dir():
+        raise ValueError(f"E_WORKCOPY_CWD_MISSING: {cwd}")
+    return local
 
 
-def ensure_work_copy(task: dict, ctx: dict, iso_map: dict, plan: dict, ledger: dict) -> None:
-    tid = str(task.get("id") or "")
-    src_key = iso_map.get(tid)
-    if not src_key:
-        return
-    wc_root = Path(ctx.get("state_dir") or ".") / "workcopies"
-    dest = wc_root.resolve() / tid
-    if (is_link_or_junction(wc_root) or dest.parent != wc_root.resolve()
-            or dest.resolve() != dest or is_link_or_junction(dest)):
-        raise ValueError(f"E_BAD_PLAN: 副本路径越界 taskId={tid!r}")
-    source = seed = Path(src_key)
-    remapped = _copy_order_paths(task, source, dest)
-    if not dest.exists():
-        tasks_by_id = {str(t.get("id")): t for t in plan.get("tasks") or []}
-        verified = ctx["verified_tasks"]
-        with ledger["lock"]:
-            completed_at = dict(ledger["completed_at"])
-        best: Path | None = None
-        best_key = None
-        for dep in _dep_ids_transitive(tid, tasks_by_id):
-            if iso_map.get(dep) != src_key or dep not in verified:
+def uses_workspace(order: dict) -> bool:
+    from .backends import get_backend
+    from .dispatch_queue import DIRECT_WEB_BACKENDS
+
+    backend = order.get("backend") or order.get("pinnedBackend")
+    return (not order.get("readOnly", False) and backend not in DIRECT_WEB_BACKENDS
+            and (not backend or not get_backend(backend).reply_only))
+
+
+def _workcopy_id(order: dict) -> str:
+    # Native CLI continuation resolves conversations by project path.
+    return order.get("managedSessionId") or order["runId"]
+
+
+def _remove(directory: Path, repository: Path | None = None) -> None:
+    task = directory / "task"
+    if directory.parent != _workcopies() or any(
+        is_link_or_junction(path) for path in (directory.parent, directory, task, task / ".git")
+    ):
+        raise ValueError(f"E_WORKCOPY_UNSAFE_REMOVE: {directory}")
+    if (task / ".git").is_file() and not (directory / "objects.git").is_dir():
+        common = _git_text(task, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        _remove_worktree(directory, task, f"--git-dir={common}")
+    elif repository is not None:
+        _remove_worktree(repository, task)
+    if directory.is_dir():
+        rmtree_force(directory)
+
+
+_GIT_PATHS = (".", ":(exclude,glob)**/.butler-workflow*", ":(exclude,glob)**/.butler-workflow*/**")
+
+
+class Workspace:
+    """A temporary checkout and its baseline, owned by a single execution."""
+
+    def __init__(self, order: dict):
+        self.order = order
+        self.source = Path(order["cwd"]).resolve(strict=True)
+        self.git_root = _git_root(self.source)
+        self.project_root = self.git_root or self.source
+        task_id = _workcopy_id(order)
+        if not RUN_ID_RE.fullmatch(task_id):
+            raise ValueError(f"E_WORKCOPY_RUN_ID: {task_id!r}")
+        self.directory = _workcopies() / task_id
+        self.task = self.directory / "task"
+        self.baseline = self.directory / "baseline"
+        if any(is_link_or_junction(p) for p in (self.directory.parent, self.directory, self.task)):
+            raise ValueError(f"E_WORKCOPY_PATH_LINK: {self.directory}")
+        if self.directory.is_relative_to(self.project_root):
+            raise ValueError(f"E_WORKCOPY_DATA_INSIDE_PROJECT: {self.directory}")
+
+    def _options(self, cwd: Path) -> tuple[str, ...]:
+        if self.git_root is not None:
+            return ()
+        return (f"--git-dir={self.directory / 'objects.git'}", f"--work-tree={cwd}",
+                "-c", "core.autocrlf=false")
+
+    def _tree(self, cwd: Path, index: Path, seed: str | None = None) -> str:
+        options = self._options(cwd)
+        _git(cwd, *options, "read-tree", seed or "--empty", index=index)
+        if self.git_root is not None:
+            entries = _git(cwd, "ls-files", "--stage", "-z").stdout
+            if entries:
+                _git(cwd, "update-index", "-z", "--index-info", input=entries, index=index)
+            _git(cwd, "add", "-A", "--", *_GIT_PATHS, index=index)
+        else:
+            paths = []
+            for directory, dirs, files in os.walk(cwd):
+                excluded = _copy_ignore(cwd, directory, [*dirs, *files])
+                dirs[:] = [name for name in dirs if name not in excluded]
+                paths.extend(os.fsencode((Path(directory) / name).relative_to(cwd).as_posix())
+                             for name in files if name not in excluded)
+            if paths:
+                _git(cwd, *options, "--literal-pathspecs", "add", "-f",
+                     "--pathspec-from-file=-", "--pathspec-file-nul",
+                     input=b"\0".join(paths) + b"\0", index=index)
+        return _git(cwd, *options, "write-tree", index=index).stdout.decode("ascii").strip()
+
+    def prepare(self) -> tuple[dict, str]:
+        self.directory.mkdir(parents=True)
+        try:
+            if self.git_root is not None:
+                head = _git(self.git_root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+                if head.returncode not in (0, 1):
+                    raise RuntimeError(f"E_WORKCOPY_GIT_HEAD: {head.stderr!r}")
+                parent = head.stdout.decode("ascii").strip() or None
+                base = self._tree(self.git_root, self.directory / "base.index", parent)
+                parents = ("-p", parent) if parent else ()
+                commit = _git_text(self.git_root, "commit-tree", base, *parents,
+                                   "-m", f"Guanjia baseline {self.order['runId']}")
+                _git(self.git_root, "-c", "core.sparseCheckout=false",
+                     "worktree", "add", "--detach", self.task, commit)
+            else:
+                _git(self.directory, "init", "--quiet", "--bare", self.directory / "objects.git")
+                _copytree(self.source, self.task)
+                base = self._tree(self.task, self.directory / "base.index")
+            self.baseline.write_text(base, encoding="ascii")
+            return _map_order(self.order, self.source, self.task, self.project_root), base
+        except BaseException:
+            self.release()
+            raise
+
+    def _diff(self, before: str, after: str, *flags: str) -> subprocess.CompletedProcess:
+        return _git(self.task, *self._options(self.task), "diff", "--no-ext-diff",
+                    "--no-textconv", *flags, before, after)
+
+    def _merge(self, base: str, task: str, run_dir: Path) -> dict:
+        index = self.directory / "merge.index"
+        project = self.project_root
+        options = self._options(project)
+        with _project_write_lock(project):
+            current = self._tree(project, index, base if self.git_root else None)
+            merge = _git(project, *options, "merge-tree", "--write-tree", "--name-only",
+                         "--no-messages", "-z", "--merge-base", base, current, task, check=False)
+            oid, _, conflict_paths = merge.stdout.partition(b"\0")
+            if merge.returncode not in (0, 1) or not oid:
+                raise RuntimeError(f"E_WORKCOPY_MERGE: {merge.stdout!r}\n{merge.stderr!r}")
+            merged = oid.decode("ascii")
+            if merge.returncode == 0:
+                patch = self._diff(current, merged, "--binary", "--full-index").stdout
+                if not patch:
+                    return {"state": "unchanged"}
+                apply = _git(project, *options, "apply", "--index", "--binary", "--whitespace=nowarn",
+                             "-", input=patch, index=index, check=False)
+                if not apply.returncode:
+                    return {"state": "merged"}
+                diagnostic = apply.stderr or apply.stdout
+                conflicts = self._changed_files(current, merged)
+            else:
+                conflicts = _decode_paths(conflict_paths)
+                diagnostic = b"Conflicting paths:\n" + b"\n".join(os.fsencode(path) for path in conflicts)
+        ours = run_dir / "integration-side.diff"
+        ours.write_bytes(self._diff(base, current, "--binary", "--full-index").stdout)
+        conflict = run_dir / "conflict.diff"
+        conflict.write_bytes(diagnostic + b"\n" + self._diff(current, merged, "--binary", "--full-index").stdout)
+        return {"state": "conflict", "conflictFiles": conflicts,
+                "integrationSideDiffFile": str(ours), "conflictDiffFile": str(conflict)}
+
+    def _changed_files(self, before: str, after: str) -> list[str]:
+        return _decode_paths(self._diff(before, after, "--name-only", "-z").stdout)
+
+    def settle(self, base: str, run_dir: Path, *, accepted: bool) -> dict:
+        task = self._tree(self.task, self.directory / "task.index", base if self.git_root else None)
+        patch = run_dir / "task.diff"
+        patch.write_bytes(self._diff(base, task, "--binary", "--full-index").stdout)
+        delivery = {
+            "path": str(self.source),
+            "taskDiffFile": str(patch),
+            "taskSummary": self._diff(base, task, "--stat").stdout.decode("utf-8").rstrip("\n"),
+            "changedFiles": self._changed_files(base, task),
+        }
+        if not accepted:
+            return {**delivery, "state": "rejected"}
+        state = self._merge(base, task, run_dir) if task != base else {"state": "unchanged"}
+        return {**delivery, **state}
+
+    def snapshot_artifacts(self, chain: dict, run_dir: Path) -> None:
+        for item in (chain.get("acceptance") or {}).get("artifacts", []):
+            path = Path(item["path"]).resolve()
+            if not path.is_relative_to(self.task):
                 continue
-            cand = wc_root / dep
-            if not cand.is_dir():
-                continue
-            stamp = completed_at.get(dep)
-            if stamp is None:
-                stamp = time.mktime(time.strptime(verified[dep][0], "%Y-%m-%dT%H:%M:%S"))
-            key = (stamp, dep)
-            if best_key is None or key > best_key:
-                best, best_key = cand, key
-        if best is not None:
-            seed = best
-        wc_root.mkdir(parents=True, exist_ok=True)
-        mode = "git_worktree" if _git_worktree_create(seed, dest) else "copytree"
-        if mode == "copytree":
-            def _ignore(dirpath, names, _root=Path(seed)):
-                ignored = wc_ignore(dirpath, names)
-                try:
-                    rel = Path(dirpath).resolve().relative_to(_root.resolve())
-                except (OSError, ValueError):
-                    return ignored
-                if rel.parts == ("runtime",):
-                    ignored.update(n for n in names if n in _SHARED_RUNTIME_DIRS)
-                return ignored
+            target = run_dir / "artifacts" / path.relative_to(self.task)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+            item["path"] = str(target)
 
-            staging = wc_root / f".{tid}.{uuid.uuid4().hex}.tmp"
-            try:
-                shutil.copytree(seed, staging, ignore=_ignore)
-                staging.rename(dest)
-            finally:
-                if staging.is_dir():
-                    rmtree_force(staging)
-    else:
-        mode = "reused"
-    for key, entries in remapped.items():
-        for item in entries:
-            target = item.get("path") if isinstance(item, dict) else item
-            if target and not within(target, [dest]):
-                raise ValueError(f"E_PATH_ESCAPES: task[{tid}] 工作副本目标越界: {key}: {target}")
-    task.update(remapped, cwd=str(dest))
-    with ledger["lock"]:
-        ledger.setdefault("created", []).append({"task": tid, "path": str(dest), "seed": str(seed), "mode": mode})
+    def release(self) -> None:
+        _remove(self.directory, self.git_root)
+
+
+def _decode_paths(data: bytes) -> list[str]:
+    return [os.fsdecode(path) for path in data.split(b"\0") if path]
+
+
+def abandon(order: dict, run_dir: Path) -> dict | None:
+    task_id = _workcopy_id(order)
+    # Durable run settlement also handles rows that could not create a workcopy.
+    if not RUN_ID_RE.fullmatch(task_id):
+        return None
+    directory = _workcopies() / task_id
+    if not directory.exists():
+        return None
+    if not (directory / "baseline").is_file() or not Path(order["cwd"]).is_dir():
+        _remove(directory)
+        return None
+    workspace = Workspace(order)
+    try:
+        return workspace.settle(workspace.baseline.read_text(encoding="ascii"), run_dir, accepted=False)
+    finally:
+        workspace.release()
+
+
+def collect_expired(cutoff: float, *, active: set[str], dry_run: bool) -> dict:
+    report = {"removed": 0, "errors": []}
+    root = _workcopies()
+    if not root.is_dir():
+        return report
+    for directory in sorted(root.glob("w-butler-*")):
+        try:
+            if not RUN_ID_RE.fullmatch(directory.name) or directory.name in active:
+                continue
+            if directory.stat().st_mtime >= cutoff:
+                continue
+            if not dry_run:
+                _remove(directory)
+            report["removed"] += 1
+        except (OSError, ValueError, RuntimeError) as exc:
+            report["errors"].append({"path": str(directory), "error": str(exc)})
+    return report
