@@ -9,17 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import db, fs_safety, process_usage, runs_store
+from .backends import REGISTRY, credential_filenames
 from .storage import now_iso
 
 RETRY_KEY = "gc.session_retry"
 RETRY_SCHEMA = "butler-session-gc-retry/1"
 EXAMPLES_LIMIT = 10
-
-# native-accounts uses product IDs directly.
-NATIVE_ACCOUNT_BACKENDS = frozenset({
-    "antigravity", "zcode", "qoder", "qoder_cn", "qoderwork_cn",
-    "codex", "workbuddy", "workbuddy_ai",
-})
 
 AGY_CLI = Path(".gemini") / "antigravity-cli"
 # 文件存储 marker 是 Antigravity 登录态的一部分（存在才免 keyring），不可当缓存删。
@@ -47,12 +42,7 @@ _rmtree_force = fs_safety.rmtree_force
 def _iter_files(directory: Path) -> list:
     if not directory.is_dir() or _is_link(directory):
         return []
-    try:
-        return sorted(
-            path for path, meta in fs_safety.tree_entries(directory) if stat.S_ISREG(meta.st_mode)
-        )
-    except OSError:
-        return []
+    return sorted(path for path, meta in fs_safety.tree_entries(directory) if stat.S_ISREG(meta.st_mode))
 
 
 class _Context:
@@ -315,7 +305,8 @@ def _scan_references(runs_root: Path, data_dir: Path) -> _References:
         receipt = runs_store.decode(row["receipt_json"])
         meta = runs_store.decode(row["result_meta_json"])
         backend = row["backend"] or order.get("backend") or receipt.get("backend")
-        directory = backend if backend in NATIVE_ACCOUNT_BACKENDS else None
+        adapter = REGISTRY.get(backend)
+        directory = backend if adapter and adapter.profile_spec else None
         for sid in (
             row["native_session_id"],
             receipt.get("native_session_id"),
@@ -366,8 +357,7 @@ def _profile_dirs(ctx: _Context, backend_dir: str) -> list:
     return [child for child in children if child.is_dir() and not _is_link(child)]
 
 
-def _scan_antigravity(ctx: _Context) -> None:
-    backend = "antigravity"
+def _scan_antigravity(ctx: _Context, backend: str) -> None:
     for profile in _profile_dirs(ctx, backend):
         cli = profile / AGY_CLI
         if not cli.is_dir() or _is_link(cli):
@@ -429,8 +419,7 @@ def _scan_antigravity(ctx: _Context) -> None:
     ctx.note("antigravity: 保留 oauth token、.gemini/config、installation_id、builtin、updater")
 
 
-def _scan_zcode(ctx: _Context) -> None:
-    backend = "zcode"
+def _scan_zcode(ctx: _Context, backend: str) -> None:
     for profile in _profile_dirs(ctx, backend):
         db_dir = profile / ".zcode" / "cli" / "db"
         for path in _iter_files(db_dir):
@@ -442,43 +431,17 @@ def _scan_zcode(ctx: _Context) -> None:
     ctx.note("zcode: 保留 .zcode/v2 的凭据/配置/secret/telemetry")
 
 
-def _scan_qoder(ctx: _Context) -> None:
-    for backend in ("qoder_cn", "qoderwork_cn"):
-        for profile in _profile_dirs(ctx, backend):
-            for path in _iter_files(profile):
-                ctx.consider(_Candidate(path, backend, "shared-snapshot",
-                                        _newest_mtime(path), None, str(profile)),
-                             "shared credential snapshot")
-    ctx.note("qoder_cn/qoderwork_cn: 共享快照只保留 auth/Local State/lock，"
-             ".bin 为厂商运行时，均不删除；run/managed home 的会话随 run 由现有 GC 回收")
-
-
 def _scan_logs_and_cache(ctx: _Context, backend: str, folders) -> None:
     """只回收可再生的 logs/cache；会话、凭据与产品配置一律保留。"""
     for profile in _profile_dirs(ctx, backend):
         busy = ctx.profile_busy(profile, backend)
         profile_key = str(profile)
+        credentials = credential_filenames()
         for folder, kind in folders:
             for path in _iter_files(profile / folder):
                 ctx.consider(_Candidate(path, backend, kind, _newest_mtime(path),
                                         None, profile_key),
-                             "profile in use" if busy else None)
-
-
-def _scan_qoder_cli(ctx: _Context) -> None:
-    _scan_logs_and_cache(ctx, "qoder", (("logs", "log"), (".cache", "cache")))
-    ctx.note("qoder: 会话/项目/凭据目录无经核验的离线清理路径，保留；只回收 logs/.cache")
-
-
-def _scan_codex(ctx: _Context) -> None:
-    _scan_logs_and_cache(ctx, "codex", (("logs", "log"), ("cache", "cache")))
-    ctx.note("codex: auth.json/sessions/*.sqlite 为凭据与会话权威，保留；只回收 logs/cache")
-
-
-_CREDENTIAL_NAMES = frozenset({
-    ".credential-secret", "credential-secret", "credentials.json", "credential.json",
-    "auth.json", "auth.v1.dat", "auth-v2.dat", "product.json", "local state",
-})
+                             "profile in use" if busy else "credential" if path.name.casefold() in credentials else None)
 
 
 def _plugins_dirs(store: Path) -> list[Path]:
@@ -504,13 +467,11 @@ def _plugins_dirs(store: Path) -> list[Path]:
 
 
 def _contains_credentials(root: Path) -> bool:
-    for path in _iter_files(root):
-        if path.name.casefold() in _CREDENTIAL_NAMES:
-            return True
-    return False
+    protected = credential_filenames()
+    return any(path.name.casefold() in protected for path in _iter_files(root))
 
 
-def _scan_workbuddy_plugins(ctx: _Context) -> None:
+def _scan_workbuddy_plugins(ctx: _Context, backends: tuple[str, ...]) -> None:
     managed_dir = ctx.runs_root / "managed-sessions"
     if not managed_dir.is_dir() or _is_link(managed_dir):
         return
@@ -523,7 +484,7 @@ def _scan_workbuddy_plugins(ctx: _Context) -> None:
         in_flight = sid in ctx.refs.inflight_sessions
         for plugins in _plugins_dirs(session_dir):
             home = plugins.parent
-            busy = in_flight or ctx.profile_busy(home, "workbuddy") or ctx.profile_busy(home, "workbuddy_ai")
+            busy = in_flight or any(ctx.profile_busy(home, backend) for backend in backends)
             for name in ("cache", "marketplaces"):
                 target = plugins / name
                 if not target.is_dir() or _is_link(target):
@@ -532,21 +493,17 @@ def _scan_workbuddy_plugins(ctx: _Context) -> None:
                           else "contains credentials" if _contains_credentials(target)
                           else None)
                 ctx.consider(
-                    _Candidate(target, "workbuddy", "plugin-cache", _newest_mtime(target), sid, str(home)),
+                    _Candidate(target, backends[0], "plugin-cache", _newest_mtime(target), sid, str(home)),
                     reason,
                 )
 
 
-def _scan_workbuddy(ctx: _Context) -> None:
-    for backend in ("workbuddy", "workbuddy_ai"):
-        for profile in _profile_dirs(ctx, backend):
-            for path in _iter_files(profile):
-                ctx.consider(_Candidate(path, backend, "account-profile",
-                                        _newest_mtime(path), None, str(profile)),
-                             "account credential")
-    _scan_workbuddy_plugins(ctx)
-    ctx.note("workbuddy/workbuddy_ai: 保留账号凭据；回收 managed-sessions 内过期 plugins 缓存，会话 home 随 run 回收")
-    _report_managed_sessions(ctx)
+def _scan_workbuddy(ctx: _Context, backend: str) -> None:
+    for profile in _profile_dirs(ctx, backend):
+        for path in _iter_files(profile):
+            ctx.consider(_Candidate(path, backend, "account-profile",
+                                    _newest_mtime(path), None, str(profile)),
+                         "account credential")
 
 
 def _report_managed_sessions(ctx: _Context) -> None:
@@ -587,12 +544,21 @@ def collect_session_residue(data_dir, runs_root, *, older_than_days: float = 1.0
     if not ctx.dry_run:
         ctx.load_ledger()
         ctx.retry_ledger()
-    _scan_antigravity(ctx)
-    _scan_zcode(ctx)
-    _scan_qoder(ctx)
-    _scan_qoder_cli(ctx)
-    _scan_codex(ctx)
-    _scan_workbuddy(ctx)
+    scanners = {"antigravity": _scan_antigravity, "zcode": _scan_zcode, "workbuddy": _scan_workbuddy}
+    workbuddy = []
+    for backend, adapter in REGISTRY.items():
+        spec = adapter.profile_spec
+        if spec is None:
+            continue
+        if spec.cleanup_folders:
+            _scan_logs_and_cache(ctx, backend, spec.cleanup_folders)
+        if spec.session_layout:
+            scanners[spec.session_layout](ctx, backend)
+        if spec.session_layout == "workbuddy":
+            workbuddy.append(backend)
+    if workbuddy:
+        _scan_workbuddy_plugins(ctx, tuple(workbuddy))
+        _report_managed_sessions(ctx)
     if not ctx.dry_run:
         ctx.save_ledger()
     ctx.report["retryQueued"] = len(ctx.ledger)

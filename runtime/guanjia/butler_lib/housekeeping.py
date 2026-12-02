@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from . import fs_safety, orphan_gc, session_gc
+from .backends import credential_filenames
 
 _is_link = fs_safety.is_link_or_junction
 _inside = fs_safety.is_within
@@ -29,7 +30,6 @@ _ELECTRON_CACHE_DIRS = (
 )
 
 # 凭据保护：即便同名文件恰好落在缓存目录里也绝不删除（防御性，不依赖布局假设）。
-_PROTECTED_NAMES = ("local state", "network")
 _PROTECTED_PREFIXES = ("auth",)
 _PROTECTED_SUFFIXES = (".dat",)
 
@@ -41,7 +41,7 @@ def _new_report(dry_run: bool) -> dict:
 
 def _protected(name: str) -> bool:
     lowered = name.casefold()
-    return (lowered in _PROTECTED_NAMES or lowered.startswith(_PROTECTED_PREFIXES)
+    return (lowered in credential_filenames() or lowered.startswith(_PROTECTED_PREFIXES)
             or lowered.endswith(_PROTECTED_SUFFIXES))
 
 

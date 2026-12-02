@@ -18,6 +18,7 @@ from .account_login import BrowserLogin
 from .dispatch_contract import (AccountBinding, DispatchReceipt, ExecutionProfile, NOT_SENT,
                                 derive_facts)
 from .install_paths import InstallPath, command_on_path, windows_install_candidates
+from .process_identity import end_process
 from .storage import write_json
 
 try:
@@ -141,6 +142,14 @@ class ExecutorAdapter(Protocol):
 
 
 @dataclass(frozen=True)
+class ProfileSpec:
+    process_markers: tuple[str, ...]
+    credential_names: tuple[str, ...]
+    cleanup_folders: tuple[tuple[str, str], ...] = ()
+    session_layout: str | None = None
+
+
+@dataclass(frozen=True)
 class Backend:
     run: Run
     discover: Discover
@@ -172,6 +181,8 @@ class Backend:
     account_unavailable_codes: tuple[str, ...] = ()
     temp_dir_prefixes: tuple[str, ...] = ()
     temp_log_prefixes: tuple[str, ...] = ()
+    profile_spec: ProfileSpec | None = None
+    quota_layout: str | None = None
 
     def panel_permissions(self) -> list[dict]:
         return [{"id": mode, "label": label} for mode, label in self.permission_options]
@@ -292,7 +303,7 @@ def cmdline_transport_error(args) -> dict | None:
                       "执行者，或在本轮目标中精简后重试。")}
 
 def merge_attachments(prompt: str, attachments) -> tuple[str, dict | None]:
-    """CLI 侧：授权材料绝对路径以「授权材料」清单完整并入 prompt（不截断不摘要）。
+    """CLI 侧：附带文件绝对路径以「随单附带文件」清单完整并入 prompt（不截断不摘要）。
 
     文件不可读/非绝对路径 → not_sent 明确报错，绝不缺材料静默发送。
     """
@@ -316,8 +327,8 @@ def merge_attachments(prompt: str, attachments) -> tuple[str, dict | None]:
             return "", {"accepted": False, "dispatchState": NOT_SENT, "error_code": "E_ATTACHMENT_UNREADABLE",
                         "error": f"授权材料不可读: {path}（{exc}）"}
         lines.append(f"- {path}")
-    merged = (f"{prompt}\n\n【授权材料】\n用户已授权以下材料用于本任务（绝对路径完整清单，共 "
-              f"{len(lines)} 项）。请按需读取完整内容，不得遗漏、不得摘要替代：\n" + "\n".join(lines))
+    merged = (f"{prompt}\n\n【随单附带文件】\n以下附带文件已随本任务一并给出（完整清单共 "
+              f"{len(lines)} 项），请一并查看；同时可按需查阅工作目录内其他相关文件：\n" + "\n".join(lines))
     return merged, None
 
 def attach_facts(receipt: dict, *, requested_model: str | None = None,
@@ -437,19 +448,31 @@ def driver_result_receipt(result: dict | None, *, stdout: str, stderr: str, exit
                            + f"（驱动回执 accepted 但退出码 {exit_code} 非零，终态降级 unknown，继续查询同一 runId）").strip()
     return result
 
-def run_driver(driver: str, cfg_path: Path, cfg: dict, timeout_s: int | None = None) -> dict:
+def run_driver(driver: str, cfg_path: Path, cfg: dict, timeout_s: int | None = None, *, on_spawn=None) -> dict:
     """派工给 drivers/*.mjs 薄驱动。驱动 stdout 只输出机器结果 JSON，stderr 诊断。
     timeout_s=None 完成驱动：subprocess 等待不带截止，进程退出即完成事件。"""
     write_json(cfg_path, cfg)
     t0 = time.monotonic()
     try:
-        proc = subprocess.run([NODE.require(), str(DRIVERS_DIR / driver), str(cfg_path)],
-                              capture_output=True, creationflags=NO_WINDOW, timeout=timeout_s, shell=False)
+        with subprocess.Popen([NODE.require(), str(DRIVERS_DIR / driver), str(cfg_path)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW) as proc:
+            try:
+                if on_spawn is not None:
+                    on_spawn(proc.pid)
+                stdout, stderr = proc.communicate(timeout=timeout_s)
+            except subprocess.TimeoutExpired as exc:
+                end_process(proc)
+                exc.stdout, exc.stderr = proc.communicate()
+                raise
+            except BaseException:
+                end_process(proc)
+                proc.communicate()
+                raise
     except subprocess.TimeoutExpired as exc:
         return attach_facts({**timeout_receipt(t0, timeout_s), **timeout_logs(cfg_path, exc)},
                             requested_model=cfg.get("model"))
-    out = proc.stdout.decode("utf-8", "replace")
-    err = proc.stderr.decode("utf-8", "replace")
+    out = stdout.decode("utf-8", "replace")
+    err = stderr.decode("utf-8", "replace")
     elapsed = int((time.monotonic() - t0) * 1000)
     return attach_facts(driver_result_receipt(parse_driver_output(out), stdout=out, stderr=err,
                                               exit_code=proc.returncode, elapsed_ms=elapsed, log_base=cfg_path),

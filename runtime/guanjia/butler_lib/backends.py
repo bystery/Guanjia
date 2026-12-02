@@ -1,4 +1,6 @@
 """Explicit registrations for the native executor adapters."""
+from functools import cache
+
 from . import backend_antigravity, backend_browser, backend_codex, backend_qoder, backend_workbuddy, backend_zcode
 
 from .accounts import load_pool
@@ -16,6 +18,14 @@ REGISTRY = {
 
 def get_backend(name: str):
     return REGISTRY[name]
+
+
+@cache
+def credential_filenames() -> frozenset[str]:
+    shared = {".auth", ".credentials", "credential-secret", "credential.json",
+              "local state", "network", "desktop-auth.lock"}
+    return frozenset(shared.union(*(adapter.profile_spec.credential_names
+                                    for adapter in REGISTRY.values() if adapter.profile_spec)))
 
 
 def display_name(name: str) -> str:

@@ -274,7 +274,7 @@ def _ensure_fixed_panel() -> None:
     try:
         with _context.local_pickers_lock:
             current = _context.local_pickers.get(_context.connection_scope)
-        if current is None or current.key is not None:
+        if current is not None and current.key is not None:
             return
         now = time.monotonic()
         if now - _last_panel_check_at < _PANEL_FAILOVER_INTERVAL_S:
@@ -286,7 +286,6 @@ def _ensure_fixed_panel() -> None:
 
 
 def _tools_call(params) -> dict:
-    _ensure_fixed_panel()
     params = params if isinstance(params, dict) else {}
     name = str(params.get("name") or "")
     args = params.get("arguments")
@@ -374,17 +373,24 @@ def panel_main() -> int:
     return 0
 
 
-def _maintain_runs(stop: Event) -> None:
+def _maintain_runs(stop: Event, start_panel: bool) -> None:
+    tasks = (recovery.settle_runs, recovery.reconcile_uncertain_web_runs, runs_gc.maybe_auto_collect)
     while not stop.is_set():
-        root = _context.runs_root()
-        recovery.settle_runs(root)
-        recovery.reconcile_uncertain_web_runs(root)
-        runs_gc.maybe_auto_collect(root)
+        if start_panel:
+            _ensure_fixed_panel()
+        for task in tasks:
+            if stop.is_set():
+                return
+            try:
+                task(_context.runs_root())
+            except Exception:
+                _log(f"maintenance failed: {task.__module__}.{task.__name__}\n{traceback.format_exc()}")
         if stop.wait(10):
             return
 
 
 def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
+    global _last_panel_check_at
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     sys.stderr.reconfigure(encoding="utf-8", newline="\n")
@@ -403,8 +409,10 @@ def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
         except OSError as exc:
             _log("installation probe:", type(exc).__name__)
         if start_panel:
+            _last_panel_check_at = time.monotonic()
             _start_fixed_panel()
-        maintenance = Thread(target=_maintain_runs, args=(stop_maintenance,), name="guanjia-recovery", daemon=True)
+        maintenance = Thread(target=_maintain_runs, args=(stop_maintenance, start_panel),
+                             name="guanjia-recovery", daemon=True)
         maintenance.start()
         return serve(_handle, _log)
     finally:

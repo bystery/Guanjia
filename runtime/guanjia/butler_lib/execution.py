@@ -2,10 +2,10 @@
 """Validate, dispatch and settle a single order."""
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
-from . import acceptance, orders, parent_chain, run_results, runs_store
+from . import acceptance, orders, parent_chain, runs_store
+from .run_outcome import RunOutcome
 from . import dispatch_contract as contract
 from .dispatch_runner import orchestrate_order
 from .storage import now_iso
@@ -41,23 +41,14 @@ def execute(order: dict, timeout_s: int | None = None) -> dict:
     run_dir = root / order["runId"]
     prompt = Path(order["promptFile"]).read_text(encoding="utf-8")
     before = acceptance.snapshot_expected(order)
-    started = time.time()
     receipt = orchestrate_order(order, run_dir, prompt, timeout_s=timeout_s)
-    declared = acceptance.has_declared_acceptance(order)
-    if declared:
-        acc = acceptance.accept_order(order, run_dir, before, receipt=receipt)
-    elif receipt["accepted"] and order.get("goal"):
-        acc = acceptance.accept_order(order, run_dir, before, receipt=receipt)
-    elif receipt["accepted"]:
-        acc = acceptance.scan_workspace_artifacts(Path(order["cwd"]), order["butler"], started)
-        acc["submitted"] = True
-    else:
-        acc = {"pass": False, "submitted": False, "artifacts": [], "pass_basis": "not_accepted"}
+    acc = acceptance.accept_order(order, run_dir, before, receipt=receipt)
 
-    view = run_results.derive_public_result(
+    outcome = RunOutcome.settle(
         receipt, {"acceptance": acc, "reply": receipt.get("reply"), "accepted": acc["pass"]}, order
     )
-    accepted, state = view["accepted"], view["dispatchState"]
+    receipt["runOutcome"] = outcome.document()
+    accepted, state = outcome.accepted, outcome.dispatch_state
     uncertain = contract.delivery_uncertain(receipt)
     error = None
     if not accepted:
@@ -73,7 +64,7 @@ def execute(order: dict, timeout_s: int | None = None) -> dict:
     elif accepted and state == contract.UNKNOWN:
         report = f"{receipt['backend']}：产物已验证，执行终态未确认（可继续查询同一 runId）。"
     elif accepted and acc.get("verified", True) is None:
-        report = f"{receipt['backend']}：原生回复已收到。"
+        report = f"{receipt['backend']}：原生任务已完成。"
     elif accepted:
         report = f"{receipt['backend']}：验收通过。"
     elif uncertain:

@@ -86,7 +86,8 @@ def turn_scoped_key(prefix: str, user_message_id: str) -> str:
 def bound_frame(binding: Binding, reply_id: str, *, text: str, raw_html: str,
                 status: str = "generating", evidence: dict | None = None,
                 content_preserved: bool = False, assistant_key: str | None = None,
-                text_sha256: str | None = None, association: str | None = None) -> ReplyFrame:
+                text_sha256: str | None = None, association: str | None = None,
+                extraction_warnings: tuple[str, ...] = ()) -> ReplyFrame:
     """Assemble a ReplyFrame bound to this turn's conversation and user message."""
     return ReplyFrame(conversation_id=binding.conversation_id,
                       parent_user_id=binding.user_message_id,
@@ -95,7 +96,7 @@ def bound_frame(binding: Binding, reply_id: str, *, text: str, raw_html: str,
                       content_preserved=content_preserved,
                       assistant_key=assistant_key,
                       text_sha256=reply_text_sha256(text) if text_sha256 is None else text_sha256,
-                      association=association)
+                      association=association, extraction_warnings=extraction_warnings)
 
 
 def foreign_frame(binding: Binding, reply_id: str) -> ReplyFrame:

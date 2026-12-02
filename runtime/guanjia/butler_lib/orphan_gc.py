@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from . import db, fs_safety, process_usage
+from .backends import credential_filenames
 from .path_security import normalized_path, within
 from .storage import RESERVED_RUNS_NAMES, now_iso
 
@@ -39,13 +40,6 @@ _PATH_KEYS = frozenset({
     "databasedir", "homedir", "home", "sessiondir", "sessionpath", "path",
 })
 
-_SECRET_NAMES = frozenset({
-    ".credential-secret", "credential-secret", "credentials.json", "credential.json",
-    "auth.json", "auth.v1.dat", "product.json", "local state", "desktop-auth.lock",
-    ".auth", ".credentials", "config.json", "provider_config.json",
-    "telemetry-state.json",
-})
-
 
 # ---------------------------------------------------------------------------
 # 基础判定
@@ -56,13 +50,14 @@ def _tree_stats(path: Path, latest: float) -> tuple[int, float, str]:
     file_count = 0
     only_secrets = True
     only_bin = True
+    names = credential_filenames()
     for child, metadata in fs_safety.tree_entries(path):
         latest = max(latest, metadata.st_mtime)
         if not stat.S_ISREG(metadata.st_mode):
             continue
         file_count += 1
         total += metadata.st_size
-        only_secrets &= child.name.casefold() in _SECRET_NAMES
+        only_secrets &= child.name.casefold() in names
         only_bin &= child.relative_to(path).parts[0] in (".bin", ".qoder-cn")
     kind = "empty" if not file_count else "secret" if only_secrets else "bin" if only_bin else "profile"
     return total, latest, kind

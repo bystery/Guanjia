@@ -1,10 +1,10 @@
 """Executor policy and account settings shared by both picker transports."""
-from . import accounts, catalog, executor_policy, session_access
+from . import accounts, catalog, executor_policy
 from .backends import account_pool, get_backend
 from .tool_errors import ToolError
 
 
-def configure(backend: str, args: dict, *, session_scope: str | None = None) -> dict:
+def configure(backend: str, args: dict) -> dict:
     if "maxAccountInFlight" in args:
         raise ToolError("E_BAD_EXECUTOR_SETTINGS", "请通过队列设置修改单账号并发上限")
     adapter = get_backend(backend)
@@ -12,12 +12,12 @@ def configure(backend: str, args: dict, *, session_scope: str | None = None) -> 
                                   ("allowedModels", "rankedModels", "defaultModel", "modelOptions", "model")):
         raise ToolError("E_WEB_DEFAULT_ONLY", "网页版使用网页当前设置，不提供模型或思考档配置")
     pool = account_pool(backend, include_disabled=True)
-    changes = {key: args[key] for key in ("enabled", "allowedModels", "defaultModel", "access",
-                                          "preferredAccount", "autoRotate")
+    if {"accountScope", "preferredAccount", "autoRotate"} & args.keys():
+        raise ToolError("E_BAD_EXECUTOR_SETTINGS", "账号路由由统一队列管理")
+    changes = {key: args[key] for key in ("enabled", "allowedModels", "defaultModel", "access")
                if key in args}
-    for flag in ("enabled", "autoRotate"):
-        if flag in changes and type(changes[flag]) is not bool:
-            raise ToolError("E_BAD_EXECUTOR_SETTINGS", f"{flag} 必须是布尔值")
+    if "enabled" in changes and type(changes["enabled"]) is not bool:
+        raise ToolError("E_BAD_EXECUTOR_SETTINGS", "enabled 必须是布尔值")
     if "access" in changes and changes["access"] not in executor_policy.ACCESS_MODES:
         raise ToolError("E_BAD_EXECUTOR_SETTINGS", "请选择完全访问或允许编辑")
     allowed = changes.get("allowedModels")
@@ -34,11 +34,6 @@ def configure(backend: str, args: dict, *, session_scope: str | None = None) -> 
     default = changes.get("defaultModel")
     if default is not None and (not isinstance(default, str) or not default.strip()):
         raise ToolError("E_BAD_EXECUTOR_SETTINGS", "默认模型必须是原生 ID")
-    preferred = changes.get("preferredAccount")
-    if preferred is not None and (not isinstance(preferred, str)
-                                  or preferred not in {str(entry["account"]) for entry in pool
-                                                       if entry.get("enabled") is not False}):
-        raise ToolError("E_UNKNOWN_ACCOUNT", "首选账号不在已配置的账号池里")
     target = args.get("model")
     if target is not None and (not isinstance(target, str) or not target):
         raise ToolError("E_BAD_MODEL", "模型必须为原生 ID")
@@ -85,16 +80,8 @@ def configure(backend: str, args: dict, *, session_scope: str | None = None) -> 
     if model_options is not None:
         changes["modelOptions"] = model_options
     try:
-        preference_scope = args.get("accountScope", "global")
-        if preference_scope not in ("global", "session", "inherit") or (preference_scope != "global" and not session_scope):
-            raise ValueError("会话账号偏好须从当前会话的设置页保存")
-        if preference_scope != "global":
-            local_changes = {key: changes.pop(key) for key in ("preferredAccount", "autoRotate") if key in changes}
-            session_access.update_account_policy(session_scope, backend,
-                                                 local_changes if preference_scope == "session" else None)
         row = executor_policy.update(backend, changes) if changes else executor_policy.read(backend)
-        session_policy = session_access.account_policy(session_scope, backend)
-    except (OSError, ValueError, TypeError) as exc:
+    except ValueError as exc:
         raise ToolError("E_BAD_EXECUTOR_SETTINGS", str(exc)) from exc
     if adapter.reply_only:
         model = adapter.default_model
@@ -120,8 +107,7 @@ def configure(backend: str, args: dict, *, session_scope: str | None = None) -> 
                                    else "observed" if state in ("observed", "authenticated")
                                    else item["loginStatus"])
     effective_row = {**row, "access": executor_policy.execution_access(row)}
-    return {"backend": backend, "settings": {**effective_row, **session_policy}, "globalSettings": effective_row,
-            "sessionAccountPolicy": session_policy, "model": model,
+    return {"backend": backend, "settings": effective_row, "globalSettings": effective_row, "model": model,
             "installed": adapter.installed(), "dependenciesReady": adapter.availability()["available"],
             "accountSelection": adapter.managed_account_selection,
             "replyOnlyExecutor": adapter.reply_only,

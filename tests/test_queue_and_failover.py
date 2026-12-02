@@ -24,6 +24,7 @@ from butler_lib import (  # noqa: E402
     dispatch_queue,
     executor_policy,
     dispatch_runner,
+    runs_store,
     session_access,
 )
 
@@ -152,9 +153,8 @@ class QueueAndRotationTests(unittest.TestCase):
 
         from butler_lib import db
         with db.transaction() as conn:
-            conn.execute("UPDATE account_states SET last_account_fail_at = ?, "
-                         "account_fail_count = 2 WHERE backend = ? AND account = ?",
-                         (NOW - 1801, backend, account))
+            conn.execute("UPDATE account_states SET failure_times_json = ? WHERE backend = ? AND account = ?",
+                         (runs_store.encode({"account": [NOW - 1802, NOW - 1801]}), backend, account))
         with self._frozen_clock():
             dispatch_queue.record_outcome(backend, account, category="rate_limited")
             auth = dispatch_queue.record_outcome(backend, account, category="account_unavailable")
@@ -252,7 +252,9 @@ class QueueAndRotationTests(unittest.TestCase):
 
         with self._isolated_pool({backend: [{"account": account, "enabled": True}]}), \
                 mock.patch.object(dispatch_runner, "_pool_entry", return_value={"account": account, "enabled": True}), \
-                mock.patch.object(dispatch_queue, "repick_slot") as repick, \
+                mock.patch.object(dispatch_queue, "repick_slot", return_value={
+                    "state": "launch", "backend": backend, "account": account, "plannedLaunchAt": NOW,
+                }) as repick, \
                 mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=list(receipts)) as dispatch, \
                 mock.patch.object(executor_policy, "read", return_value=policy):
             result = dispatch_runner.orchestrate_order(order, run_dir, "do task")
@@ -260,7 +262,7 @@ class QueueAndRotationTests(unittest.TestCase):
         self.assertTrue(result["accepted"])
         self.assertEqual(dispatch.call_count, 2)
         self.assertEqual([attempt["model"] for attempt in result["attempts"]], [m1, m2])
-        self.assertEqual(repick.call_count, 0)
+        self.assertEqual(repick.call_count, 1)
         self.assertEqual(dispatch_queue.skipped_models(backend, account), {})
 
     def test_executor_refusal_skips_other_accounts_on_the_same_backend(self):
@@ -295,6 +297,7 @@ class QueueAndRotationTests(unittest.TestCase):
     def test_continuation_requeues_without_holding_slot_or_excluding_bound_account(self):
         backend, account, model = "qoder", "resume-account", "Auto"
         entry = {"account": account}
+        other_account = "another-account"
         run_dir = self.tmp / "run-resume"
         run_dir.mkdir()
         order = {"runId": "run-resume", "backend": backend, "cwd": str(self.tmp), "account": account,
@@ -311,14 +314,15 @@ class QueueAndRotationTests(unittest.TestCase):
                 snap = dispatch_queue.snapshot()
                 self.assertEqual(snap["activeSlots"], 0)
                 self.assertEqual(snap["queuedTasks"], 1)
-                self.assertTrue(dispatch_queue.admit("another-run")["accepted"])
+                self.assertTrue(dispatch_queue.admit(
+                    "another-run", pinned_backend=backend, pinned_account=other_account)["accepted"])
                 self.assertEqual(dispatch_queue.repick_slot("another-run")["state"], "launch")
                 dispatch_queue.release_run("another-run")
                 delays.append(delay)
                 clock.time.return_value += delay
             return True
 
-        with self._isolated_pool({backend: [entry]}), \
+        with self._isolated_pool({backend: [entry, {"account": other_account}]}), \
                 mock.patch.object(dispatch_queue, "time", clock), \
                 mock.patch.object(dispatch_runner, "time", clock), \
                 mock.patch.object(dispatch_runner, "_pool_entry", return_value=entry), \

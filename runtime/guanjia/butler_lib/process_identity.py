@@ -19,6 +19,18 @@ from ctypes import wintypes
 from .fs_safety import read_json_dict
 
 
+def windows_process_times(kernel32, handle) -> tuple[int, int] | None:
+    created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+    if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                    ctypes.byref(kernel), ctypes.byref(user)):
+        return None
+
+    def ticks(value) -> int:
+        return (value.dwHighDateTime << 32) | value.dwLowDateTime
+
+    return ticks(created), ticks(kernel) + ticks(user)
+
+
 def _windows_create_time(pid: int) -> int | None:
     if os.name != "nt":
         return None
@@ -42,14 +54,8 @@ def _windows_create_time(pid: int) -> int | None:
     if not proc:
         return None
     try:
-        created = filetime()
-        exited = filetime()
-        kernel = filetime()
-        user = filetime()
-        if not kernel32.GetProcessTimes(proc, ctypes.byref(created), ctypes.byref(exited),
-                                        ctypes.byref(kernel), ctypes.byref(user)):
-            return None
-        return (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        values = windows_process_times(kernel32, proc)
+        return values[0] if values else None
     finally:
         kernel32.CloseHandle(proc)
 

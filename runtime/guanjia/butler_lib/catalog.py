@@ -123,10 +123,7 @@ def account_model_offers(backend: str, model: str) -> dict[str, dict]:
     if not evidence:
         return {}
     cached = _cache_read(_cache_key(backend))
-    try:
-        pool = account_pool(backend) if adapter.catalog_policy.account_revision else []
-    except (OSError, ValueError):
-        return {}
+    pool = account_pool(backend) if adapter.catalog_policy.account_revision else []
     if _stale(cached) or cached.get("verifiedFingerprint") != _catalog_fingerprint(adapter, pool):
         return {}
     matching: dict[str, list[dict]] = {}

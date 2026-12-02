@@ -41,6 +41,7 @@ _PENDING_HINT_MAX_SHOWN = 3
 
 def _scan_pending(root: Path, cwd: Path) -> list:
     now = time.time()
+    root = root.resolve()
     state = db.get_kv("hook.pending_scan", {})
     if now - state.get("last_scan", 0) < _PENDING_SCAN_COOLDOWN_S:
         return []
@@ -48,7 +49,7 @@ def _scan_pending(root: Path, cwd: Path) -> list:
         state = db.read_kv(conn, "hook.pending_scan", {})
         if now - state.get("last_scan", 0) < _PENDING_SCAN_COOLDOWN_S:
             return []
-        pending = managed_cli.pending_for_project(root, cwd, None)
+        pending = managed_cli.pending_for_project(conn, root, cwd, None)
         shown = _fresh_pending(pending, state, now)
         db.write_kv(conn, "hook.pending_scan", {**state, "last_scan": now})
         return shown

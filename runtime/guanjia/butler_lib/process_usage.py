@@ -16,9 +16,11 @@ import re
 import os
 import struct
 from ctypes import wintypes
+from functools import cache
 from pathlib import Path
 
 from .path_security import normalized_path, within
+from .process_identity import windows_process_times
 
 TH32CS_SNAPPROCESS = 0x00000002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -40,18 +42,20 @@ MAX_ENVIRONMENT_BYTES = 128 * 1024
 
 # 只对可能持有执行者档案的进程标记 unreadable：系统进程读不到与档案无关，
 # 若一并标记会让调用方把所有档案都按占用保留。
-_BACKEND_MARKERS = {
-    "antigravity": ("agy", "antigravity", "gemini"),
-    "zcode": ("zcode",),
-    "qoder": ("qoder",),
-    "qoder_cn": ("qoder",),
-    "qoderwork_cn": ("qoder",),
-    "codex": ("codex",),
-    "workbuddy": ("workbuddy", "codebuddy"),
-    "workbuddy_ai": ("workbuddy", "codebuddy"),
-}
-PROFILE_HINTS = (*{marker for group in _BACKEND_MARKERS.values() for marker in group},
-                 "chrome", "msedge", "electron", "claude", "node", "python")
+@cache
+def _backend_markers() -> dict:
+    from .backends import REGISTRY
+
+    return {name: backend.profile_spec.process_markers
+            for name, backend in REGISTRY.items() if backend.profile_spec}
+
+
+@cache
+def _profile_hints() -> tuple:
+    return (*{marker for group in _backend_markers().values() for marker in group},
+            "chrome", "msedge", "electron", "claude", "node", "python")
+
+
 _COMMAND_NAMES = re.compile(r"(?<![\w.-])([\w.-]+\.(?:exe|mjs|cjs|js|py))\b", re.IGNORECASE)
 _PROFILE_ENV_KEYS = ("HOME", "USERPROFILE", "CODEX_HOME", "CODEBUDDY_CONFIG_DIR",
                      "QODER_CONFIG_DIR", "APPDATA", "LOCALAPPDATA")
@@ -188,7 +192,7 @@ def _is_32bit(handle) -> bool | None:
 
 def _is_profile_process(name: str, cmdline: str) -> bool:
     text = (str(name or "") + " " + str(cmdline or "")).casefold()
-    return any(hint in text for hint in PROFILE_HINTS)
+    return any(hint in text for hint in _profile_hints())
 
 
 def _parameters_address(handle) -> int | None:
@@ -295,13 +299,9 @@ def runner_tree_cpu_times(root_pid: int) -> dict[tuple[int, int], float] | None:
         if not handle:
             continue
         try:
-            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
-            if _kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
-                                         ctypes.byref(kernel), ctypes.byref(user)):
-                identity = (pid, (created.dwHighDateTime << 32) | created.dwLowDateTime)
-                ticks = ((kernel.dwHighDateTime << 32) | kernel.dwLowDateTime)
-                ticks += ((user.dwHighDateTime << 32) | user.dwLowDateTime)
-                times[identity] = ticks / 10_000_000
+            if values := windows_process_times(_kernel32, handle):
+                created, ticks = values
+                times[pid, created] = ticks / 10_000_000
         finally:
             _kernel32.CloseHandle(handle)
     return times or None
@@ -359,7 +359,7 @@ def profile_usage(backend: str, profile: Path, snapshot) -> str | None:
     """Positive path evidence wins for any process. Unreadable records protect their own executor family."""
     if snapshot is None:
         return "无法枚举进程，按占用保留"
-    markers = _BACKEND_MARKERS.get(backend)
+    markers = _backend_markers().get(backend)
     if markers is None:
         return f"未知档案执行者 {backend}，无法判断进程归属"
     target = normalized_path(profile)

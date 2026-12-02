@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from . import db, fs_safety, housekeeping, process_identity, runs_store, runtime_config, workflow_index
@@ -46,7 +47,7 @@ _RUN_EVIDENCE_NAMES = frozenset({
     "selected-account.json", "acceptance-diagnostics.json",
     CANCEL_REQUEST_FILENAME,
 })
-_BROWSER_KEEP_NAMES = frozenset({"evidence.json", "journal.json", "reply.md"})
+_BROWSER_KEEP_NAMES = frozenset({"evidence.json", "journal.json", "reply.md", "reply.html"})
 _WORKFLOW_DIR_PREFIX = ".butler-workflow-"
 HOUSEKEEPING_MIN_INTERVAL_SECONDS = 86400
 _EXAMPLES_LIMIT = 10
@@ -95,7 +96,8 @@ def _cancel_pending(row, run_dir: Path, now: float) -> bool:
 
 def _failure_evidence(conn, row) -> str | None:
     """unknown 终态是否有明确失败/未送达证据（有则按 cutoff 回收，无则按 24h 僵尸兜底窗）。"""
-    facts = runs_store.decode(row["facts_json"])
+    receipt = runs_store.decode(row["receipt_json"]) or {}
+    facts = (receipt.get("runOutcome") or {}).get("facts") or receipt.get("facts")
     execution = facts.get("execution") if isinstance(facts, dict) else None
     exec_status = execution.get("status") if isinstance(execution, dict) else None
     if exec_status in ("failed", "not_sent"):
@@ -177,30 +179,26 @@ class _PidBatch:
 _rmtree_force = fs_safety.rmtree_force
 
 
-def _fresh_eligible(conn, run_id: str, previous_row, run_dir: Path, cutoff: float,
-                    orphan_cutoff: float, pid_source) -> tuple[bool, str | None]:
+def _delete_run_record(conn, run_id: str, previous_row) -> bool:
     fresh = runs_store.get(run_id, conn=conn)
     if previous_row is None:
-        if fresh is not None:
-            return False, None
-        return _untracked_dir_candidate(run_dir, orphan_cutoff, time.time()) is not None, None
-    if fresh is None:
-        return False, None
-    same_identity = (
-        (fresh["runner_pid"], fresh["runner_create_time"])
-        == (previous_row["runner_pid"], previous_row["runner_create_time"])
-    )
-    if _row_candidate(
-        conn, fresh, run_dir, cutoff, orphan_cutoff, time.time(),
-        pid_source if same_identity else None,
-    ) is None:
-        return False, None
-    return True, fresh["session_key"]
+        return fresh is None
+    if fresh is None or tuple(fresh) != tuple(previous_row):
+        return False
+    conn.execute("DELETE FROM pending_queue WHERE run_id=?", (run_id,))
+    conn.execute("DELETE FROM active_slots WHERE run_id=?", (run_id,))
+    conn.execute("DELETE FROM runs WHERE run_id=?", (run_id,))
+    return True
 
 
 def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = False,
                     force_temp: bool = False) -> dict:
     """回收满足安全条件的已定态 run、关联 managed-sessions 及可弃临时产物（按 cap 分批）。"""
+    with file_lock(runtime_config.data_dir() / "locks" / "runs-gc.lock"):
+        return _collect_garbage(runs_root, older_than_days, dry_run, force_temp)
+
+
+def _collect_garbage(runs_root, older_than_days: float, dry_run: bool, force_temp: bool) -> dict:
     runs_root = Path(runs_root)
     now = time.time()
     out = {"examined": 0, "removed": 0, "removedSessions": 0, "kept": 0,
@@ -210,10 +208,7 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
     temp_cutoff = now - TEMP_WORKDIR_MAX_AGE_SECONDS
     norm_root = _norm_root(runs_root)
 
-    try:
-        children = sorted(runs_root.iterdir()) if runs_root.is_dir() else []
-    except OSError:
-        children = []
+    children = sorted(runs_root.iterdir()) if runs_root.is_dir() else []
     disk_dirs = {child.name: child for child in children
                  if child.is_dir() and child.name not in RESERVED_NAMES}
 
@@ -255,27 +250,18 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
         if dry_run:
             out["removed"] += 1
         else:
-            session_key = None
             with db.transaction() as conn:
-                eligible, session_key = _fresh_eligible(
-                    conn, run_id, row, run_dir, cutoff, orphan_cutoff, pid_source
-                )
-                if not eligible:
+                if not _delete_run_record(conn, run_id, row):
                     out["kept"] += 1
                     continue
-                if run_dir.exists():
-                    try:
-                        _rmtree_force(run_dir)
-                    except OSError as exc:
-                        out["errors"] += 1
-                        out["kept"] += 1
-                        print("guanjia: runs gc remove failed %s: %s" % (run_id, exc), file=sys.stderr)
-                        continue
-                if row is not None:
-                    conn.execute("DELETE FROM run_events WHERE run_id=?", (run_id,))
-                    conn.execute("DELETE FROM attempts WHERE run_id=?", (run_id,))
-                    conn.execute("DELETE FROM runs WHERE run_id=?", (run_id,))
             out["removed"] += 1
+            try:
+                if run_dir.exists():
+                    _rmtree_force(run_dir)
+            except OSError as exc:
+                out["errors"] += 1
+                print("guanjia: runs gc remove failed %s: %s" % (run_id, exc), file=sys.stderr)
+            session_key = row["session_key"] if row is not None else None
             _remove_session_entry(runs_root, session_key or run_id, out, dry_run)
         if len(out["examples"]) < _EXAMPLES_LIMIT:
             out["examples"].append(example)
@@ -287,14 +273,11 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
     return out
 
 
-def _session_referenced(session_key: str) -> bool:
-    with db.connect() as conn:
-        row = conn.execute("SELECT last_run_id FROM sessions WHERE session_key=?", (session_key,)).fetchone()
-        if conn.execute("SELECT 1 FROM runs WHERE session_key=? LIMIT 1", (session_key,)).fetchone():
-            return True
-        if row is not None and row["last_run_id"]:
-            return conn.execute("SELECT 1 FROM runs WHERE run_id=? LIMIT 1", (row["last_run_id"],)).fetchone() is not None
-        return False
+def _session_referenced(conn, session_key: str) -> bool:
+    return conn.execute(
+        """SELECT 1 FROM runs WHERE session_key=? OR run_id=(
+               SELECT last_run_id FROM sessions WHERE session_key=?) LIMIT 1""", (session_key, session_key),
+    ).fetchone() is not None
 
 
 def _remove_session_entry(runs_root: Path, session_key: str, out: dict, dry_run: bool) -> None:
@@ -303,50 +286,26 @@ def _remove_session_entry(runs_root: Path, session_key: str, out: dict, dry_run:
     lock_file = runs_root / "managed-sessions" / (session_key + ".lock")
     with db.connect() as conn:
         has_row = conn.execute("SELECT 1 FROM sessions WHERE session_key=?", (session_key,)).fetchone() is not None
-
+        if _session_referenced(conn, session_key):
+            return
     if not ms_entry.exists() and not has_row:
-        return
-    if _session_referenced(session_key):
         return
     if dry_run:
         out["removedSessions"] += 1
         return
 
-    def _purge() -> None:
-        if _session_referenced(session_key):
-            return
-        home_removed = True
-        if ms_entry.exists():
-            try:
-                _rmtree_force(ms_entry)
-                out["removedSessions"] += 1
-            except OSError as exc:
-                home_removed = False
-                print("guanjia: runs gc session home remove failed %s: %s"
-                      % (ms_entry, exc), file=sys.stderr)
-        if home_removed:
-            with db.transaction() as conn:
-                if conn.execute("SELECT 1 FROM runs WHERE session_key=? LIMIT 1", (session_key,)).fetchone() is None:
-                    cur = conn.execute("DELETE FROM sessions WHERE session_key=?", (session_key,))
-                    if cur.rowcount and not ms_entry.exists():
-                        pass
-
     try:
-        if ms_entry.exists() or lock_file.exists():
-            ms_entry.parent.mkdir(parents=True, exist_ok=True)
-            with file_lock(lock_file):
-                _purge()
-            try:
-                if lock_file.is_file():
-                    lock_file.unlink()
-            except OSError:
-                pass
-        else:
-            _purge()
-            if has_row:
-                out["removedSessions"] += 1
+        with file_lock(lock_file):
+            with db.transaction() as conn:
+                if _session_referenced(conn, session_key):
+                    return
+                conn.execute("DELETE FROM sessions WHERE session_key=?", (session_key,))
+            if ms_entry.exists():
+                _rmtree_force(ms_entry)
+            out["removedSessions"] += 1
     except OSError as exc:
-        print("guanjia: runs gc session lock failed %s: %s" % (lock_file, exc), file=sys.stderr)
+        out["errors"] += 1
+        print("guanjia: runs gc session removal failed %s: %s" % (ms_entry, exc), file=sys.stderr)
 
 
 def _gc_orphan_sessions(runs_root: Path, out: dict, dry_run: bool, *, now: float | None = None) -> None:
@@ -373,8 +332,10 @@ def _gc_orphan_sessions(runs_root: Path, out: dict, dry_run: bool, *, now: float
             try:
                 if now - entry.stat().st_mtime < _ORPHAN_SWEEP_MIN_AGE_S:
                     continue
-            except OSError:
-                pass
+            except OSError as exc:
+                out["errors"] += 1
+                print("guanjia: runs gc orphan session stat failed %s: %s" % (entry, exc), file=sys.stderr)
+                continue
             _remove_session_entry(runs_root, sid, out, dry_run)
     except OSError as exc:
         print("guanjia: runs gc orphan sessions failed: %s" % exc, file=sys.stderr)
@@ -421,6 +382,10 @@ def _sweep_run_workdirs(children, cutoff: float, out: dict, dry_run: bool) -> No
     out["workdirs"] = report
     for run_dir in children:
         if not run_dir.is_dir() or run_dir.name in RESERVED_NAMES:
+            continue
+        row = runs_store.get(run_dir.name)
+        if row is not None and row["state"] in runs_store.LIVE_STATES:
+            report["kept"] += 1
             continue
         report["examined"] += 1
         try:
@@ -730,9 +695,10 @@ def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
 
 def _run_housekeeping(now: float, runs_root: Path, dry_run: bool) -> dict:
     try:
-        return housekeeping.run_housekeeping(runtime_config.data_dir(), runs_root,
-                                             now=now, dry_run=dry_run)
+        data_dir = runtime_config.data_dir()
+        with file_lock(data_dir / "locks" / "runs-gc.lock"):
+            return housekeeping.run_housekeeping(data_dir, runs_root, now=now, dry_run=dry_run)
     except Exception as exc:
-        print("guanjia: housekeeping failed: %r" % exc, file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
         return {"dryRun": bool(dry_run), "removed": 0, "errors": 1,
                 "detail": "%s: %s" % (type(exc).__name__, exc)}

@@ -1,46 +1,30 @@
 // qoder_sdk_core.mjs — Shared Qoder SDK NDJSON control-protocol core.
-// Used by qoder_sdk_qodercn.mjs, qoder_sdk_workcn.mjs, and qoder_sdk_qoder.mjs.
 
 import { spawn } from 'child_process';
-import { existsSync, writeFileSync, rmSync, appendFileSync } from 'fs';
+import { existsSync, appendFileSync } from 'fs';
 import { join } from 'path';
-import { tmpdir } from 'os';
-import { isExpired, qoderIdentity, readQoderAuth } from './qoder_auth.mjs';
 import { StringDecoder } from 'string_decoder';
 
-// Refresh expired device tokens via Qoder openapi (defaults to CN origin when omitted).
-const DEFAULT_API_BASE = 'https://openapi.qoder.com.cn';
-async function refreshQoderToken(refreshToken, apiBase) {
-  let text;
-  try {
-    const resp = await fetch(`${apiBase || DEFAULT_API_BASE}/api/v1/deviceToken/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: refreshToken }),
-      signal: AbortSignal.timeout(15000),
-    });
-    text = await resp.text();
-  } catch (err) {
-    throw new Error(`Qoder token refresh failed: ${err?.cause?.code || err?.message || err}`);
-  }
-  let json = null;
-  try { json = JSON.parse(text); } catch {}
-  if (!json?.device_token) throw new Error(`Qoder token refresh failed: ${text.slice(0, 200)}`);
-  return {
-    token: json.device_token,
-    refreshToken: json.refresh_token,
-    expiresAt: json.expires_at,
-  };
-}
+const PROFILES = {
+  qoder: {
+    sdkVersion: '1.1.79', language: 'en', safeSpawnModel: 'Auto',
+    env: { QODER_BUSINESS_PRODUCT: 'app', QODER_SCENE: 'app', QODER_SESSION_TYPE: 'app', QODER_CLIENT_TYPE: '10' },
+  },
+  qoder_cn: { sdkVersion: '1.0.56-alpha.6' },
+  qoderwork_cn: { sdkVersion: '1.0.25' },
+};
 
 export class QoderSDKCore {
-  // profile: { defaultCli, authProfile, identityLabel, sdkVersion,
-  // apiBase, language } — supplied by the product adapter; everything else below is
-  // product-independent. apiBase: openapi origin for deviceToken refresh
-  // (default CN); language: QODER_AGENT_SDK_LANGUAGE value (default zh-CN).
-  constructor(config, profile) {
+  constructor(config) {
+    this.product = config.product;
+    const profile = PROFILES[this.product];
+    if (!profile) throw new Error(`Unknown Qoder product: ${this.product}`);
     this._profile = profile;
-    this.cliPath = config.cliPath || profile.defaultCli;
+    this.command = config.command;
+    if (!Array.isArray(this.command) || this.command.length !== (this.product === 'qoderwork_cn' ? 1 : 2)
+        || this.command.some(part => typeof part !== 'string' || !part)) {
+      throw new Error('Invalid Qoder CLI command');
+    }
     if (typeof config.modelId !== 'string' || !config.modelId.trim()) throw new Error('modelId is required');
     this.modelId = config.modelId;
     // spawn 期模型：profile 可指定安全默认（如 intl 的 Auto）。CLI 启动校验在
@@ -83,11 +67,6 @@ export class QoderSDKCore {
     this._pendingReject = null;
     this._lineBuffer = '';
     this._decoder = new StringDecoder('utf-8'); // UTF-8 safe chunk processing (multi-byte split across chunks)
-    this._payloadFile = null;
-    this._nativeProfile = config.nativeProfile === true;
-    this._authDir = config.authDir || null;
-    this._desktopIdentityDigest = config.desktopIdentityDigest || null;
-    this._tokenData = null;
     this._initReceived = false; // system/init arrival — sendTurn waits for this
     this._currentAssistantText = '';
     // Last turn's streamed assistant text, kept across clear/stop/kill so a turn
@@ -103,7 +82,6 @@ export class QoderSDKCore {
     this._lastMsgAt = null;
     // One-shot stop semantics: a fresh child per start(), kept alive across turns
     // within one session; killing the child ends writes immediately.
-    this._isLongConnection = false;
   }
 
   isAlive() {
@@ -112,30 +90,8 @@ export class QoderSDKCore {
 
   // ── Product seams (defaults = plain CLI executable; Qoder CN overrides) ──
 
-  _checkCliExists() {
-    if (!existsSync(this.cliPath)) {
-      throw new Error(`Qoder CLI not found at ${this.cliPath}`);
-    }
-  }
-
-  _spawnCli(sdkArgs, options) {
-    return spawn(this.cliPath, sdkArgs, options);
-  }
-
-  _readAuthToken() {
-    return readQoderAuth(this._profile.authProfile, this._authDir);
-  }
-
-  _refreshDeviceToken(refreshToken) {
-    return refreshQoderToken(refreshToken, this._profile.apiBase);
-  }
-
   _redactAuth(data) {
-    let text = String(data).replace(/eyJ[A-Za-z0-9_.=-]+/g, '[redacted]');
-    for (const secret of [this._tokenData?.token, this._tokenData?.refreshToken]) {
-      if (secret) text = text.replaceAll(secret, '[redacted]');
-    }
-    return text;
+    return String(data).replace(/eyJ[A-Za-z0-9_.=-]+/g, '[redacted]');
   }
 
   _workerError(message, code = 'E_BACKEND_TRANSIENT') {
@@ -145,41 +101,19 @@ export class QoderSDKCore {
   }
 
   async start() {
-    this._checkCliExists();
-
-    if (!this._nativeProfile) {
-      // Decrypt auth token（账号池：config.authDir 指定凭据目录副本）
-      this._tokenData = this._readAuthToken();
-      if (this._desktopIdentityDigest && (qoderIdentity(this._tokenData) !== this._desktopIdentityDigest || isExpired(this._tokenData))) {
-        throw Object.assign(new Error(`${this._profile.identityLabel} 桌面快照身份无法确认或凭据已过期`), {code: 'E_ACCOUNT_AUTH_REQUIRED'});
-      }
-      if (!this._tokenData?.token) {
-        throw new Error('Failed to decrypt Qoder auth token from auth-v2.dat');
-      }
-
-      // Check token expiry — auto-refresh if expired
-      if (this._tokenData.expiresAt) {
-        const exp = new Date(this._tokenData.expiresAt).getTime();
-        if (!this._desktopIdentityDigest && exp < Date.now()) {
-          // Token expired — refresh via openapi
-          this._tokenData = await this._refreshDeviceToken(this._tokenData.refreshToken);
-          if (!this._tokenData?.token) {
-            throw new Error('Qoder token expired and refresh failed');
-          }
-        }
-      }
-
-      // Fresh payload file per start — the CLI deletes it after read.
-      this._payloadFile = join(tmpdir(), `qoder-payload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
-      writeFileSync(this._payloadFile, JSON.stringify({ type: 'jobToken', jobTokenProvider: 'host', hostTokenCallback: true }));
+    if (this.command.some(part => !existsSync(part))) {
+      throw new Error(`Qoder runtime not found: ${this.command.join(' ')}`);
+    }
+    if (!this.configDir || !existsSync(join(this.configDir, '.auth', 'user'))) {
+      throw Object.assign(new Error('Missing isolated Qoder OAuth profile'), {code: 'E_ACCOUNT_AUTH_REQUIRED'});
     }
     const env = {...process.env};
-    if (this._nativeProfile || this._desktopIdentityDigest) {
-      const overrides = new Set(["QODERCN_PERSONAL_ACCESS_TOKEN", "QODER_PERSONAL_ACCESS_TOKEN",
-        "QODER_SDK_AUTH_PAYLOAD_FILE", "QODER_AGENT_SDK_ENTRYPOINT"]);
-      for (const name of Object.keys(env)) {
-        if (overrides.has(name.toUpperCase())) delete env[name];
-      }
+    const overrides = new Set([
+      'QODERCN_PERSONAL_ACCESS_TOKEN', 'QODER_PERSONAL_ACCESS_TOKEN', 'QODER_SDK_AUTH_PAYLOAD_FILE',
+      'QODER_AGENT_SDK_ENTRYPOINT', 'QODERCLI_SITE', 'QODER_ENV', 'QODER_SITES_ROOT',
+    ]);
+    for (const name of Object.keys(env)) {
+      if (overrides.has(name.toUpperCase())) delete env[name];
     }
 
     // Don't block all tools — the worker needs Read/Write/Bash for real tasks.
@@ -197,20 +131,17 @@ export class QoderSDKCore {
       spawnArgs.push('--reasoning-effort', this.effortLevel);
     }
     if (this.contextWindow) spawnArgs.push('--context-window', String(this.contextWindow));
-    const child = this._spawnCli(spawnArgs, {
+    const [executable, ...prefix] = this.command;
+    const child = spawn(executable, [...prefix, ...spawnArgs], {
       windowsHide: true,
       cwd: this.cwd,
       env: {
-        ...env,
-        ...(this.configDir ? {QODERCN_CONFIG_DIR: this.configDir, QODER_CONFIG_DIR: this.configDir} : {}),
-        // 仅国际版（authProfile=='qoder'）隔离档需要 HOME 重定向，避免 CLI 回退宿主 ~/.qoder
-        ...(this.configDir && this._profile.authProfile === 'qoder' ? {HOME: this.configDir} : {}),
-        // nativeProfile 原生鉴权与 QODER_AGENT_SDK_ENTRYPOINT 所需的 payload file 互斥（同时设会 exit 41）
-        ...(this._nativeProfile ? {} : {QODER_AGENT_SDK_ENTRYPOINT: 'sdk-ts'}),
+        ...env, ...this._profile.env,
+        QODERCN_CONFIG_DIR: this.configDir, QODER_CONFIG_DIR: this.configDir,
+        ...(this.product === 'qoder' ? {HOME: this.configDir} : {}),
         QODER_EXPOSE_TOKEN_USAGE: '1',
         QODER_AGENT_SDK_VERSION: this._profile.sdkVersion,
         QODER_AGENT_SDK_LANGUAGE: this._profile.language || 'zh-CN',
-        ...(this._payloadFile ? {QODER_SDK_AUTH_PAYLOAD_FILE: this._payloadFile} : {}),
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -409,19 +340,18 @@ export class QoderSDKCore {
       return;
     }
 
-    // CLI → Host: control_request (reverse callback — e.g. fetch_job_token)
+    // CLI → Host: control_request
     if (msg.type === 'control_request') {
       const subtype = msg.request?.subtype;
-      if (subtype === 'fetch_job_token') {
-        // Answer with the device token; may be requested multiple times.
-        this._sendControlResponse(msg.request_id, { token: this._tokenData.token });
-      } else if (subtype === 'can_use_tool') {
+      if (subtype === 'can_use_tool') {
         // accept_edits auto-approves its authorized tools inside the CLI. Remaining
         // callbacks require interactive approval, which this driver cannot grant.
         const decision = this.permissionMode === 'bypass_permissions'
           ? { behavior: 'allow', updatedInput: msg.request?.input ?? {} }
           : { behavior: 'deny', message: '该工具需要交互审批，当前权限档未授权。' };
         this._sendControlResponse(msg.request_id, decision);
+      } else {
+        this._sendControlResponse(msg.request_id, { error: `Unsupported Qoder callback: ${subtype}` });
       }
       return;
     }
@@ -480,15 +410,6 @@ export class QoderSDKCore {
       }
       return;
     }
-  }
-
-  /** Schedule a set_model control request for the next turn. */
-  async switchModel(modelId, opts = {}) {
-    if (!modelId) return { ok: false, reason: 'modelId required' };
-    const oldModel = this.modelId;
-    this.modelId = modelId;
-    if (opts.effortLevel != null) this.effortLevel = opts.effortLevel;
-    return { ok: true, oldModel, newModel: modelId, reason: 'runtime-switch' };
   }
 
   async sendTurn(content, attachments) {
@@ -579,10 +500,6 @@ export class QoderSDKCore {
     });
   }
 
-  async getSessionMessages() {
-    return { sessionId: this._sessionId, turnCount: this.turnIds.length };
-  }
-
   // Streamed assistant text of the current/last turn (never cleared on stop/kill/
   // exit): callers use it as the reply fallback when no native result body exists.
   getPartialReply() {
@@ -634,12 +551,9 @@ export class QoderSDKCore {
     }
     // Do NOT mark 'idle' — wait for 'exit' event to confirm stop.
     const pidGone = child ? await this._verifyPidGone(child.pid, 3000) : true;
-    if (this._payloadFile && existsSync(this._payloadFile)) {
-      try { rmSync(this._payloadFile); } catch {}
-    }
     const writesStopped = pidGone; // one-shot: 进程死了就停写
     const confirmationType = pidGone
-      ? (this._isLongConnection ? 'adapter_stop_request_sent' : 'process_tree_exit_and_writes_stopped')
+      ? 'process_tree_exit_and_writes_stopped'
       : 'stop_unconfirmed';
     return {
       stopped: pidGone,
@@ -697,17 +611,13 @@ export class QoderSDKCore {
     if (this._child) {
       try { this._child.kill(); } catch {}
     }
-    // Clean up payload file if it still exists
-    if (this._payloadFile && existsSync(this._payloadFile)) {
-      try { rmSync(this._payloadFile); } catch {}
-    }
     this._alive = false;
     this._state = 'exited';
   }
 
   getDiagnostics() {
     return {
-      cliPath: this.cliPath,
+      command: this.command,
       model: this.modelId,
       alive: this.isAlive(),
       state: this._state,
@@ -716,8 +626,6 @@ export class QoderSDKCore {
       sessionId: this._sessionId,
       turnIds: this.turnIds,
       resultSeq: this._resultSeq,
-      tokenPresent: !!this._tokenData?.token,
-      tokenExpiresAt: this._tokenData?.expiresAt || null,
     };
   }
 }

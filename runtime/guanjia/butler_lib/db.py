@@ -2,7 +2,6 @@
 """Unified SQLite persistence (WAL mode) for Guanjia runtime state."""
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 import time
@@ -14,7 +13,7 @@ from .runtime_config import data_dir
 from .runs_schema import DDL as _RUNS_DDL
 
 DB_FILENAME = "guanjia.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _BUSY_TIMEOUT_MS = 10_000
 
 _DDL = """
@@ -44,10 +43,7 @@ CREATE TABLE IF NOT EXISTS account_states (
     busy_until               REAL NOT NULL DEFAULT 0.0,
     skipped_until            REAL NOT NULL DEFAULT 0.0,
     skip_reason              TEXT NOT NULL DEFAULT '',
-    account_fail_count       INTEGER NOT NULL DEFAULT 0,
-    last_account_fail_at     REAL NOT NULL DEFAULT 0.0,
-    transient_fail_count     INTEGER NOT NULL DEFAULT 0,
-    model_fail_count_json    TEXT NOT NULL DEFAULT '{}',
+    failure_times_json       TEXT NOT NULL DEFAULT '{}',
     model_skipped_until_json TEXT NOT NULL DEFAULT '{}',
     last_launch_at           REAL NOT NULL DEFAULT 0.0,
     PRIMARY KEY (backend, account)
@@ -57,7 +53,6 @@ CREATE TABLE IF NOT EXISTS active_slots (
     run_id              TEXT PRIMARY KEY,
     backend             TEXT NOT NULL,
     account             TEXT NOT NULL,
-    slot_index          INTEGER NOT NULL DEFAULT 0,
     runner_pid          INTEGER,
     runner_create_time  INTEGER,
     acquired_at         REAL NOT NULL,
@@ -82,14 +77,6 @@ CREATE TABLE IF NOT EXISTS executor_policies (
     backend     TEXT PRIMARY KEY,
     policy_json TEXT NOT NULL,
     updated_at  REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS session_account_policies (
-    scope_hash  TEXT NOT NULL,
-    backend     TEXT NOT NULL,
-    policy_json TEXT NOT NULL,
-    updated_at  REAL NOT NULL,
-    PRIMARY KEY (scope_hash, backend)
 );
 
 CREATE TABLE IF NOT EXISTS model_catalogs (
@@ -117,11 +104,6 @@ def db_path(base_dir: Path | None = None) -> Path:
     return root / DB_FILENAME
 
 
-def scope_hash(scope: str) -> str:
-    """Hash a session scope key for SQLite storage."""
-    return hashlib.sha256(scope.encode("utf-8")).hexdigest()
-
-
 def _enable_wal(conn: sqlite3.Connection) -> None:
     # Switching journal modes needs an exclusive lock. SQLite can return BUSY
     # immediately on that lock promotion, even with its busy timeout set.
@@ -142,20 +124,36 @@ def _initialize(conn: sqlite3.Connection) -> None:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version == SCHEMA_VERSION:
         return
-    if version != 0:
+    if version not in (0, 1):
         raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
     _enable_wal(conn)
     try:
-        conn.executescript("BEGIN IMMEDIATE;\n" + _DDL + _RUNS_DDL)
+        conn.execute("BEGIN IMMEDIATE")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
+            for statement in (_DDL + _RUNS_DDL).split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+        elif version == 1:
+            conn.execute("DROP TABLE session_account_policies")
+            conn.execute("ALTER TABLE active_slots DROP COLUMN slot_index")
+            conn.execute("ALTER TABLE account_states ADD COLUMN failure_times_json TEXT NOT NULL DEFAULT '{}'")
+            for column in ("account_fail_count", "last_account_fail_at", "transient_fail_count", "model_fail_count_json"):
+                conn.execute(f"ALTER TABLE account_states DROP COLUMN {column}")
+            conn.execute("ALTER TABLE sessions DROP COLUMN meta_json")
+            for column in ("managed_previous_run_id", "session_scope", "pinned_backend", "pinned_account",
+                           "effort", "access", "dispatch_state", "error", "facts_json"):
+                conn.execute(f"ALTER TABLE runs DROP COLUMN {column}")
+            for column in ("prepared_at", "sent_at", "settled_at"):
+                conn.execute(f"ALTER TABLE attempts DROP COLUMN {column}")
+        elif version != SCHEMA_VERSION:
+            raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
+        if version != SCHEMA_VERSION:
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        elif version != SCHEMA_VERSION:
-            raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
         conn.commit()
     except Exception:
         conn.rollback()

@@ -211,9 +211,22 @@ try {
 out.elapsed_ms = Date.now() - t0;
 observe(null, out.dispatchState || (out.accepted ? 'completed' : out.stoppedByStop ? 'cancelled' : 'unknown'));
 if (a) {
-  try { a.child.stdin.end(); } catch {} // 优雅退出（常规退出路径），不 taskkill
-  await new Promise((r) => setTimeout(r, 4000));
-  out.teardown = { method: 'stdin end (regular exit path)', alive: a.isAlive() };
+  const child = a.child;
+  if (a.isAlive()) {
+    await new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(deadline);
+        child.off('exit', done);
+        child.stdin.off('error', done);
+        resolve();
+      };
+      const deadline = setTimeout(done, 4000);
+      child.once('exit', done);
+      child.stdin.once('error', done);
+      child.stdin.end();
+    });
+  }
+  out.teardown = { method: 'stdin end', alive: Boolean(a.isAlive()), pid: child?.pid ?? null };
 }
 console.log(JSON.stringify(out));
 process.exit(out.accepted ? 0 : 1);

@@ -2,8 +2,6 @@
 """Independent artifact and reply acceptance verification for orders."""
 from __future__ import annotations
 
-import json
-import re
 import subprocess
 from pathlib import Path
 
@@ -61,13 +59,13 @@ def accept_order(
     delivered_reply = isinstance(reply, str) and bool(reply.strip())
     if not has_declared_acceptance(order):
         state = contract.dispatch_state(receipt) if receipt else None
-        received = delivered_reply and state == contract.COMPLETED
+        completed = state == contract.COMPLETED and receipt.get("accepted") is True
         return {
-            "submitted": received,
+            "submitted": completed,
             "verified": None,
-            "pass": received,
+            "pass": completed,
             "artifacts": [],
-            "pass_basis": "reply_received_only",
+            "pass_basis": "reply_received_only" if delivered_reply else "native_completion",
             "replyIntegrity": reply_integrity(receipt),
         }
 
@@ -85,10 +83,7 @@ def accept_order(
         return scoped_file(p_raw, cwd)
 
     def _text(fp: Path) -> str:
-        try:
-            return fp.read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            return ""
+        return fp.read_text(encoding="utf-8", errors="replace")
 
     if order.get("expectedReply") is not None:
         actual = receipt.get("reply") if receipt else None
@@ -179,9 +174,12 @@ def accept_order(
                     timeout=120,
                     creationflags=NO_WINDOW,
                 )
-                okc, detail = proc.returncode == 0, f"exit={proc.returncode}"
-            except Exception as exc:
-                okc, detail = False, f"script_error:{exc}"
+                okc = proc.returncode == 0
+                detail = f"exit={proc.returncode}"
+                if not okc:
+                    detail += f" stderr={proc.stderr.decode('utf-8', errors='replace')}"
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                okc, detail = False, f"{type(exc).__name__}: {exc}"
             add(f"{label}:script", okc, f"cmd={cmd!r} {detail}")
         else:
             add(f"{label}:type", False, f"unknown acceptance type: {t}")
@@ -211,54 +209,4 @@ def accept_order(
         "diagnosticsFile": str(diagnostics_path),
         "pass_basis": "criteria_verified",
         "replyIntegrity": reply_integrity(receipt),
-    }
-
-
-_SCAN_IGNORE_DIRS = frozenset({
-    ".git", "__pycache__", ".pytest_cache", ".mypy_cache",
-    "node_modules", ".venv", "venv", ".tox", ".idea", "workcopies", "runs",
-    "dist", "build", "out", "target", ".next", ".nuxt", ".cache", "coverage",
-})
-
-
-def scan_workspace_artifacts(project_dir: Path, analysis: dict, t0: float) -> dict:
-    skip = {"agents.md", "order.json", "order-prompt.md", "butler-report.md"}
-    artifacts = []
-    sizes = {}
-    root_resolved = Path(project_dir).resolve()
-    for p in sorted(project_dir.rglob("*")):
-        try:
-            rel_parts = p.relative_to(project_dir).parts
-        except ValueError:
-            continue
-        if any(part in _SCAN_IGNORE_DIRS or part.startswith(".butler-workflow") for part in rel_parts[:-1]):
-            continue
-        if not p.is_file() or p.name.lower() in skip or not path_within_scoped(p, root_resolved, []):
-            continue
-        st = p.stat()
-        sizes[str(p)] = st.st_size
-        artifacts.append({"path": str(p), "mtime_ns": st.st_mtime_ns, "fresh_mtime": st.st_mtime >= t0})
-    goal = analysis.get("goal") or ""
-    kws = [
-        w
-        for w in re.findall(r"[A-Za-z]{2,}|[\u4e00-\u9fff]{2,6}", goal)
-        if w.lower() not in ("做", "一个", "小脚本", "把", "输出")
-    ]
-    kws = list(dict.fromkeys(kws))[:8]
-    checked = []
-    for a in artifacts:
-        try:
-            text = Path(a["path"]).read_text(encoding="utf-8", errors="replace").lower()
-        except Exception:
-            text = ""
-        checked.append({"path": a["path"], "keyword_hits": [k for k in kws if k.lower() in text]})
-    fresh = [a for a in artifacts if a["fresh_mtime"]]
-    ok = bool(fresh) and all(sizes[a["path"]] > 0 for a in fresh)
-    return {
-        "pass": ok,
-        "artifacts": artifacts,
-        "goal_keywords": kws,
-        "content_check": checked,
-        "anti_stale": "artifact mtime >= dispatch t0（防旧取现）",
-        "pass_basis": "artifact_scan",
     }

@@ -196,6 +196,7 @@ def _executor_row(key: str) -> dict:
         "installed": adapter.installed(),
         "installKeys": (["GUANJIA_BROWSER_EXECUTABLE"] if adapter.reply_only else [item.key for item in adapter.install_paths]),
         "replyOnlyExecutor": adapter.reply_only,
+        "quotaLayout": adapter.quota_layout,
         "catalogCapabilities": adapter.catalog_policy.panel_options(),
         "dependenciesReady": adapter.availability()["available"],
     }
@@ -232,13 +233,13 @@ def _picker_call(handler, args: dict) -> dict:
 
 def _picker_settings(scope: str | None, args: dict) -> dict:
     try:
-        return _tool_executor_settings(args, session_scope=scope)
+        return _tool_executor_settings(args)
     except _ToolError as exc:
         return {"error": exc.code, "detail": exc.detail, "isError": True}
 
 
-def _tool_executor_settings(args: dict, *, session_scope=None) -> dict:
-    return executor_settings.configure(_catalog_backend(args), args, session_scope=session_scope)
+def _tool_executor_settings(args: dict) -> dict:
+    return executor_settings.configure(_catalog_backend(args), args)
 
 
 def _picker_start_browser(args: dict) -> dict:

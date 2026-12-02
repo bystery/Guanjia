@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 import uuid
 from pathlib import Path
 
 from . import db, dispatch_contract
-from .run_results import derive_public_result
+from .run_outcome import RunOutcome
 from .storage import now_iso
 
 LIVE_STATES = ("queued", "running")
@@ -136,15 +135,13 @@ def insert_run(conn, root: Path, order: dict, *, at=None, record_created=True) -
     resolved_cwd = str(Path(cwd).resolve()) if isinstance(cwd, str) and cwd.strip() else cwd
     conn.execute(
         """INSERT INTO runs (run_id, request_id, run_root, task_id, parent_run_id, session_key,
-                 managed_previous_run_id, round, owner_session_id, session_scope, cwd, backend,
-                 pinned_backend, pinned_account, account, model, effort, access, goal, order_json,
+                 round, owner_session_id, cwd, backend, account, model, goal, order_json,
                  state, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
         (order["runId"], order["requestId"], str(Path(root).resolve()), order.get("taskId"),
-         order.get("parentRunId"), order.get("managedSessionId"), order.get("managedPreviousRunId"),
-         order.get("round"), order.get("ownerSessionId"), order.get("sessionScope"), resolved_cwd,
-         order.get("backend"), order.get("pinnedBackend"), order.get("pinnedAccount"), order.get("account"),
-         order.get("model"), order.get("effort"), order.get("access"), order.get("goal"), encode(order), at, at),
+         order.get("parentRunId"), order.get("managedSessionId"), order.get("round"), order.get("ownerSessionId"),
+         resolved_cwd, order.get("backend"), order.get("account"), order.get("model"), order.get("goal"),
+         encode(order), at, at),
     )
     if record_created:
         add_event(conn, order["runId"], "status", {"state": "queued"}, at=at)
@@ -158,6 +155,17 @@ def claim(run_id: str, pid: int, create_time: int | None) -> bool:
                WHERE run_id=? AND runner_pid IS NULL AND state='queued'""",
             (pid, create_time, now, now, run_id),
         ).rowcount == 1
+
+
+def update_order(order: dict) -> None:
+    with db.transaction() as conn:
+        changed = conn.execute(
+            """UPDATE runs SET order_json=?, backend=?, account=?, updated_at=?
+               WHERE run_id=? AND finished_at IS NULL""",
+            (encode(order), order["backend"], order["account"], time.time(), order["runId"]),
+        ).rowcount
+        if changed != 1:
+            raise RuntimeError(f"No live run to update: {order['runId']}")
 
 
 def set_queue_state(run_id: str, state: str, *, position=None, backend=None, account=None) -> None:
@@ -232,8 +240,8 @@ def prepare_attempt(run_id: str, backend: str, account: str, model: str | None) 
         attempt_id = uuid.uuid4().hex
         now = time.time()
         conn.execute(
-            """INSERT INTO attempts (attempt_id, run_id, seq, delivery, backend, account, model, prepared_at)
-               VALUES (?, ?, ?, 'not_sent', ?, ?, ?, ?)""", (attempt_id, run_id, seq, backend, account, model, now),
+            """INSERT INTO attempts (attempt_id, run_id, seq, delivery, backend, account, model)
+               VALUES (?, ?, ?, 'not_sent', ?, ?, ?)""", (attempt_id, run_id, seq, backend, account, model),
         )
         conn.execute(
             """UPDATE runs SET backend=?, account=?, model=?, state='running', started_at=coalesce(started_at, ?),
@@ -250,8 +258,7 @@ def mark_maybe_sent(attempt_id: str) -> bool:
             return False
         if attempt["delivery"] != "not_sent":
             raise RuntimeError(f"Attempt {attempt_id} is already {attempt['delivery']}")
-        conn.execute("UPDATE attempts SET delivery='maybe_sent', sent_at=? WHERE attempt_id=?",
-                     (time.time(), attempt_id))
+        conn.execute("UPDATE attempts SET delivery='maybe_sent' WHERE attempt_id=?", (attempt_id,))
         return True
 
 
@@ -295,8 +302,8 @@ def record_attempt_return(attempt_id: str, receipt: dict, *, proved_unsent: bool
         if retry:
             evidence["outcome"] = "not_sent"
             conn.execute(
-                "UPDATE attempts SET delivery='settled', settled_at=?, evidence_json=? WHERE attempt_id=?",
-                (now, encode(evidence), attempt_id),
+                "UPDATE attempts SET delivery='settled', evidence_json=? WHERE attempt_id=?",
+                (encode(evidence), attempt_id),
             )
         else:
             native, turn = native_ids(receipt)
@@ -321,8 +328,10 @@ def finish(conn, run_id: str, chain: dict, *, attempt_id=None, provisional=False
         return False
     receipt = chain.get("receipt") or {}
     order = order_of(row)
-    result = derive_public_result(receipt, chain, chain.get("order") or order)
-    state = result["status"]
+    outcome = RunOutcome.read(receipt, chain, chain.get("order") or order)
+    state = outcome.status
+    has_native_receipt = bool(receipt)
+    receipt = {**receipt, "runOutcome": outcome.document()}
     if row["finished_at"] is not None and (row["state"] != "unknown" or provisional
                                            or attempt_id is None or state == "unknown"):
         return False
@@ -348,20 +357,17 @@ def finish(conn, run_id: str, chain: dict, *, attempt_id=None, provisional=False
         add_event(conn, run_id, event["type"], event, at=now)
         meta["notification"] = event
     conn.execute(
-        """UPDATE runs SET state=?, accepted=?, dispatch_state=?, error_code=?, error=?, reply=?,
-                   native_session_id=?, receipt_json=?, acceptance_json=?, facts_json=?, result_meta_json=?,
+        """UPDATE runs SET state=?, accepted=?, error_code=?, reply=?,
+                   native_session_id=?, receipt_json=?, acceptance_json=?, result_meta_json=?,
                    cancel_state=CASE WHEN ?='cancelled' THEN 'confirmed' ELSE cancel_state END,
                    finished_at=?, updated_at=? WHERE run_id=?""",
-        (state, int(result["accepted"]), receipt.get("dispatchState"), chain.get("error"),
-         receipt.get("error"), chain.get("reply", receipt.get("reply")), native,
-         encode(receipt) if receipt else None,
-         encode(chain["acceptance"]) if "acceptance" in chain else None,
-         encode(receipt["facts"]) if "facts" in receipt else None, encode(meta),
+        (state, int(outcome.accepted), chain.get("error"), chain.get("reply", receipt.get("reply")), native,
+         encode(receipt), encode(chain["acceptance"]) if "acceptance" in chain else None, encode(meta),
          state, now, now, run_id),
     )
     delivery_state = (
         dispatch_contract.FAILED if dispatch_contract.site_terminal_failure(receipt)
-        else dispatch_contract.settlement_state(receipt) if receipt
+        else dispatch_contract.settlement_state(receipt) if has_native_receipt
         else state if state != dispatch_contract.UNKNOWN else None
     )
     if latest is not None and not provisional and latest["delivery"] != "settled" and delivery_state is not None:
@@ -371,8 +377,8 @@ def finish(conn, run_id: str, chain: dict, *, attempt_id=None, provisional=False
                 raise RuntimeError(f"Attempt {attempt_id} lacks explicit non-delivery proof")
             _confirm(conn, latest, receipt, now)
         conn.execute(
-            "UPDATE attempts SET delivery='settled', settled_at=?, evidence_json=? WHERE attempt_id=?",
-            (now, encode(evidence), attempt_id),
+            "UPDATE attempts SET delivery='settled', evidence_json=? WHERE attempt_id=?",
+            (encode(evidence), attempt_id),
         )
     if row["session_key"]:
         conn.execute(

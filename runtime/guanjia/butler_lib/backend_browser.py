@@ -7,10 +7,9 @@ resolution, evidence persistence, DispatchReceipt mapping, and ``recover_run``.
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import traceback
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from functools import partial
 from http.client import HTTPException
@@ -29,12 +28,11 @@ from .web_browser.cdp_stream import (CdpError, CommandTimeout, ConditionContract
                                      SessionClosed)
 from .web_browser.evidence import EvidenceStore, build_evidence_payload, sanitize_text
 from .web_browser.identity import sha256_text
-from .web_browser.journal import (RECONCILABLE_STATES, SCHEMA_JOURNAL, TERMINAL_STATES,
-                                  SendJournal, read_json)
+from .web_browser.journal import RECONCILABLE_STATES, SCHEMA_JOURNAL, SendJournal
 from .web_browser.lifecycle import (STATUS_BLOCKED, STATUS_FAILED, STATUS_FINISHED,
                                     STATUS_INTERRUPTED, STATUS_OBSERVATION_UNKNOWN,
                                     ChatLifecycle, LifecycleResult)
-from .storage import site_lock, write_json
+from .storage import site_lock
 
 _MODEL = "product-default"
 
@@ -179,6 +177,22 @@ async def _consult(adapter_class, port: int, conversation_url: str, recorded_tar
     """Resolve the tab (reuse recorded when alive, else open the conversation),
     then drive ChatLifecycle. ``tab_info`` is updated in place so the caller's
     cleanup knows exactly which tab we opened (①: only temporary tabs close)."""
+    with ExitStack() as interaction, ExitStack() as conversation:
+        chat_id = adapter_class.chat_id_from_url(conversation_url)
+        if chat_id:
+            _lock_conversation(conversation, adapter_class.site_id, chat_id, evidence)
+        if not resume:
+            interaction.enter_context(_site_dispatch_lock(adapter_class.site_id, evidence))
+        return await _consult_tab(
+            adapter_class, port, conversation_url, recorded_target_id, prompt, request_id,
+            evidence, timeout_s, resume, tab_info, interaction, conversation, chat_id, attachments=attachments,
+        )
+
+
+async def _consult_tab(adapter_class, port: int, conversation_url: str, recorded_target_id,
+                       prompt: str, request_id: str, evidence: EvidenceStore,
+                       timeout_s, resume: bool, tab_info: dict, interaction: ExitStack,
+                       conversation: ExitStack, chat_id: str | None, *, attachments=None):
     origin = _origin(conversation_url)
     target_id = None
     if recorded_target_id and await _tab_alive(port, recorded_target_id, origin, evidence):
@@ -196,21 +210,28 @@ async def _consult(adapter_class, port: int, conversation_url: str, recorded_tar
         adapter = adapter_class(tab, target_url=conversation_url, target_id=target_id)
   # timeout_s=None -> completion-driven (math.inf inside the core); the
   # per-probe CDP budgets still apply. No fixed blind sleep.
-        lc = ChatLifecycle(adapter, evidence=evidence, timeout_s=timeout_s, interval_s=0.4)
+        def finish_interaction(journal: SendJournal) -> None:
+            identity = {**journal.data["identity"], "port": port, "targetId": target_id}
+            journal.update(identity=identity)
+            if identity.get("chatId") and not chat_id:
+                _lock_conversation(conversation, adapter.site_id, identity["chatId"], evidence)
+            interaction.close()
+
+        lc = ChatLifecycle(adapter, evidence=evidence, timeout_s=timeout_s, interval_s=0.4,
+                           on_bound=finish_interaction)
         if resume:
   # ② reconcile the original chat by identity; NEVER resends.
             return await lc.recover(prompt=prompt, request_id=request_id)
   # continue 模式的会话身份钉子：期望 chatId 由适配器从记录的会话 URL 解析；
   # 新对话（基址 /app）解析为 None，生命周期层自然跳过该门。
-        expected_chat_id = adapter.chat_id_from_url(conversation_url)
   # Authorized materials reach the lifecycle upload entry; empty keeps
   # the plain call so the attachments=None default stays compatible.
         if attachments:
             return await lc.run(prompt, request_id=request_id,
                                 attachments=list(attachments),
-                                expected_chat_id=expected_chat_id)
+                                expected_chat_id=chat_id)
         return await lc.run(prompt, request_id=request_id,
-                            expected_chat_id=expected_chat_id)
+                            expected_chat_id=chat_id)
 
 
 _SITE_LOCK_TIMEOUT_S = 600.0
@@ -221,25 +242,30 @@ _RECONCILE_OBSERVE_TIMEOUT_S = 15.0
 class _SiteLockTimeout(TimeoutError):
     """区分 site_lock 排队超时与 consult 执行期超时（后者交由 _classify 处理）。"""
 
-@contextmanager
-def _site_dispatch_lock(journal_path: Path, site: str, evidence: EvidenceStore,
-                        *, phase: str, lock_timeout_s: float | None = None):
-    """同站派工互斥包装：仅将锁等待超时转为 _SiteLockTimeout。"""
-    timeout_s = _SITE_LOCK_TIMEOUT_S if lock_timeout_s is None else lock_timeout_s
-    lock_path = _data_dir() / "locks" / ("web-%s.lock" % site)
-    evidence.log("site lock acquire (%s): %s" % (phase, lock_path.name))
+
+def _lock_conversation(stack: ExitStack, site: str, chat_id: str,
+                       evidence: EvidenceStore | None = None) -> None:
+    key = sha256_text(chat_id)
+    path = _data_dir() / "locks" / f"web-{site}-{key}.lock"
     try:
-        lock = site_lock(lock_path, timeout_s=timeout_s)
-        lock.__enter__()
+        stack.enter_context(site_lock(path, timeout_s=0))
     except TimeoutError as exc:
-        evidence.log("site lock timeout (%s): %s" % (phase, exc))
-        raise _SiteLockTimeout("site lock not acquired within %.0fs: %s"
-                               % (timeout_s, lock_path)) from exc
-    try:
-        evidence.log("site lock acquired (%s)" % phase)
+        if evidence is not None:
+            evidence.log("conversation lock busy: %s" % exc)
+        raise _SiteLockTimeout(str(exc)) from exc
+
+
+@contextmanager
+def _site_dispatch_lock(site: str, evidence: EvidenceStore):
+    """Serialize page input only, releasing the site after the turn is bound."""
+    lock_path = _data_dir() / "locks" / ("web-%s.lock" % site)
+    with ExitStack() as lock:
+        try:
+            lock.enter_context(site_lock(lock_path, timeout_s=_SITE_LOCK_TIMEOUT_S))
+        except TimeoutError as exc:
+            evidence.log("site interaction lock timeout: %s" % exc)
+            raise _SiteLockTimeout(str(exc)) from exc
         yield
-    finally:
-        lock.__exit__(None, None, None)
 
 
 async def _recover_no_tab(evidence: EvidenceStore, journal: SendJournal, request_id: str):
@@ -384,15 +410,13 @@ def _receipt(result, evidence: EvidenceStore, journal_path: Path) -> DispatchRec
         receipt = {"accepted": True, "dispatchState": COMPLETED, "requestAccepted": True,
                    **_reply_integrity(result.reply_text, complete=True),
                    "contentPreserved": bool(result.content_preserved), **common}
-        # 配额/订阅罐头回复仅标注 deliveryUncertain 提醒核对，不改写 completed 终态
-        uncertainty = detect_quota_prompt_reply(result.reply_text)
-        if uncertainty is not None:
-            receipt["deliveryUncertain"] = True
-            receipt["deliveryUncertainty"] = uncertainty
-            receipt["warnings"] = [*(common.get("warnings") or []),
-                                   QUOTA_PROMPT_REPLY_WARNING]
+        quota_warning = detect_quota_prompt_reply(result.reply_text)
+        if quota_warning is not None:
+            receipt["warnings"] = [*(common.get("warnings") or []), {
+                "code": "W_QUOTA_PROMPT_REPLY", "message": QUOTA_PROMPT_REPLY_WARNING, **quota_warning,
+            }]
             evidence.log("quota-prompt suspected: pattern=%s snippet=%r"
-                         % (uncertainty["matchedPattern"], uncertainty["snippet"]))
+                         % (quota_warning["matchedPattern"], quota_warning["snippet"]))
         return receipt
 
     if status == STATUS_OBSERVATION_UNKNOWN:
@@ -457,10 +481,9 @@ def _exception_receipt(
     diag_path = _write_diag(evidence, stage, exc)
     journal = SendJournal.load(journal_path)
     sent = journal is not None and journal.may_have_sent
-    terminal = journal is not None and journal.state in TERMINAL_STATES
     partial = evidence.read_reply() if include_partial else None
     extra = _reply_integrity(partial, complete=False) if partial else {}
-    if sent and not terminal:
+    if sent:
         accepted_flag = bool(
             journal.data.get("acceptedAt")
             or journal.data.get("state") in ("native_accepted", "observing", "observed")
@@ -471,6 +494,10 @@ def _exception_receipt(
             "requestAccepted": accepted_flag,
             "error_code": _classify(exc),
             "error": _safe_error(stage, exc),
+            "stage": stage,
+            "exception": type(exc).__name__,
+            "deliveryUncertain": True,
+            "readOnlyRecovery": True,
             "diagnostics": diag_path,
             "native_session_id": (journal.data.get("identity") or {}).get("chatUrl"),
             "browserEvidenceDir": str(evidence.dir),
@@ -484,6 +511,8 @@ def _exception_receipt(
             "requestAccepted": False,
             "error_code": _classify(exc),
             "error": _safe_error(stage, exc),
+            "stage": stage,
+            "exception": type(exc).__name__,
             "diagnostics": diag_path,
             "browserEvidenceDir": str(evidence.dir),
             **extra,
@@ -518,6 +547,14 @@ def _cleanup_temp_tab(
 
 def _run(adapter_class, url: str, prompt: str, _cwd: Path, run_dir: Path,
          profile: ExecutionProfile, timeout_s: int | None, *, attachments=None) -> DispatchReceipt:
+    directory = Path(run_dir)
+    with site_lock(directory / "browser" / "observation.lock"):
+        return _run_locked(adapter_class, url, prompt, directory, profile, timeout_s,
+                           attachments=attachments)
+
+
+def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
+                profile: ExecutionProfile, timeout_s: int | None, *, attachments=None) -> DispatchReceipt:
     # Never change or claim to verify the website's chosen model / thinking mode.
     # An explicit non-default request is refused instead of being silently ignored.
     if (profile.get("model") != _MODEL or
@@ -590,10 +627,9 @@ def _run(adapter_class, url: str, prompt: str, _cwd: Path, run_dir: Path,
   # OS 在持锁进程退出时自动释放）；跨站不受影响。排队超时 → 诚实回执。
         site = getattr(adapter_class, "site_id", "") or "web"
         try:
-            with _site_dispatch_lock(journal_path, site, evidence, phase="queue"):
-                result = asyncio.run(_consult(adapter_class, port, conversation_url, recorded_target,
-                                              prompt, request_id, evidence, timeout_s, resume, tab_info,
-                                              attachments=attachments))
+            result = asyncio.run(_consult(adapter_class, port, conversation_url, recorded_target,
+                                          prompt, request_id, evidence, timeout_s, resume, tab_info,
+                                          attachments=attachments))
         except _SiteLockTimeout:
   # 只拦截排队超时（锁从未获得 = 确实未开页面、未发送）；consult 执行期
   # 的 TimeoutError 原样穿透，由 _classify → E_BROWSER_TIMEOUT 如实上报。
@@ -644,11 +680,21 @@ def _run(adapter_class, url: str, prompt: str, _cwd: Path, run_dir: Path,
 
 
 def recover_run(run_dir: Path, *, timeout_s=None, reconcile=False) -> DispatchReceipt:
-    """Recover an existing web run from browser/journal.json without resending.
-
-    ``reconcile=True`` caps site-lock/observation waits for synchronous MCP queries.
-    """
+    """Recover a run under the same journal ownership as its original observer."""
     run_dir = Path(run_dir)
+    journal_path = run_dir / "browser" / "journal.json"
+    if not journal_path.is_file():
+        raise RecoverError("E_NO_JOURNAL", "run_dir 无 browser/journal.json")
+    lock_timeout = _RECONCILE_LOCK_TIMEOUT_S if reconcile else _SITE_LOCK_TIMEOUT_S
+    with ExitStack() as lock:
+        try:
+            lock.enter_context(site_lock(journal_path.with_name("observation.lock"), timeout_s=lock_timeout))
+        except TimeoutError as exc:
+            raise RecoverError("E_SITE_QUEUE_TIMEOUT", f"该 run 正由另一进程对账: {run_dir.name}") from exc
+        return _recover_locked(run_dir, timeout_s=timeout_s, reconcile=reconcile)
+
+
+def _recover_locked(run_dir: Path, *, timeout_s, reconcile) -> DispatchReceipt:
     journal_path = run_dir / "browser" / "journal.json"
     journal = SendJournal.load(journal_path)
     if journal is None:
@@ -665,14 +711,9 @@ def recover_run(run_dir: Path, *, timeout_s=None, reconcile=False) -> DispatchRe
     evidence.log("recover_run state=%s site=%s reconcile=%s (reconcile only, never resend)"
                  % (journal.state, site, reconcile))
 
-    if reconcile:
-        effective_timeout = timeout_s if timeout_s is not None else _RECONCILE_OBSERVE_TIMEOUT_S
-        lock_timeout = _RECONCILE_LOCK_TIMEOUT_S
-    else:
-        effective_timeout = timeout_s
-        lock_timeout = None
+    effective_timeout = _RECONCILE_OBSERVE_TIMEOUT_S if reconcile and timeout_s is None else timeout_s
     receipt = _reconcile_run(run_dir, journal, adapter_class, evidence, request_id,
-                             effective_timeout, lock_timeout_s=lock_timeout)
+                             effective_timeout)
   # keep the dispatch identity the original receipt carried (never fabricate)
     row = runs_store.get(run_dir.name)
     prior = (runs_store.decode(row["receipt_json"]) if row is not None else None) or {}
@@ -687,8 +728,7 @@ def recover_run(run_dir: Path, *, timeout_s=None, reconcile=False) -> DispatchRe
 
 
 def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
-                   evidence: EvidenceStore, request_id: str, timeout_s,
-                   *, lock_timeout_s=None) -> DispatchReceipt:
+                   evidence: EvidenceStore, request_id: str, timeout_s) -> DispatchReceipt:
     """Reconciliation body of recover_run: returns the recovered receipt."""
     journal_path = run_dir / "browser" / "journal.json"
     site = journal.data.get("site") or (journal.data.get("identity") or {}).get("site") or ""
@@ -723,20 +763,13 @@ def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
             port = (stored_port if isinstance(stored_port, int) and 1 <= stored_port <= 65535
                     else transport.debug_port())
             stage = "recover_consult"
-  # 恢复路径与全新派工抢同一站点页面，共用 per-site 锁；对账模式
-  # （lock_timeout_s 非 None）把排队等待钳到短预算——锁忙即放弃对账。
-            lock_wait = _SITE_LOCK_TIMEOUT_S if lock_timeout_s is None else lock_timeout_s
-            site = getattr(adapter_class, "site_id", "") or "web"
             try:
-                with _site_dispatch_lock(journal_path, site, evidence, phase="recover",
-                                         lock_timeout_s=lock_timeout_s):
-                    result = asyncio.run(_consult(adapter_class, port, conversation_url,
-                                                  ident.get("targetId"), None, request_id,
-                                                  evidence, timeout_s, True, tab_info))
+                result = asyncio.run(_consult(adapter_class, port, conversation_url,
+                                              ident.get("targetId"), None, request_id,
+                                              evidence, timeout_s, True, tab_info))
             except _SiteLockTimeout as exc:
                 raise RecoverError("E_SITE_QUEUE_TIMEOUT",
-                                   "同一站点已有派工在执行，排队 %ds 未获得执行权；稍后恢复"
-                                   % int(lock_wait)) from exc
+                                   "同一会话已有派工在执行；稍后恢复") from exc
             _record_port(journal_path, port, tab_info.get("target_id"))
         final_status = result.status
         stage = "persist_evidence"
@@ -758,7 +791,7 @@ def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
 
 def _settle_recovered(run_dir: Path, receipt: DispatchReceipt) -> None:
     """Atomic settlement in SQLite after recovery."""
-    from .run_results import derive_public_result
+    from .run_outcome import RunOutcome
     run_id = run_dir.name
     row = runs_store.get(run_id)
     if row is None:
@@ -767,13 +800,14 @@ def _settle_recovered(run_dir: Path, receipt: DispatchReceipt) -> None:
     order = runs_store.order_of(row) or chain.get("order") or {"runId": run_id}
     # The previous accepted flag described the old observation. Keep its artifact evidence.
     chain.pop("accepted", None)
-    public = derive_public_result(receipt, chain, order)
+    outcome = RunOutcome.settle(receipt, chain, order)
+    receipt["runOutcome"] = outcome.document()
     updated = {**chain, "schema": chain.get("schema") or "butler-entry-execution/1",
                "runId": run_id, "receipt": receipt,
                "reply": receipt.get("reply", chain.get("reply")),
                "native_session_id": receipt.get("native_session_id") or chain.get("native_session_id"),
-               "recovered": True, "order": order, "accepted": public["accepted"],
-               "publicResult": public, "status": public["status"]}
+               "recovered": True, "order": order, "accepted": outcome.accepted,
+               "status": outcome.status}
     updated["error"] = None if updated["accepted"] else (receipt.get("error_code") or chain.get("error"))
     updated["one_line_report"] = ("网页恢复对账：dispatchState=%s（重连原标签页核实，未重发）"
                                   % receipt.get("dispatchState"))

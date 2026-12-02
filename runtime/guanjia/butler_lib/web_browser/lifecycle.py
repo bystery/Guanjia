@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -58,7 +59,8 @@ class ChatLifecycle:
                  acceptance_timeout_s: float = 20.0, acceptance_interval_s: float = 0.5,
                  stable_samples: int = 2, probe_timeout_s: float = 10.0,
                  attachment_max_bytes: int = 100 * 1024 * 1024,
-                 upload_timeout_s: float = 60.0, upload_interval_s: float = 0.5):
+                 upload_timeout_s: float = 60.0, upload_interval_s: float = 0.5,
+                 on_bound: Callable[[SendJournal], None] | None = None):
         self.adapter = adapter
         self.evidence = evidence
         if journal_path is not None:
@@ -76,6 +78,7 @@ class ChatLifecycle:
         self.acceptance_interval_s = acceptance_interval_s
         self.stable_samples = stable_samples
         self.probe_timeout_s = probe_timeout_s
+        self._on_bound = on_bound
   # Local safety cap for attachments; a site adapter may declare a smaller
   # known limit via upload_capability["max_file_size"].
         self._attachments = _att.AttachmentContext(
@@ -104,6 +107,8 @@ class ChatLifecycle:
             return self._result(STATUS_BLOCKED, exc.error_code, str(exc), request_id=request_id)
         except Exception as exc:  # never fabricate success; classify by journal truth
             journal = SendJournal.load(self.journal_path, clock=self._clock)
+            if self.evidence is not None:
+                self.evidence.log(f"[{request_id}] {traceback.format_exc()}")
             if journal is not None and journal.may_have_sent and not is_terminal(journal.state):
                 return self._unknown(journal, "E_INTERNAL",
                                      "%s: %s" % (type(exc).__name__, exc), request_id=request_id)
@@ -233,6 +238,8 @@ class ChatLifecycle:
         if files:
             _att.bind_attachments(self._attachments, journal, user_ref or {}, binding)
         self._refresh_chat_identity(journal, binding.conversation_id)
+        if self._on_bound is not None:
+            self._on_bound(journal)
         return await self._observe(journal, binding, prompt, request_id)
 
     async def _send_fine(self, journal: SendJournal, prompt: str, request_id: str,
@@ -681,6 +688,10 @@ class ChatLifecycle:
         content_preserved = getattr(result, "content_preserved", None)
         if content_preserved is None:
             content_preserved = bool(getattr(frame, "content_preserved", False)) if frame is not None else False
+        warnings = [
+            {"code": "W_REPLY_EXTRACTION", "detail": detail}
+            for detail in getattr(result, "extraction_warnings", ())
+        ]
         assistant_message = {**ident.to_dict(), "length": len(text),
                              "replyId": getattr(result, "reply_id", None)}
         reply_path = ""
@@ -702,7 +713,7 @@ class ChatLifecycle:
   # journal only claims observed AFTER evidence is persisted + verified
         journal.transition("observed", observedAt=observed_at, assistantMessage=assistant_message,
                            terminal=terminal, replyPath=reply_path, replySha256=reply_sha,
-                           contentPreserved=bool(content_preserved))
+                           contentPreserved=bool(content_preserved), warnings=warnings)
         self._log(journal, "observed: reply persisted + integrity verified (sha=%s)" % reply_sha[:12])
         self._record_identity(journal, chat_id=chat_id or None,
                               assistant_msg_id=assistant_message.get("assistantKey"))
@@ -712,6 +723,7 @@ class ChatLifecycle:
                             raw_html=raw_html, content_preserved=bool(content_preserved),
                             completion_evidence=terminal, assistant_message=assistant_message,
                             site_terminal=terminal,
+                            warnings=warnings,
                             observation={"polls": recorder.polls, "cursor": self._cursor(journal, recorder)})
 
   # -- recovery (NEVER sends) ----------------------------------------------
@@ -803,12 +815,9 @@ class ChatLifecycle:
         assistant = journal.data.get("assistantMessage") or {}
         reply_path = journal.data.get("replyPath") or ""
         text = ""
-        if reply_path and Path(reply_path).is_file():
-            try:
-                with Path(reply_path).open("r", encoding="utf-8", newline="") as fh:
-                    text = fh.read()
-            except OSError:
-                text = ""
+        if reply_path:
+            with Path(reply_path).open("r", encoding="utf-8", newline="") as fh:
+                text = fh.read()
         elif self.evidence is not None:
             text = self.evidence.read_reply() or ""
         sha = journal.data.get("replySha256") or assistant.get("textSha256") or (sha256_text(text) if text else "")
@@ -817,6 +826,7 @@ class ChatLifecycle:
                             assistant_message=assistant, site_terminal=journal.data.get("terminal") or {},
                             completion_evidence=journal.data.get("terminal") or {},
                             content_preserved=bool(journal.data.get("contentPreserved", False)),
+                            warnings=journal.data.get("warnings") or [],
                             cached=True, recovered=True,
                             observation={"cursor": journal.data.get("cursor") or {}})
 

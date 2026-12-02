@@ -44,8 +44,10 @@ def render_dispatch_prompt(order: dict) -> str | None:
     if context := order.get("projectContext"):
         lines.append(f"背景资料（仅供参考，任务以下方目标为准）：\n{context}\n背景结束。")
     if attachments := order.get("attachments"):
-        lines.append("授权材料（用户已授权发送给本执行者的文件绝对路径，须完整读取/审查，不得忽略）：")
+        lines.append("随单附带文件（完整路径清单，请一并查看；同时可按需查阅工作目录内其他相关文件）：")
         lines.extend(f"- {p}" for p in attachments)
+    if not (order.get("managedSession") and order.get("expectedReply")):
+        lines.append("不要吝啬思考，自主选择最佳实现方式；只围绕下方目标推进。")
     lines.append(f"任务目标：\n{goal}")
 
     extra = order.get("allowedPaths") or []
@@ -62,7 +64,7 @@ def render_dispatch_prompt(order: dict) -> str | None:
     if order.get("managedSession") and order.get("expectedReply"):
         lines.append("最终只回复任务要求的内容；验收按全文精确比对，不要附加标题、解释或前后缀。")
     else:
-        lines.append("在会话中直接回复结果。")
+        lines.append("在会话中直接回复核心改动点与结果。")
 
     if order.get("reportChildren") and (path := order.get("childReportsFile")):
         lines.append(

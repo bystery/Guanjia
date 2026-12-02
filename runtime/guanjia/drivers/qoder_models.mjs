@@ -1,12 +1,8 @@
 import { pathToFileURL } from 'node:url';
-import { QoderSDKAdapter as QoderCN } from '../bridges/qoder_sdk_qodercn.mjs';
-import { QoderSDKAdapter as QoderWork } from '../bridges/qoder_sdk_workcn.mjs';
-import { QoderSDKAdapter as QoderIntl } from '../bridges/qoder_sdk_qoder.mjs';
+import { QoderSDKCore } from '../bridges/qoder_sdk_core.mjs';
 
-const ADAPTERS = { qoder_cn: QoderCN, qoderwork_cn: QoderWork, qoder: QoderIntl };
-
-function requestModels(adapter, fetchStrategy, uid) {
-  const id = adapter._sendControl('get_models', { fetchStrategy, ...(uid ? { uid } : {}) });
+function requestModels(adapter) {
+  const id = adapter._sendControl('get_models', { fetchStrategy: 'live' });
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       adapter._pendingControlResolve.delete(id);
@@ -14,7 +10,11 @@ function requestModels(adapter, fetchStrategy, uid) {
     }, 8000);
     adapter._pendingControlResolve.set(id, response => {
       clearTimeout(timer);
-      resolve(response?.subtype === 'success' ? response.response?.models : null);
+      if (response?.subtype === 'success' && Array.isArray(response.response?.models)) {
+        resolve(response.response.models);
+      } else {
+        reject(new Error(adapter._redactAuth(JSON.stringify(response))));
+      }
     });
   });
 }
@@ -23,9 +23,9 @@ export function modelRows(models) {
   if (!Array.isArray(models)) return [];
   return models.flatMap(model => {
     const key = model?.modelId || model?.value;
-    if (typeof key !== 'string' || !key || key.length > 120) return [];
+    if (typeof key !== 'string' || !key) return [];
     const name = typeof model.displayName === 'string' && model.displayName.trim()
-      ? model.displayName.trim().slice(0, 120) : key;
+      ? model.displayName.trim() : key;
     const rate = Number.isFinite(model.priceFactor) && model.priceFactor >= 0 ? model.priceFactor : null;
     const efforts = Array.isArray(model.efforts) ? model.efforts.filter(value => typeof value === 'string') : [];
     if (model.supportsDisabled === true && !efforts.includes('disabled')) efforts.push('disabled');
@@ -40,29 +40,18 @@ export function modelRows(models) {
 }
 
 async function main(config) {
-  const Adapter = ADAPTERS[config.product];
-  if (!Adapter) throw new Error(`Unknown Qoder product: ${config.product}`);
-  const adapter = new Adapter({
-    cliPath: config.command.join('|'), cwd: config.cwd, configDir: config.profile || config.cwd,
-    nativeProfile: Boolean(config.profile), authDir: config.authDir,
+  const adapter = new QoderSDKCore({
+    product: config.product, command: config.command, cwd: config.cwd, configDir: config.profile,
     modelId: 'Auto', permissionMode: 'accept_edits',
   });
   try {
     await adapter.start();
-    // Bind the catalogue request to the same desktop identity as the SDK's
-    // fetch_job_token callback. Warm that identity's native cache before refresh.
-    const id = adapter._tokenData?.user?.id;
-    const uid = typeof id === 'string' || typeof id === 'number' ? String(id) : null;
-    if (uid) await requestModels(adapter, 'cache', uid);
-    const models = modelRows(await requestModels(adapter, 'live', uid));
+    const models = modelRows(await requestModels(adapter));
     return { models, reason: models.length ? null : 'empty' };
   } catch (error) {
-    if (error?.code === 'E_ACCOUNT_AUTH_REQUIRED') return { models: [], reason: 'authentication' };
-    return { models: [], reason: /timeout/i.test(String(error?.message)) ? 'timeout' : 'cli' };
+    return { models: [], reason: error?.code || error?.name, error: adapter._redactAuth(error?.stack || error) };
   } finally {
-    if (adapter._child) {
-      try { await adapter.stopTurn(); } catch {}
-    }
+    if (adapter._child) await adapter.stopTurn();
   }
 }
 
@@ -71,7 +60,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
     console.log(JSON.stringify(await main(JSON.parse(input))));
-  } catch {
-    console.log(JSON.stringify({ models: [], reason: 'cli' }));
+  } catch (error) {
+    console.error(String(error?.stack || error).replace(/eyJ[A-Za-z0-9_.=-]+/g, '[redacted]'));
+    process.exitCode = 1;
   }
 }

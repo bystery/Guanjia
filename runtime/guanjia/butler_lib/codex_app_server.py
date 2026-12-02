@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -37,29 +38,19 @@ _ISOLATION_KEYS = ("CODEX_HOME", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
                    "TEMP", "TMP")
 _HOST_AUTH_KEYS = ("OPENAI_API_KEY", "CODEX_API_KEY")
 
-# codexErrorInfo 结构化码（大小写不敏感子串）→ 契约错误类别；顺序即优先级。
-_ENUM_KINDS: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("version_required",), "upgrade"),
-    (("deactivated_workspace",), "auth"),
-    (("serveroverloaded", "flexunavailable", "responsestreamdisconnected"), "transient"),
-    (("ratelimitexceeded",), "rate_limit"),
-    (("usagelimitexceeded", "sessionbudgetexceeded"), "exhausted"),
-    (("unauthorized",), "auth"),
-)
-# HTTP 状态码按结构化字段与文案边界兜底；裸数字只认词边界，防 token 数误伤。
-_STATUS_KINDS: tuple[tuple[str, str], ...] = (
-    (r'"(?:httpstatuscode|statuscode|code)"\s*:\s*"?426\b', "upgrade"),
-    (r'"httpstatuscode"\s*:\s*5\d\d', "transient"),
-    (r'"httpstatuscode"\s*:\s*401', "auth"),
-    (r'"httpstatuscode"\s*:\s*402', "exhausted"),
-    (r'"httpstatuscode"\s*:\s*429', "rate_limit"),
-)
-_TEXT_KINDS: tuple[tuple[str, str], ...] = (
-    ("token expired", "auth"), ("not logged in", "auth"), ("unauthoriz", "auth"),
-    ("usage limit", "exhausted"), ("quota", "exhausted"), ("insufficient", "exhausted"),
-    ("rate limit", "rate_limit"), ("too many requests", "rate_limit"),
-)
-_BARE_STATUS = ((r"\bhttp 426\b", "upgrade"), (r"\b401\b", "auth"), (r"\b402\b", "exhausted"), (r"\b429\b", "rate_limit"))
+_ERROR_KINDS = {
+    "versionrequired": "upgrade",
+    "deactivatedworkspace": "auth",
+    "unauthorized": "auth",
+    "serveroverloaded": "transient",
+    "flexunavailable": "transient",
+    "responsestreamdisconnected": "transient",
+    "ratelimitexceeded": "rate_limit",
+    "usagelimitexceeded": "exhausted",
+    "sessionbudgetexceeded": "exhausted",
+}
+_HTTP_KINDS = {401: "auth", 402: "exhausted", 426: "upgrade", 429: "rate_limit"}
+
 
 # 服务端带 id 的请求必须应答，否则 app-server 会等回复把连接挂死。
 # 审批/扩权类一律按原沙箱继续，绝不冒充用户批准扩权。
@@ -100,22 +91,30 @@ def env_for(home, extra: dict | None = None) -> dict:
 
 
 def classify_error(error) -> str | None:
-    """JSON-RPC 错误 / TurnError / 纯文本 → "auth"|"exhausted"|"rate_limit"|None。
-    结构化枚举码 → HTTP 状态码字段 → message 文案 → 裸状态码词边界。"""
-    text = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False, default=str)
-    lowered = text.casefold()
-    for markers, kind in _ENUM_KINDS:
-        if any(marker in lowered for marker in markers):
-            return kind
-    for pattern, kind in _STATUS_KINDS:
-        if re.search(pattern, lowered):
-            return kind
-    for marker, kind in _TEXT_KINDS:
-        if marker in lowered:
-            return kind
-    for pattern, kind in _BARE_STATUS:
-        if re.search(pattern, lowered):
-            return kind
+    """Interpret the native JSON-RPC code, Codex error enum and HTTP status."""
+    if not isinstance(error, dict):
+        return None
+    data = error.get("data")
+    frames = [error, data] if isinstance(data, dict) else [error]
+    for frame in tuple(frames):
+        info = frame.get("codexErrorInfo")
+        keys = tuple(info) if isinstance(info, dict) else (info,)
+        for key in (*keys, frame.get("code")):
+            if isinstance(key, str):
+                kind = _ERROR_KINDS.get(re.sub(r"[^a-z]", "", key.casefold()))
+                if kind:
+                    return kind
+        if isinstance(info, dict):
+            frames.extend(value for value in info.values() if isinstance(value, dict))
+    for frame in frames:
+        for key in ("httpStatusCode", "httpStatus", "statusCode", "code"):
+            value = frame.get(key)
+            if type(value) is int or (isinstance(value, str) and value.isascii() and value.isdigit()):
+                status = int(value)
+                if status in _HTTP_KINDS:
+                    return _HTTP_KINDS[status]
+                if 500 <= status <= 599:
+                    return "transient"
     return None
 
 
@@ -227,6 +226,8 @@ class AppServerSession:
         self.proc = proc
         self._frames: list[dict] = []
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._log_lock = threading.Lock()
         self._next_id = 1
         self._eof = False
         self.stderr_tail: deque = deque(maxlen=40)
@@ -235,18 +236,21 @@ class AppServerSession:
             try:
                 io_log.parent.mkdir(parents=True, exist_ok=True)
             except OSError:
+                logging.getLogger(__name__).exception("Codex I/O log unavailable: %s", io_log)
                 self._io_log = None
         threading.Thread(target=self._read_stdout, daemon=True).start()
         threading.Thread(target=self._read_stderr, daemon=True).start()
 
     def _log(self, direction: str, line: str) -> None:
-        if self._io_log is None:
-            return
-        try:
-            with self._io_log.open("a", encoding="utf-8") as handle:
-                handle.write(f"{direction} {line}\n")
-        except OSError:
-            pass
+        with self._log_lock:
+            if self._io_log is None:
+                return
+            try:
+                with self._io_log.open("a", encoding="utf-8") as handle:
+                    handle.write(f"{direction} {redact(line)}\n")
+            except OSError:
+                logging.getLogger(__name__).exception("Codex I/O log write failed: %s", self._io_log)
+                self._io_log = None
 
     def _read_stdout(self) -> None:
         try:
@@ -263,26 +267,33 @@ class AppServerSession:
                     with self._lock:
                         self._frames.append(frame)
         finally:
-            self._eof = True
+            with self._lock:
+                self._eof = True
 
     def _read_stderr(self) -> None:
         try:
             for raw in self.proc.stderr:
                 line = raw.decode("utf-8", "replace").strip()
                 if line:
-                    self.stderr_tail.append(line)
+                    with self._lock:
+                        self.stderr_tail.append(line)
         except (OSError, ValueError):
             pass
 
     def write(self, payload: dict) -> bool:
         line = json.dumps(payload, ensure_ascii=False)
-        try:
-            self.proc.stdin.write((line + "\n").encode("utf-8"))
-            self.proc.stdin.flush()
-            self._log(">", line)
-            return True
-        except (OSError, ValueError):
-            return False
+        with self._write_lock:
+            try:
+                self.proc.stdin.write((line + "\n").encode("utf-8"))
+                self.proc.stdin.flush()
+                self._log(">", line)
+                return True
+            except (OSError, ValueError):
+                return False
+
+    def stderr_preview(self) -> str:
+        with self._lock:
+            return redact("\n".join(self.stderr_tail))
 
     def next_request_id(self) -> int:
         with self._lock:
@@ -296,8 +307,8 @@ class AppServerSession:
             with self._lock:
                 if self._frames:
                     return self._frames.pop(0)
-            if self._eof:
-                raise SessionClosed("app-server 在收尾前关闭了 stdout")
+                if self._eof:
+                    raise SessionClosed("app-server 在收尾前关闭了 stdout")
             if deadline is not None and time.monotonic() > deadline:
                 raise WaitTimeout(f"local wait budget exhausted（{LOCAL_WAIT_MESSAGE}）")
             time.sleep(POLL_S)
@@ -340,7 +351,9 @@ class AppServerSession:
                 error = frame["error"]
                 raise SessionError(_error_message(error), classify_error(error), error)
             result = frame.get("result")
-            return result if isinstance(result, dict) else {}
+            if not isinstance(result, dict):
+                raise SessionError(f"invalid {method} result", payload=frame)
+            return result
 
     def close(self) -> int | None:
         """退场：关 stdin → 等真实退出码（≤1s）→ end_process（含进程树）→ 关全部管道。"""
@@ -454,7 +467,7 @@ class _Abort(Exception):
 def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None,
                effort: str | None = None, access: str = "accept-edits",
                timeout_s: int | None = None, thread_id: str | None = None,
-               cancel_file=None) -> dict:
+               cancel_file=None, authorize_account=None) -> dict:
     """完整单轮生命周期：spawn → initialize → thread/start|resume → turn/start →
     事件循环（取消/流式累积）→ 原生收尾 → 统一回执。timeout_s=None 完成驱动：
     进程退出或原生终态才算完成事件，不设任务截止。"""
@@ -465,6 +478,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
     state = _TurnState(run_dir)
     session: AppServerSession | None = None
     receipt: dict = {}
+    stage = "spawn"
     sent = False
     sent_cancel = False
     deadline = None if timeout_s is None else started + timeout_s
@@ -553,17 +567,29 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                         **quota_fields, **_turn_reply(state, False))
 
     def _start_native_turn() -> None:
-        nonlocal session, sent
+        nonlocal session, sent, stage
         try:
             session = AppServerSession(spawn(exe, home, Path(cwd)), io_log=run_dir / NATIVE_IO_NAME)
         except OSError as exc:
             raise _Abort(_receipt(accepted=False, dispatchState=NOT_SENT,
                                   error_code="E_BACKEND_UNAVAILABLE",
                                   error=f"cannot start codex app-server: {redact(str(exc))}"))
+        stage = "initialize"
         session.call("initialize", {"clientInfo": CLIENT_INFO,
                                     "capabilities": {"experimentalApi": True}},
                      state, setup_deadline())
         session.write({"method": "initialized"})
+        if authorize_account is not None:
+            stage = "account/read"
+            response = session.call("account/read", {"refreshToken": False}, state, setup_deadline())
+            if "account" not in response or (response["account"] is not None and not isinstance(response["account"], dict)):
+                raise SessionError("invalid account/read result", payload=response)
+            if response["account"] is None:
+                raise _Abort(_receipt(accepted=False, dispatchState=NOT_SENT,
+                                      error_code="E_ACCOUNT_AUTH_REQUIRED", error="Codex account/read returned no account"))
+            if denial := authorize_account(response["account"]):
+                raise _Abort(_receipt(**denial))
+        stage = "thread/resume" if thread_id else "thread/start"
         _write_state(run_dir, state="running", nativeSessionId=None, cancelForwarded=False,
                      projectPath=project)
         thread_params: dict = {"cwd": str(cwd), "approvalPolicy": "never",
@@ -603,6 +629,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
             turn_params["model"] = model
         if effort:
             turn_params["effort"] = effort
+        stage = "turn/start"
         turn = session.call("turn/start", turn_params, state, setup_deadline())
         sent = True
         state.turn_id = str((turn.get("turn") or {}).get("id") or "") or state.turn_id
@@ -648,6 +675,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
 
     try:
         _start_native_turn()
+        stage = "turn/observe"
         receipt = _drive_native_turn()
     except _Abort as exc:
         receipt = exc.receipt
@@ -655,15 +683,15 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         _write_state(run_dir, state="unknown", nativeSessionId=state.thread_id,
                      cancelForwarded=sent_cancel, projectPath=project)
         # 局部等待预算耗尽只说明本次观察未确认；终态保持 unknown，继续查询同一 runId。
-        receipt = _receipt(accepted=False, dispatchState=UNKNOWN,
-                           error_code=LOCAL_WAIT_UNCONFIRMED, error=redact(str(exc)),
+        receipt = _receipt(accepted=False, dispatchState=UNKNOWN if sent else NOT_SENT,
+                           error_code=LOCAL_WAIT_UNCONFIRMED if sent else "E_BACKEND_TRANSIENT",
+                           error=redact(str(exc)),
                            **_turn_reply(state, False))
     except SessionClosed as exc:
         _write_state(run_dir, state="unknown", nativeSessionId=state.thread_id,
                      cancelForwarded=sent_cancel, projectPath=project)
-        receipt = _receipt(accepted=False, dispatchState=UNKNOWN,
+        receipt = _receipt(accepted=False, dispatchState=UNKNOWN if sent else NOT_SENT,
                            error_code="E_NATIVE_SESSION_CLOSED", error=redact(str(exc)),
-                           stderr_tail=redact("\n".join(session.stderr_tail)) if session else None,
                            **_turn_reply(state, False))
     except SessionError as exc:
         _write_state(run_dir, state="unknown", nativeSessionId=state.thread_id,
@@ -693,11 +721,16 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
             fields["dispatchState"] = UNKNOWN
         else:
             fields["dispatchState"] = NOT_SENT
+        if exc.payload is not None:
+            fields["upstream_error"] = json.loads(redact(json.dumps(exc.payload, ensure_ascii=False)))
         receipt = _receipt(accepted=False, **fields, **_turn_reply(state, False))
     finally:
         if session is not None:
             exit_code = session.close()
             receipt["exit_code"] = exit_code if exit_code is not None else session.proc.poll()
+            receipt["stderr_tail"] = session.stderr_preview()
+        if receipt and not receipt.get("accepted"):
+            receipt["stage"] = stage
 
     return receipt
 
@@ -723,19 +756,13 @@ def probe_static(exe, home) -> dict:
                                     "capabilities": {"experimentalApi": True}},
                      deadline=time.monotonic() + INITIALIZE_TIMEOUT_S)
         session.write({"method": "initialized"})
-    except SessionClosed as exc:
-        tail = redact("\n".join(session.stderr_tail)) if session else ""
-        return done(ok=False, status="unknown", email=None, planType=None, rateLimits={},
-                    reason=f"{redact(str(exc))}; stderr_tail={tail}")
-    except SessionError as exc:
-        return done(ok=False, status="unknown", email=None, planType=None, rateLimits={},
-                    reason=redact(str(exc)))
-    try:
         account = session.call("account/read", {"refreshToken": False},
                                deadline=time.monotonic() + INITIALIZE_TIMEOUT_S)
         # 登录态判定唯一依据是 account 对象本身：requiresOpenaiAuth 在已登录
         # （chatgpt, planType=plus）时也为 true，不能当"未登录"信号。
-        inner = account.get("account") if isinstance(account.get("account"), dict) else None
+        if "account" not in account or (account["account"] is not None and not isinstance(account["account"], dict)):
+            raise SessionError("invalid account/read result", payload=account)
+        inner = account["account"]
         # workspaceRouting 真实结构在 result 顶层（未登录实测 account=null 时同级返回
         # workspaceRouting）；account 对象内若也携带则以对象值为准。
         routing = account.get("workspaceRouting")
@@ -769,7 +796,8 @@ def probe_static(exe, home) -> dict:
                     rateLimits=rate_limits, reason=reason)
     except SessionError as exc:
         return done(ok=False, status="unknown", email=None, planType=None, rateLimits={},
-                    reason=redact(str(exc)))
+                    reason=redact(str(exc)), stderr_tail=session.stderr_preview() if session else None,
+                    upstream_error=json.loads(redact(json.dumps(exc.payload))) if exc.payload is not None else None)
     finally:
         if session is not None:
             session.close()

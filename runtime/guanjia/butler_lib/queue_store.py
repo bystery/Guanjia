@@ -9,6 +9,7 @@ SCHEMA = "guanjia-queue/2"
 
 DEFAULT_MAX_CONCURRENCY = 10
 DEFAULT_MAX_ACCOUNT_IN_FLIGHT = 2
+FAILURE_WINDOW_S = 1800.0
 
 STATUS_ACTIVE = "ACTIVE"
 STATUS_BUSY_PAUSE = "BUSY_PAUSE"
@@ -35,10 +36,7 @@ def fresh_account_row() -> dict:
         "busyUntil": 0.0,
         "skippedUntil": 0.0,
         "skipReason": "",
-        "accountFailCount": 0,
-        "lastAccountFailAt": 0.0,
-        "transientFailCount": 0,
-        "modelFailCount": {},
+        "failureTimes": {},
         "modelSkippedUntil": {},
         "lastLaunchAt": 0.0,
     }
@@ -48,7 +46,7 @@ def normalize_state(astate: dict, now: float) -> dict:
     skipped = as_float(astate.get("skippedUntil"))
     if 0 < skipped <= now:
         astate["skippedUntil"] = 0.0
-        astate["accountFailCount"] = 0
+        astate["failureTimes"].pop("account", None)
         astate["skipReason"] = ""
     busy = as_float(astate.get("busyUntil"))
     if 0 < busy <= now:
@@ -56,7 +54,14 @@ def normalize_state(astate: dict, now: float) -> dict:
     for model_id, until in list((astate.get("modelSkippedUntil") or {}).items()):
         if as_float(until) <= now:
             astate["modelSkippedUntil"].pop(model_id, None)
-            (astate.get("modelFailCount") or {}).pop(model_id, None)
+            astate["failureTimes"].pop(f"model:{model_id}", None)
+    failures = astate["failureTimes"]
+    for key, times in list(failures.items()):
+        recent = [at for at in times if at >= now - FAILURE_WINDOW_S]
+        if recent:
+            failures[key] = recent
+        else:
+            del failures[key]
     return astate
 
 
@@ -106,10 +111,7 @@ def account_state(conn, backend: str, account: str) -> dict:
         "busyUntil": row["busy_until"],
         "skippedUntil": row["skipped_until"],
         "skipReason": row["skip_reason"],
-        "accountFailCount": row["account_fail_count"],
-        "lastAccountFailAt": row["last_account_fail_at"],
-        "transientFailCount": row["transient_fail_count"],
-        "modelFailCount": json.loads(row["model_fail_count_json"]),
+        "failureTimes": json.loads(row["failure_times_json"]),
         "modelSkippedUntil": json.loads(row["model_skipped_until_json"]),
         "lastLaunchAt": row["last_launch_at"],
     }
@@ -118,23 +120,18 @@ def account_state(conn, backend: str, account: str) -> dict:
 def save_account_state(conn, backend: str, account: str, state: dict) -> None:
     conn.execute(
         """INSERT INTO account_states (
-               backend, account, busy_until, skipped_until, skip_reason, account_fail_count,
-               last_account_fail_at, transient_fail_count,
-               model_fail_count_json, model_skipped_until_json, last_launch_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               backend, account, busy_until, skipped_until, skip_reason, failure_times_json,
+               model_skipped_until_json, last_launch_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(backend, account) DO UPDATE SET
                busy_until = excluded.busy_until,
                skipped_until = excluded.skipped_until,
                skip_reason = excluded.skip_reason,
-               account_fail_count = excluded.account_fail_count,
-               last_account_fail_at = excluded.last_account_fail_at,
-               transient_fail_count = excluded.transient_fail_count,
-               model_fail_count_json = excluded.model_fail_count_json,
+               failure_times_json = excluded.failure_times_json,
                model_skipped_until_json = excluded.model_skipped_until_json,
                last_launch_at = excluded.last_launch_at""",
         (backend, account, state["busyUntil"], state["skippedUntil"], state["skipReason"],
-         state["accountFailCount"], state["lastAccountFailAt"], state["transientFailCount"], json.dumps(state["modelFailCount"]),
-         json.dumps(state["modelSkippedUntil"]), state["lastLaunchAt"]),
+         json.dumps(state["failureTimes"]), json.dumps(state["modelSkippedUntil"]), state["lastLaunchAt"]),
     )
 
 
@@ -249,15 +246,26 @@ def remove_pending(conn, run_id: str) -> bool:
     return conn.execute("DELETE FROM main.pending_queue WHERE run_id = ?", (run_id,)).rowcount == 1
 
 
-def reap_dead(conn, is_alive, orphan_cutoff: float) -> None:
-    for row in conn.execute(
-        "SELECT run_id, runner_pid, runner_create_time FROM active_slots WHERE runner_pid > 0"
-    ).fetchall():
-        if not is_alive(row["runner_pid"], row["runner_create_time"]):
-            remove_slot(conn, row["run_id"])
-    for row in conn.execute(
-        """SELECT run_id, runner_pid, runner_create_time FROM pending_queue
-           WHERE runner_pid > 0 OR created_at < ?""", (orphan_cutoff,)
-    ).fetchall():
-        if not row["runner_pid"] or row["runner_pid"] < 0 or not is_alive(row["runner_pid"], row["runner_create_time"]):
-            remove_pending(conn, row["run_id"])
+def waiter_identities(conn, orphan_cutoff: float) -> list:
+    return conn.execute(
+        """SELECT 'active_slots', run_id, runner_pid, runner_create_time, acquired_at FROM active_slots
+           WHERE runner_pid > 0
+           UNION ALL
+           SELECT 'pending_queue', run_id, runner_pid, runner_create_time, created_at FROM pending_queue
+           WHERE runner_pid > 0 OR created_at < ?""",
+        (orphan_cutoff,),
+    ).fetchall()
+
+
+def reap_dead(conn, stale_waiters: tuple) -> None:
+    for table, run_id, pid, created, queued_at in stale_waiters:
+        if table == "active_slots":
+            conn.execute(
+                """DELETE FROM active_slots WHERE run_id=? AND runner_pid IS ? AND runner_create_time IS ?
+                   AND acquired_at=?""", (run_id, pid, created, queued_at),
+            )
+        else:
+            conn.execute(
+                """DELETE FROM pending_queue WHERE run_id=? AND runner_pid IS ? AND runner_create_time IS ?
+                   AND created_at=?""", (run_id, pid, created, queued_at),
+            )

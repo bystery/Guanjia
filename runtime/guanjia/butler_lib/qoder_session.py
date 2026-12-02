@@ -1,7 +1,6 @@
 """Qoder native session resume, bound to a persistent CLI config directory."""
 from __future__ import annotations
 
-import hashlib
 import re
 import subprocess
 import time
@@ -37,21 +36,6 @@ def attach_partial_receipt(run_dir: Path, receipt: dict) -> dict:
     merged.update(reply=text, replySource="stream", partialReply=True,
                   replyComplete=False, streamChars=len(text))
     return merged
-
-
-def auth_fingerprint(auth_dir: str, product: str) -> str:
-    """凭据指纹：auth 文件 + Local State 的内容摘要（不解密、不外传）。
-    凭据更新/账号轮换 → 指纹变化 → 续聊 fail-closed（E_MANAGED_ACCOUNT_CHANGED）。"""
-    # 国际版 qoder 仅网页 OAuth 隔离登录（nativeProfile），无桌面快照凭据文件。
-    auth_file = {"qoder_cn": "auth.v1.dat"}.get(product, "auth-v2.dat")
-    digest = hashlib.sha256()
-    for name in (auth_file, "Local State"):
-        digest.update(name.encode())
-        try:
-            digest.update((Path(auth_dir) / name).read_bytes())
-        except OSError:
-            digest.update(b"\x00MISSING")
-    return digest.hexdigest()
 
 
 def _previous_context(runs_root: Path, profile: dict, cwd: Path) -> tuple[dict | None, str | None]:
@@ -148,14 +132,12 @@ def _spawn_driver(driver: str, cfg_path: Path, cfg: dict, run_dir: Path, timeout
                                  exit_code=proc.returncode, elapsed_ms=elapsed, log_base=cfg_path)
 
 
-def run(driver: str, config_name: str, cfg: dict, adapter: str, auth_dir: str, product: str,
-        prompt: str, cwd: Path, run_dir: Path, profile: dict, timeout_s: int | None,
-        *, native_profile: Path | None = None) -> dict:
+def run(driver: str, config_name: str, cfg: dict, native_profile: Path,
+        prompt: str, cwd: Path, run_dir: Path, profile: dict, timeout_s: int | None) -> dict:
     """Create or resume the actual native session in this managed workspace."""
     runs_root = run_dir.parent
     resume = profile.get("nativeSessionId")
-    fingerprint = ("qoder-profile:" + native_profile.name if native_profile
-                   else auth_fingerprint(auth_dir, product))
+    fingerprint = "qoder-profile:" + native_profile.name
     meta = {"mode": "fresh_managed", "nativeResumeSupported": True}
     if resume:
         if profile.get("managedCredentialFingerprint") != fingerprint:
@@ -169,8 +151,7 @@ def run(driver: str, config_name: str, cfg: dict, adapter: str, auth_dir: str, p
                     "error": _REFUSALS[error], "managedCredentialFingerprint": fingerprint}
         meta = {"mode": "native_resume", "nativeResumeSupported": True,
                 "previousRunId": previous["runId"], "previousNativeSessionId": resume}
-    store = native_profile or (runs_root / "managed-sessions" / profile["managedSessionId"] / "qoder-home")
-    store.mkdir(parents=True, exist_ok=True)
+    store = native_profile
     if resume:
         if not re.fullmatch(r"[a-zA-Z0-9-]{1,100}", resume):
             return {"accepted": False, "dispatchState": "not_sent", "error_code": "E_NATIVE_SESSION_NOT_FOUND"}
@@ -184,7 +165,6 @@ def run(driver: str, config_name: str, cfg: dict, adapter: str, auth_dir: str, p
                 "nativeInterruptSupported": False,
                 "managedCredentialFingerprint": fingerprint}
     cfg = {**cfg, "prompt": prompt, "nativeSessionId": resume, "nativeConfigDir": str(store),
-           "nativeProfile": native_profile is not None,
            "nativeProgressPath": str(run_dir / "native-turn.json")}
     project = str(Path(cwd).resolve())
     write_json(run_dir / "native-turn.json",
@@ -197,7 +177,7 @@ def run(driver: str, config_name: str, cfg: dict, adapter: str, auth_dir: str, p
     result["stopCapability"] = {"nativeInterrupt": False, "processTreeKill": True}
     result.setdefault("argv_flags", {}).update(
         permissionMode=cfg["permissionMode"], model=cfg["model"],
-        reusedConversation=bool(resume), adapter=adapter)
+        reusedConversation=bool(resume), adapter=cfg["product"])
     observed = result.get("nativeInit") or {}
     native = result.get("native_session_id")
     path = observed.get("cwd")

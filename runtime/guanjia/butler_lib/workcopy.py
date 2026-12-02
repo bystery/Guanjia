@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
 from .backends import get_backend
@@ -265,12 +266,13 @@ def ensure_work_copy(task: dict, ctx: dict, iso_map: dict, plan: dict, ledger: d
                     ignored.update(n for n in names if n in _SHARED_RUNTIME_DIRS)
                 return ignored
 
+            staging = wc_root / f".{tid}.{uuid.uuid4().hex}.tmp"
             try:
-                shutil.copytree(seed, dest, ignore=_ignore)
-            except OSError:
-                if dest.is_dir():
-                    rmtree_force(dest)
-                raise
+                shutil.copytree(seed, staging, ignore=_ignore)
+                staging.rename(dest)
+            finally:
+                if staging.is_dir():
+                    rmtree_force(staging)
     else:
         mode = "reused"
     for key, entries in remapped.items():

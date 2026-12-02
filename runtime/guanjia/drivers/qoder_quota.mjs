@@ -1,4 +1,3 @@
-import { checkDesktopSnapshot, qoderIdentity, readQoderAuth, refreshSnapshot as refreshCredential } from '../bridges/qoder_auth.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -87,45 +86,20 @@ async function probeUsage(openapiBase, token) {
   };
 }
 
-async function quota({ product, authDir, nativeProfile, cliRuntime, wasmPath,
-                       desktopSnapshotCheck, desktopIdentityDigest, refreshSnapshot }) {
-  if (desktopSnapshotCheck) return checkDesktopSnapshot(product, authDir, desktopIdentityDigest, refreshSnapshot);
-  // Quota endpoints live on the product openapi origin (intl Qoder: qoder.sh).
+async function quota({ product, nativeProfile, cliRuntime, wasmPath }) {
+  if (!nativeProfile) throw new Error('Missing isolated Qoder OAuth profile');
   const openapiBase = product === 'qoder' ? 'https://openapi.qoder.sh' : 'https://openapi.qoder.com.cn';
-  let auth;
-  try {
-    auth = nativeProfile ? nativeAuth(nativeProfile, cliRuntime, wasmPath) : readQoderAuth(product, authDir);
-  } catch (error) {
-    return { status: 'identity_unknown', reason: error?.code === 'ENOENT' ? 'credential_missing' : 'codec' };
-  }
-  const token = nativeProfile ? auth?.security_oauth_token || auth?.access_token : auth?.token;
+  const auth = nativeAuth(nativeProfile, cliRuntime, wasmPath);
+  const token = auth?.security_oauth_token || auth?.access_token;
   if (!token) return { status: 'identity_unknown', reason: 'credential_missing' };
-  if (desktopIdentityDigest && qoderIdentity(auth) !== desktopIdentityDigest) {
-    return {status: 'identity_unknown', reason: 'identity_mismatch'};
-  }
-  const startedAt = Date.now();
-  const result = await probeUsage(openapiBase, token);
-  if (result.status !== 'authentication_required' || result.httpStatus !== 401) return result;
-  // 仅当有 refreshToken（非 nativeProfile）且首次探测快速 401（<3s）时补刷，防止耗尽外层 13s 超时
-  if (nativeProfile || typeof auth?.refreshToken !== 'string' || !auth.refreshToken) return result;
-  if (Date.now() - startedAt >= 3000) return result;
-  let refreshError;
-  try {
-    const refreshed = await refreshCredential(product, auth);
-    if (refreshed?.token) return await probeUsage(openapiBase, refreshed.token);
-    refreshError = 'refresh_rejected'; // refreshSnapshot 对刷新端点 401/403 返回 null
-  } catch (error) {
-    refreshError = error?.message || 'refresh_failed';
-  }
-  // 刷新失败不静默吞：保留原 401 判定（status/reason 契约不变，reason 仍是既有
-  // 'http' 通道），附加 refreshError 说明刷新失败原因。
-  return {...result, refreshError};
+  return await probeUsage(openapiBase, token);
 }
 
 try {
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
   console.log(JSON.stringify(await quota(JSON.parse(input))));
-} catch {
-  console.log(JSON.stringify({ status: 'unknown', reason: 'response_format' }));
+} catch (error) {
+  console.error(String(error?.stack || error).replace(/eyJ[A-Za-z0-9_.=-]+/g, '[redacted]'));
+  process.exitCode = 1;
 }

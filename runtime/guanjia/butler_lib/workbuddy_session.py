@@ -22,7 +22,11 @@ from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED, model_config_fact
 from .process_identity import end_process
 from .storage import write_atomic_text, write_json
 from .workbuddy_account import identity, token_from_config
-from . import db, queue_store, workbuddy_context
+from . import db, queue_store
+
+
+def context_arguments(size: int | None) -> list[str]:
+    return [] if size is None else ["--settings", json.dumps({"contextWindow": size})]
 
 # 停止回执窗口：interrupt 后等待执行者原生终态（control_response 回执 + result
 # 终态事件）。窗口须留足回执时间，否则拿不到终态只能报 unknown。
@@ -191,7 +195,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         args.extend(("--session-id", resume))
     if profile["effort"] != "product_default":
         args.extend(("--effort", profile["effort"]))
-    args.extend(workbuddy_context.arguments(profile.get("contextWindow")))
+    args.extend(context_arguments(profile.get("contextWindow")))
     child = None
     frames = queue.SimpleQueue()
     stderr_lines: deque[str] = deque(maxlen=64)

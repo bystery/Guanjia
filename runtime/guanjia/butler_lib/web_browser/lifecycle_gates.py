@@ -57,7 +57,8 @@ def page_effect_ref(
             return None
     return {
         "key": None,
-        "index": uq_cnt - 1 if uq_cnt > 0 else None,
+        "index": None,
+        "userIndex": uq_cnt - 1 if uq_cnt > 0 else None,
         "textSha256": prompt_sha,
         "via": "page_effect_double_condition",
     }

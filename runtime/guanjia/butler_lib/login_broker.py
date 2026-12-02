@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
@@ -11,6 +12,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from . import account_login
 from .picker_http import LocalPicker
+from .process_identity import create_time, is_alive
 from .runtime_config import data_dir
 from .storage import file_lock, write_json
 
@@ -19,7 +21,7 @@ from .backend_runtime import NoRedirect as _NoRedirect
 def _endpoint() -> Path:
   # Versioned endpoint filename: a plugin upgrade starts a fresh broker rather
   # than reusing an old process still holding outdated CLI adapters.
-    return data_dir() / "login-broker-v5.json"
+    return data_dir() / "login-broker-v6.json"
 
 class LoginBroker:
     def __init__(self, launch):
@@ -29,6 +31,9 @@ class LoginBroker:
     def _request(scope, args):
         try:
             value = json.loads(_endpoint().read_text(encoding="utf-8"))
+            if type(value["pid"]) is not int or type(value["created"]) is not int or not is_alive(
+                    value["pid"], value["created"]):
+                return None
             address = value["url"]
             match = re.fullmatch(r"(http://127\.0\.0\.1:\d{1,5})/#([A-Za-z0-9_-]{43})", address)
         except (OSError, ValueError, TypeError, KeyError):
@@ -111,10 +116,24 @@ def serve():
             return {"id": reference, "state": "lost"}
 
     server = LocalPicker(None, {"login": action}, port=0)
+    endpoint = _endpoint()
+    pid = os.getpid()
+    document = {"url": f"{server.url}#{server.key}", "pid": pid, "created": create_time(pid)}
     try:
-        write_json(_endpoint(), {"url": f"{server.url}#{server.key}"})
+        if document["created"] is None:
+            raise OSError("无法识别登录服务进程")
+        write_json(endpoint, document)
         while time.monotonic() - last_use < 60 or not jobs.idle():
             time.sleep(1)
     finally:
         server.close()
-        jobs.close()
+        try:
+            jobs.close()
+        finally:
+            with file_lock(endpoint.with_suffix(".lock")):
+                try:
+                    recorded = json.loads(endpoint.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    recorded = None
+                if recorded == document:
+                    endpoint.unlink(missing_ok=True)

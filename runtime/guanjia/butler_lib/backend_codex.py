@@ -11,7 +11,7 @@ from pathlib import Path
 from . import codex_app_server, codex_login
 from .account_login import BrowserLogin, profile_directory, reported_failure
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, derive_facts, not_sent_refusal
-from .backend_runtime import Backend, CatalogPolicy, ModelDiscovery, merge_attachments
+from .backend_runtime import Backend, CatalogPolicy, ModelDiscovery, ProfileSpec, merge_attachments
 from .install_paths import InstallPath
 
 _DEFAULT = Path.home() / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe"
@@ -34,12 +34,8 @@ def _home(entry: dict) -> Path | None:
 
 
 def _credential_fingerprint(home: Path) -> str:
-    """probe 拿不到登录邮箱时，退回使用 auth.json 摘要作续聊凭据指纹。"""
     digest = hashlib.sha256(b"codex-auth.json")
-    try:
-        digest.update((home / "auth.json").read_bytes())
-    except OSError:
-        digest.update(b"\x00MISSING")
+    digest.update((home / "auth.json").read_bytes())
     return digest.hexdigest()
 
 
@@ -54,29 +50,6 @@ def _effort_allowed(effort: str) -> dict | None:
     """思考档闸：product_default 与实测支持档位之外拒发。"""
     if effort not in ("product_default", *_EFFORTS):
         return not_sent_refusal("E_EFFORT_UNSUPPORTED")
-    return None
-
-
-def _gate(entry: dict, home: Path, probe: dict | None = None) -> dict | None:
-    """派工预检：本地凭据 → probe（登录态/安装态）→ 账号身份摘要比对。
-    任一不过一律 not_sent 拒发，绝不静默回落宿主登录态。managed 链路已做过
-    probe 时经 probe 参数复用，避免同轮重复拉起 app-server。"""
-    if not codex_login.has_credentials(home):
-        return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED")
-    if probe is None:
-        probe = codex_app_server.probe_static(_executable(), home)
-    if not probe.get("ok"):
-        code = ("E_BACKEND_UNAVAILABLE" if probe.get("status") == "install_missing"
-                else "E_ACCOUNT_IDENTITY_UNVERIFIED")
-        return not_sent_refusal(code)
-    if probe.get("status") == "authentication_required":
-        return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED")
-    email = probe.get("email")
-    digest = (codex_login.identity_digest(email)
-              if isinstance(email, str) and email.strip() else None)
-    expected = entry.get("identityDigest")
-    if expected and digest != expected:
-        return not_sent_refusal("E_MANAGED_ACCOUNT_CHANGED")
     return None
 
 
@@ -101,71 +74,52 @@ def _finalize(result: dict, profile: ExecutionProfile, *, fingerprint: str | Non
 
 def _run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
          timeout_s: int | None, *, attachments=None) -> DispatchReceipt:
-    prompt, attachment_error = merge_attachments(prompt, attachments)
-    if attachment_error:
-        return attachment_error
-    home = _home(profile["accountEntry"])
-    if home is None:
-        return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED")
-    if error := _effort_allowed(profile.get("effort", "product_default")):
-        return error
-    if error := _gate(profile["accountEntry"], home):
-        return error
-    try:
-        executable = _executable()
-    except FileNotFoundError as exc:
-        return not_sent_refusal("E_BACKEND_UNAVAILABLE", error=str(exc))
-    result = codex_app_server.drive_turn(
-        executable, home, prompt=prompt, cwd=Path(cwd), run_dir=run_dir,
-        model=profile["model"],
-        effort=None if profile.get("effort", "product_default") == "product_default"
-        else profile.get("effort"),
-        access=profile.get("access", "accept-edits"), timeout_s=timeout_s,
-        cancel_file=Path(run_dir) / "cancel-request.json")
-    return _finalize(result, profile)
+    return _dispatch(prompt, cwd, run_dir, profile, timeout_s, attachments=attachments, managed=False)
 
 
 def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
                  timeout_s: int | None, *, attachments=None) -> DispatchReceipt:
-    """原生会话恢复（thread/resume）；每轮以稳定身份绑定核验账号：优先登录邮箱
-    摘要（token 续期/凭据更新不影响），probe 拿不到邮箱才回退 auth.json 指纹；
-    绑定不一致仍 fail-closed 拒绝续聊。"""
+    return _dispatch(prompt, cwd, run_dir, profile, timeout_s, attachments=attachments, managed=True)
+
+
+def _dispatch(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
+              timeout_s: int | None, *, attachments, managed: bool) -> DispatchReceipt:
     prompt, attachment_error = merge_attachments(prompt, attachments)
     if attachment_error:
         return attachment_error
     entry = profile["accountEntry"]
     home = _home(entry)
-    if home is None:
+    if home is None or not codex_login.has_credentials(home):
         return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED")
     effort = profile.get("effort", "product_default")
     if error := _effort_allowed(effort):
         return error
-    resume = profile.get("nativeSessionId")
+    resume = profile.get("nativeSessionId") if managed else None
     try:
         executable = _executable()
     except FileNotFoundError as exc:
         return not_sent_refusal("E_BACKEND_UNAVAILABLE", error=str(exc))
-    # 绑定值：probe 的登录邮箱摘要优先（与 _gate 的身份口径同源）；邮箱不可得
-    # （probe 失败/未登录/未返回 email）才回退 auth.json 指纹——上一轮若记录的
-    # 是邮箱摘要，两者必不等，按下方绑定不一致 fail-closed。计算绑定须先有
-    # probe，故可执行文件解析随之提前到比对之前。
-    probe = codex_app_server.probe_static(executable, home)
-    email = probe.get("email")
-    binding = (codex_login.identity_digest(email)
-               if isinstance(email, str) and email.strip()
-               else _credential_fingerprint(home))
-    if resume and profile.get("managedCredentialFingerprint") != binding:
-        return not_sent_refusal(
-            "E_MANAGED_ACCOUNT_CHANGED",
-            error="续聊身份绑定与本轮订单不一致（账号轮换或邮箱不可得回退指纹变化）",
-            managedCredentialFingerprint=binding)
-    if error := _gate(entry, home, probe=probe):
-        return error
+    binding = None
+
+    def authorize(account: dict) -> dict | None:
+        nonlocal binding
+        email = account.get("email")
+        observed = codex_login.identity_digest(email) if isinstance(email, str) and email.strip() else None
+        expected = entry.get("identityDigest")
+        if expected and observed != expected:
+            return not_sent_refusal("E_MANAGED_ACCOUNT_CHANGED", error="Codex 登录身份与隔离账号绑定不一致")
+        if managed:
+            binding = observed or _credential_fingerprint(home)
+            if resume and profile.get("managedCredentialFingerprint") != binding:
+                return not_sent_refusal("E_MANAGED_ACCOUNT_CHANGED", error="Codex 续聊身份发生变化")
+        return None
+
     result = codex_app_server.drive_turn(
         executable, home, prompt=prompt, cwd=Path(cwd), run_dir=run_dir,
         model=profile["model"], effort=None if effort == "product_default" else effort,
         access=profile.get("access", "accept-edits"), timeout_s=timeout_s,
-        thread_id=resume, cancel_file=Path(run_dir) / "cancel-request.json")
+        thread_id=resume, cancel_file=Path(run_dir) / "cancel-request.json",
+        authorize_account=authorize)
     return _finalize(result, profile, fingerprint=binding, resume=bool(resume))
 
 
@@ -283,6 +237,7 @@ BACKENDS = {
         managed_account_selection=True,
         managed_efforts=_EFFORTS,
         native_accounts_only=True,
+        profile_spec=ProfileSpec(("codex",), ("auth.json",), cleanup_folders=(("logs", "log"), ("cache", "cache"))),
         catalog_policy=CatalogPolicy(offer_evidence="native_app_server"),
         quota=_quota,
         browser_login=_browser_login()),

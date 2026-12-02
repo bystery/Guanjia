@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os
 import traceback
+import uuid
 from pathlib import Path
 
 from . import process_identity, runs_store
-from .storage import now_iso, write_json
+from .storage import now_iso, write_atomic_text, write_json
 
 
 
@@ -17,6 +18,23 @@ def write_runner_pid(target_dir: Path) -> None:
     pid = os.getpid()
     meta = {"pid": pid, "startedAt": now_iso(), "createTime": process_identity.create_time(pid)}
     write_json(Path(target_dir) / "runner.pid", meta)
+
+
+def prepare_run_input(order: dict) -> Path:
+    from . import dispatch_template
+    from .fs_safety import rmtree_force
+
+    prompt = Path(order["promptFile"])
+    rendered = dispatch_template.render_dispatch_prompt(order)
+    if rendered is None:
+        raise ValueError(f"Unable to render prompt for {order['runId']}")
+    prompt.parent.mkdir(parents=True, exist_ok=False)
+    try:
+        write_atomic_text(prompt, rendered)
+    except BaseException:
+        rmtree_force(prompt.parent)
+        raise
+    return prompt.parent
 
 
 def cancelled_chain(order: dict) -> dict:
@@ -65,7 +83,7 @@ def exception_chain(exc: BaseException) -> dict:
         "accepted": False,
         "error": "E_RUNNER_EXCEPTION",
         "one_line_report": f"runner 执行异常：{type(exc).__name__}: {exc}",
-        "traceback": traceback.format_exc(limit=8),
+        "traceback": traceback.format_exc(),
     }
 
 
@@ -92,6 +110,9 @@ def sync_runtime_order(order: dict, run_dir: Path, backend: str, account: str) -
     if isinstance(goal, str) and goal.strip() and order.get("promptFile"):
         rendered = dispatch_template.render_dispatch_prompt(order)
         if rendered:
-            Path(order["promptFile"]).write_text(rendered, encoding="utf-8")
+            prompt = run_dir / f"order-prompt-{uuid.uuid4().hex}.md"
+            write_atomic_text(prompt, rendered)
+            order["promptFile"] = str(prompt)
+            runs_store.update_order(order)
             return rendered
     return None

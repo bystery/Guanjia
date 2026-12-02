@@ -28,6 +28,7 @@ class ExecutionProfile(TypedDict):
     effort: str
     access: Literal["full", "accept-edits"]
     contextWindow: NotRequired[int]
+    modelOffer: NotRequired[dict]
     managedSession: NotRequired[bool]
     nativeSessionId: NotRequired[str | None]
   # Web (reply_only) conversation continuation: order-carried conversationId
@@ -106,8 +107,6 @@ PROVIDER_QUOTA_CODES = frozenset({"quota_exhausted", "insufficient_quota"})
 QUOTA_GATE_CODES = frozenset({118, "118"})
 
 # 看门狗超时后迟到正常结果后缀与超时留档后缀（runner/observation/recovery 同源）。
-LATE_RESULT_SUFFIX = ".normal"
-TIMEOUT_BACKUP_SUFFIX = ".timeout.bak"
 # 看门狗超时终态错误码集合：E_WATCHDOG_* 与 runner 实际 E_RUNNER_* 兼容。
 WATCHDOG_TIMEOUT_CODES = frozenset({
     "E_WATCHDOG_IDLE_TIMEOUT", "E_WATCHDOG_MAX_TIMEOUT",

@@ -2,8 +2,6 @@
 """Result status classification, web reconciliation, and slim response projection."""
 from __future__ import annotations
 
-import json
-import sys
 import time
 from pathlib import Path
 
@@ -14,7 +12,7 @@ from butler_lib import (
     observation,
     parent_chain,
     recovery,
-    run_results,
+    run_outcome,
 )
 from butler_lib import runs_store
 from butler_lib.backends import REGISTRY, backend_name
@@ -62,18 +60,6 @@ _INTERNAL_CODES = {
 
 
 from .mcp_context import McpContext, owner_mismatch as check_owner_mismatch, require, resolve_run_id
-
-
-def read_result_record(path: Path, kind: str) -> dict | None:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(value, dict):
-            raise ValueError("结果必须是 JSON 对象")
-        return value
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as exc:
-        return {"needs_review": True, "error": f"E_BAD_{kind}: {exc}"}
 
 
 def _partial_reply_fields(run_dir: Path) -> dict:
@@ -217,7 +203,7 @@ def result_for_run(
         completion = chain
         native = receipt or {}
         error = completion.get("error")
-        view = run_results.derive_public_result(native, completion, order)
+        view = run_outcome.project_result(native, completion, order)
         state = view["status"]
         status = {"completed": "ok", "unknown": "observation_unknown", "not_sent": "failed"}.get(state, state)
         dialogs = native.get("dialogHandling")
@@ -255,9 +241,11 @@ def result_for_run(
         uncertain = bool(native.get("deliveryUncertain") or completion.get("deliveryUncertain"))
         if uncertain:
             out["deliveryUncertain"] = True
-            warnings = native.get("warnings") or completion.get("warnings")
-            if isinstance(warnings, list) and warnings:
-                out["warnings"] = warnings
+        warnings = native.get("warnings") or completion.get("warnings")
+        if isinstance(warnings, list) and warnings:
+            out["warnings"] = warnings
+        if native.get("failureContext"):
+            out["failureContext"] = native["failureContext"]
         if status == "failed":
             out["reason"], _ = _failure_view(out["summary"].get("error"), error)
         out["headline"] = _headline(status, out["summary"], completion)
@@ -278,6 +266,9 @@ def result_for_run(
             out["userAction"] = PARTIAL_REPLY_ACTION + (f" {out['userAction']}" if out.get("userAction") else "")
         bname = backend_name(out["summary"].get("backend"))
         if bname and REGISTRY[bname].reply_only:
+            html = run_dir / "browser" / "reply.html"
+            if html.is_file():
+                out["replyHtmlFile"] = str(html)
             tier = executor_readiness.web_dispatch_tier(native)
             if tier:
                 out["cdpTier"] = tier
@@ -341,8 +332,9 @@ def slim_result(payload: dict) -> dict:
             out["deliveryUncertain"] = True
             if payload.get("headline"):
                 out["headline"] = payload["headline"]
-            if payload.get("warnings"):
-                out["warnings"] = payload["warnings"]
+        for key in ("warnings", "replyHtmlFile"):
+            if payload.get(key):
+                out[key] = payload[key]
         if payload.get("childrenSummary"):
             out["childrenSummary"] = payload["childrenSummary"]
         return out
@@ -359,7 +351,7 @@ def slim_result(payload: dict) -> dict:
             out["acceptance"] = {"errors": acceptance["errors"]}
             if acceptance.get("diagnosticsFile"):
                 out["acceptance"]["diagnosticsFile"] = acceptance["diagnosticsFile"]
-        for key in ("reply", "replyFile", "artifacts"):
+        for key in ("reply", "replyFile", "artifacts", "failureContext"):
             if payload.get(key):
                 out[key] = payload[key]
         if payload.get("reason"):
@@ -376,6 +368,8 @@ def slim_result(payload: dict) -> dict:
         out["userAction"] = payload["userAction"]
     if payload.get("deliveryUncertain") is True:
         out["deliveryUncertain"] = True
+    if payload.get("failureContext"):
+        out["failureContext"] = payload["failureContext"]
     if payload.get("partialReply"):
         for key in ("partialReply", "partialReplyPreview", "partialReplyTruncated", "partialReplyFile"):
             if key in payload:

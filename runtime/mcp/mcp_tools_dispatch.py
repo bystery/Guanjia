@@ -2,6 +2,7 @@
 """MCP tools: guanjia_dispatch and guanjia_stop."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -10,9 +11,7 @@ from pathlib import Path
 from butler_lib import readiness as executor_readiness
 from butler_lib import (
     db,
-    dispatch_contract,
     dispatch_queue,
-    dispatch_template,
     executor_policy,
     managed_cli,
     monitor,
@@ -21,13 +20,15 @@ from butler_lib import (
     parent_chain,
     project_rules,
     queue_store,
+    recovery,
     runs_store,
     runtime_config,
 )
 from butler_lib.backend_browser import SITE_ADAPTERS
 from butler_lib.backends import backend_name, get_backend
+from butler_lib.fs_safety import rmtree_force
 from butler_lib.path_security import anchor_path, realpath as _realpath, within as _within
-from butler_lib.runner_common import cancelled_chain, refused_chain
+from butler_lib.runner_common import cancelled_chain, prepare_run_input, refused_chain
 from butler_lib.storage import now_iso, write_json
 from butler_lib.tool_errors import ToolError as _ToolError
 from .mcp_context import McpContext, check_session_access, require, require_run_scope, resolve_run_id
@@ -51,7 +52,6 @@ DISPATCH_INPUT_SCHEMA = {
     "required": ["goal"],
 }
 
-ATTACHMENTS_PROPERTY = DISPATCH_INPUT_SCHEMA["properties"]["attachments"]
 _MULTI_STAGE_KEYS = ("stages", "tasks", "plan")
 _WEB_DIRECT_BACKENDS = dispatch_queue.DIRECT_WEB_BACKENDS
 _CONTINUE_CODES = ("E_MANAGED_RUN_NOT_RESUMABLE", "E_MANAGED_RUN_NOT_FOUND")
@@ -124,6 +124,7 @@ def _inherit_continue_from(ctx: McpContext, args: dict) -> tuple[dict, dict | No
         )
     root = ctx.runs_root()
     require_run_scope(root, run_id, args, strict_owner=True)
+    recovery.settle_runs(root, run_ids=[run_id])
     try:
         previous = managed_cli.prior_order(root, run_id)
     except (ValueError, TypeError) as exc:
@@ -328,38 +329,53 @@ def _submit_dispatch(ctx: McpContext, order: dict, previous: dict | None, *,
             raise _continue_error("E_MANAGED_IDENTITY_UNVERIFIED")
         order.update(pinnedBackend=pinned_backend, pinnedAccount=pinned_account)
 
+    admission = None if web_direct else dispatch_queue.capture_admission()
+    directory = prepare_run_input(order)
+    recorded = False
+    try:
+        result = _record_submission(root, order, previous, managed=managed, admission=admission,
+                                    pinned_backend=pinned_backend, pinned_account=pinned_account)
+        if result is not None and not result.get("accepted"):
+            return _queue_admit_rejection(result)
+        recorded = True
+    finally:
+        if not recorded:
+            rmtree_force(directory)
+    return _launch_dispatch(ctx, order, queue_verdict=result)
+
+
+def _record_submission(root: Path, order: dict, previous: dict | None, *, managed: bool,
+                       admission: dispatch_queue.AdmissionSnapshot | None,
+                       pinned_backend: str | None, pinned_account: str | None) -> dict | None:
     verdict = None
     with db.transaction() as conn:
         unique, _ = orders.check_duplicate_request(order, conn=conn)
         if not unique:
-            return _queue_admit_rejection({"error_code": "E_DUPLICATE_REQUEST",
-                                           "error": "该 requestId 已有派工记录"})
+            return {"error_code": "E_DUPLICATE_REQUEST", "error": "该 requestId 已有派工记录"}
         if order.get("parentRunId"):
             try:
                 parent_chain.validate_parent(root, order["parentRunId"], order, conn=conn)
             except ValueError as exc:
                 raise _ToolError(str(exc), "parentRunId 归属校验未通过") from exc
-        if not web_direct:
-            verdict = dispatch_queue.admit_in_transaction(conn, order["runId"],
+        if admission is not None:
+            verdict = dispatch_queue.admit_in_transaction(conn, admission, order["runId"],
                                                           pinned_backend=pinned_backend,
                                                           pinned_account=pinned_account)
             if not verdict.get("accepted"):
-                return _queue_admit_rejection(verdict)
+                return verdict
         if managed:
             try:
                 managed_cli.reserve(conn, root, order, previous)
             except ValueError as exc:
                 raise _continue_error(str(exc)) from exc
         orders.record_dispatch(conn, order, root)
-    return _launch_dispatch(ctx, order, queue_verdict=verdict)
+    return verdict
 
 
 def _launch_dispatch(ctx: McpContext, order: dict, *, queue_verdict: dict | None) -> dict:
     run = order["runId"]
     run_dir = ctx.runs_root() / run
     try:
-        run_dir.mkdir(parents=True, exist_ok=False)
-        Path(order["promptFile"]).write_text(dispatch_template.render_dispatch_prompt(order), encoding="utf-8")
         ctx.spawn_runner_detached([*ctx.runner_command, run], run_dir / "dispatch-runner.log")
     except OSError as exc:
         ctx.log(f"runner failed to start for {run}: {exc}")

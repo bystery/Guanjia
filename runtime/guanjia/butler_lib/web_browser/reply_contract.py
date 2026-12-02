@@ -1,8 +1,4 @@
-"""Site-neutral reply acceptance and streaming stability contract.
-
-Requires observed terminal evidence, fail-closed turn association, and intact
-content (honouring empty-text completion when ``content_preserved=True``).
-"""
+"""Settle a bound browser reply using observed terminal evidence."""
 from __future__ import annotations
 
 import asyncio
@@ -69,6 +65,7 @@ class ReplyFrame:
     assistant_key: str | None = None  # native assistant node key (e.g. data-virtual-list-item-key)
     text_sha256: str | None = None  # sha256 of text (reply_text_sha256); integrity-checked
     association: str | None = None  # None/verified=bound; lost/unverified=fail-closed
+    extraction_warnings: tuple[str, ...] = ()
 
     def __post_init__(self):
         if self.association not in _ASSOCIATION_OK | _ASSOCIATION_FAIL:
@@ -88,6 +85,7 @@ class ReplyResult:
     completion_evidence: dict | None = None
     assistant_key: str | None = None
     text_sha256: str | None = None
+    extraction_warnings: tuple[str, ...] = ()
 
 
 async def collect_reply(sample, binding: Binding, *, timeout_s=120, interval_s=0.15,
@@ -156,24 +154,18 @@ async def collect_reply(sample, binding: Binding, *, timeout_s=120, interval_s=0
                                    frame.text, current_id, frame.status, frame.raw_html,
                                    content_preserved=frame.content_preserved,
                                    completion_evidence=frame.completion_evidence,
-                                   assistant_key=frame.assistant_key, text_sha256=frame.text_sha256)
+                                   assistant_key=frame.assistant_key, text_sha256=frame.text_sha256,
+                                   extraction_warnings=frame.extraction_warnings)
             if frame.status not in {"generating", "completed", "unknown"}:
                 raise ReplyContractError("unknown generation status")
             proof = frame.completion_evidence
-            terminal = (frame.status == "completed" and frame.content_preserved is True
-                        and bool(frame.raw_html.strip()) and isinstance(proof, dict)
+            terminal = (frame.status == "completed" and isinstance(proof, dict)
                         and proof.get("reply_id") == current_id
                         and proof.get("kind") in {"provider_completion_event", "verified_reply_terminal_state"}
                         and proof.get("observed") is True)
-  # Identity triple is part of the stability signature: a key/sha change
-  # is a different observation, never a "stable" continuation.
             signature = (frame.text, frame.raw_html,
                          json.dumps(proof, sort_keys=True, ensure_ascii=False),
                          frame.assistant_key, frame.text_sha256)
-  # Empty-text completion: terminal already verified raw_html is non-empty
-  # and content_preserved is True. The extracted text may legitimately be
-  # empty (pure formula/table/code whose plain-text node yields nothing);
-  # do NOT force frame.text.strip() non-empty and cancel that completion.
             if terminal:
                 stable = stable + 1 if signature == candidate else 1
                 candidate = signature
@@ -182,7 +174,8 @@ async def collect_reply(sample, binding: Binding, *, timeout_s=120, interval_s=0
                                        "bound reply with observed terminal evidence", frame.raw_html,
                                        content_preserved=frame.content_preserved,
                                        completion_evidence=proof,
-                                       assistant_key=frame.assistant_key, text_sha256=frame.text_sha256)
+                                       assistant_key=frame.assistant_key, text_sha256=frame.text_sha256,
+                                       extraction_warnings=frame.extraction_warnings)
             else:
                 stable, candidate = 0, None
         await sleeper(min(interval_s, max(0, deadline - clock())))
@@ -190,4 +183,5 @@ async def collect_reply(sample, binding: Binding, *, timeout_s=120, interval_s=0
                        reason, last.raw_html if last else "",
                        content_preserved=last.content_preserved if last else False,
                        completion_evidence=last.completion_evidence if last else None,
-                       assistant_key=current_key, text_sha256=last.text_sha256 if last else None)
+                       assistant_key=current_key, text_sha256=last.text_sha256 if last else None,
+                       extraction_warnings=last.extraction_warnings if last else ())

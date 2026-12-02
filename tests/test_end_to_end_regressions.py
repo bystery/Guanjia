@@ -543,17 +543,15 @@ class BrowserProfileBrandTests(_Harness):
 class NonBlockingDeferralAndOutboxTests(_Harness):
     def test_zcode_guard_and_session_gate_defer_without_holding_slot(self):
         from butler_lib import antigravity_acp, session_gate, zcode_guard
+        from butler_lib.storage import site_lock
 
         # 1) ZCode active.lock 被占时必须立即返回 E_BACKEND_QUEUED，不睡满阻塞槽位
         acct = "busy-acct"
         lock_dir = zcode_guard._slot_directory(acct)
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        with (lock_dir / "active.lock").open("a+b") as handle:
-            self.assertTrue(zcode_guard._try_lock(handle))
+        with site_lock(lock_dir / "active.lock", timeout_s=0):
             started = time.monotonic()
             res = zcode_guard.guarded_run_driver(
-                lambda: {"accepted": True},
-                timeout_s=60,
+                lambda _track: {"accepted": True},
                 cancel_file=self.tmp / "cancel.json",
                 account=acct,
             )
@@ -650,8 +648,6 @@ class NonBlockingDeferralAndOutboxTests(_Harness):
         self.assertGreater(runs_store.get(run_id)["heartbeat_at"], old)
 
     def test_result_auto_acks_terminal_managed_run_for_hook(self):
-        from butler_lib import managed_cli
-
         runs_root = Path(os.environ["GUANJIA_RUNS_ROOT"])
         run_id = "w-butler-" + "k" * 32
         order = {
@@ -667,19 +663,15 @@ class NonBlockingDeferralAndOutboxTests(_Harness):
             runs_store.insert_session(conn, order, at=time.time())
             runs_store.insert_run(conn, runs_root, order)
             runs_store.finish(conn, run_id, chain)
-        self.assertEqual(
-            [item["runId"] for item in managed_cli.pending_for_project(runs_root, self.project, None)],
-            [run_id],
-        )
+        self.assertEqual(len(runs_store.events(run_id, kind="turn_completed", pending=True)), 1)
         mcp_server._TOOL_HANDLERS["guanjia_wait"]({"runId": run_id, "waitSeconds": 0})
         self.assertEqual(
-            [item["runId"] for item in managed_cli.pending_for_project(runs_root, self.project, None)],
-            [run_id],
+            len(runs_store.events(run_id, kind="turn_completed", pending=True)), 1,
             "guanjia_wait 不得提前签收未读结果",
         )
         res = mcp_server._TOOL_HANDLERS["guanjia_result"]({"runId": run_id})
         self.assertEqual(res["status"], "ok")
-        self.assertEqual(managed_cli.pending_for_project(runs_root, self.project, None), [])
+        self.assertEqual(runs_store.events(run_id, kind="turn_completed", pending=True), [])
 
     def test_workflow_runner_executes_task_in_separate_worker_process(self):
         from butler_lib import workflow_runner

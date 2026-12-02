@@ -197,7 +197,6 @@ export class ZCodeAppServerAdapter {
     // ZCode app-server is a long-connection backend (one process, multi-turn
     // session). stopTurn sends a session/stop RPC (NOT killing the child), so
     // confirmation_type='adapter_stop_request_sent'.
-    this._isLongConnection = true;
   }
 
   isAlive() {
@@ -601,18 +600,6 @@ export class ZCodeAppServerAdapter {
     return this.reasoningLevel ? { reasoningLevel: this.reasoningLevel } : {};
   }
 
-  /** Switch the active model for subsequent sendTurn calls. */
-  async switchModel(modelId, opts = {}) {
-    if (!modelId) return { ok: false, reason: 'modelId required' };
-    const oldModel = this.modelId;
-    this.modelId = modelId;
-    if (opts.reasoningLevel != null && opts.reasoningLevel !== 'product_default') {
-      this.reasoningLevel = opts.reasoningLevel;
-      this.reasoningRequested = true;
-    }
-    return { ok: true, oldModel, newModel: modelId, reason: 'runtime-switch' };
-  }
-
   /** Send a message and wait for the turn to complete, then return the assistant reply. */
   async sendTurn(content, attachments) {
     if (!this.sessionId) throw new Error('No active session');
@@ -775,11 +762,6 @@ export class ZCodeAppServerAdapter {
     };
   }
 
-  async getSessionMessages() {
-    if (!this.sessionId) return null;
-    return this._request('session/messages', { sessionId: this.sessionId }, 10000);
-  }
-
   async stopTurn() {
     // Send session/stop RPC without killing the shared app-server child; wait for native terminal settle.
     const child = this.child;
@@ -803,7 +785,7 @@ export class ZCodeAppServerAdapter {
       && (rpcResult.success === true || rpcResult.stopped === true);
     const stopped = !!isRpcSuccess;
     const confirmationType = isRpcSuccess
-      ? (this._isLongConnection ? 'adapter_stop_request_sent' : 'process_tree_exit_and_writes_stopped')
+      ? 'adapter_stop_request_sent'
       : 'stop_unconfirmed';
     return {
       stopped,

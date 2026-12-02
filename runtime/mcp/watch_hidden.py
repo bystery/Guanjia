@@ -10,7 +10,7 @@ _GUANJIA_ROOT = str(Path(__file__).resolve().parents[1] / "guanjia")
 if _GUANJIA_ROOT not in sys.path:
     sys.path.insert(0, _GUANJIA_ROOT)
 
-from butler_lib import db, monitor, run_results, runs_store
+from butler_lib import db, monitor, run_outcome, runs_store
 
 
 def _emit(event: dict) -> None:
@@ -43,7 +43,7 @@ def main(data_dir: str, run_id: str, request_id: str = "") -> int:
                         watchdog_fired = True
             chain = runs_store.result_of(row)
             if chain is not None:
-                result = run_results.derive_public_result(chain.get("receipt"), chain, chain["order"])
+                result = run_outcome.project_result(chain.get("receipt"), chain, chain["order"])
                 outcome = {"completed": "succeeded", "unknown": "uncertain"}.get(result["status"], result["status"])
                 _emit({"type": "guanjia.completed", **ident,
                        "eventId": (chain.get("notification") or {}).get("eventId"),

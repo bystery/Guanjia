@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
-import os
+import logging
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -261,15 +262,18 @@ class LoginJobs:
                 entry.update(nativeProfile=reference, loginConfirmed=True,
                              nickname=nickname or entry.get("identityLabel") or f"网页登录 · {reference[:8]}")
                 job["verified"] = (defaults, entry)
-                self._save(reference, job)
-                job["retainUntil"] = time.monotonic() + 600
+                job["_saving"] = True
+            self._save(reference, job)
         except LoginFailure as exc:
             self._abort(job, "expired" if exc.code == "expired" else "failed", failure=exc)
         except (OSError, ValueError, KeyError, TypeError):
+            logging.getLogger(__name__).exception("Login verification failed: %s", reference)
             self._abort(job, "failed", failure=LoginFailure("identity_unverified"))
         finally:
             timer.cancel()
-            if job["state"] not in ("connected", "save_failed"):
+            with self._lock:
+                duplicate = job["state"] == "duplicate"
+            if duplicate:
                 _abandon_profile(job["backend"], directory, process)
 
     @staticmethod
@@ -278,28 +282,39 @@ class LoginJobs:
                    for row in accounts.load_pool(backend, defaults, include_disabled=True))
 
     def _save(self, reference, job):
-        defaults, entry = job["verified"]
+        with self._lock:
+            defaults, entry = job["verified"]
+            backend = job["backend"]
+            record = {key: job[key] for key in ("scope", "backend", "provider") if key in job}
         try:
             with file_lock(_enrollment_path(reference).with_suffix(".lock")):
-                record = {key: job[key] for key in ("scope", "backend", "provider") if key in job}
                 write_json(_enrollment_path(reference), {**record, "entry": entry})
-                if not self._already_saved(job["backend"], defaults, reference):
-                    accounts.save_account(job["backend"], defaults, reference, entry, add=True)
+                if not self._already_saved(backend, defaults, reference):
+                    accounts.save_account(backend, defaults, reference, entry, add=True)
         except accounts.AccountAlreadyConnected:
-            job["state"] = "duplicate"
-            job.pop("verified")
+            state = "duplicate"
             try:
                 _enrollment_path(reference).unlink(missing_ok=True)
             except OSError:
-                pass
-        except (OSError, ValueError):
+                logging.getLogger(__name__).exception("Duplicate enrollment cleanup failed: %s", reference)
+        except (OSError, ValueError, sqlite3.Error):
+            logging.getLogger(__name__).exception("Login enrollment failed: %s", reference)
+            state = "save_failed"
+        else:
+            state = "connected"
+        with self._lock:
+            job.pop("_saving")
+            job["retainUntil"] = time.monotonic() + 600
+            job["state"] = state
+            if state == "connected":
+                job.update(phase="complete", account=reference)
+                job.pop("error", None)
+                job.pop("errorCode", None)
+            if state != "save_failed":
+                job.pop("verified")
+                return
             failure = LoginFailure("pool_save_failed")
             job.update(state="save_failed", phase="saving", error=str(failure), errorCode=failure.code)
-        else:
-            job.update(state="connected", phase="complete", account=reference)
-            job.pop("error", None)
-            job.pop("errorCode", None)
-            job.pop("verified")
 
     def retry_save(self, reference, *, scope=None):
         with self._lock:
@@ -309,16 +324,21 @@ class LoginJobs:
                 raise LoginNotFound("找不到此登录请求")
             if job["state"] not in ("save_failed", "connected"):
                 raise ValueError("找不到待保存的账号")
-            if job["state"] == "save_failed":
-                self._save(reference, job)
-                job["retainUntil"] = time.monotonic() + 600
-                if job["state"] == "duplicate":
-                    _clean_profile(job["backend"], reference, profile_directory(job["backend"], reference))
+            if job["state"] == "connected" or job.get("_saving"):
+                return self._public(reference, job)
+            job["_saving"] = True
+        self._save(reference, job)
+        with self._lock:
+            duplicate = job["state"] == "duplicate"
+            backend = job["backend"]
+        if duplicate:
+            _clean_profile(backend, reference, profile_directory(backend, reference))
+        with self._lock:
             return self._public(reference, job)
 
     def _abort(self, job, state, *, failure=None):
         with self._lock:
-            if job["state"] != "pending":
+            if job["state"] != "pending" or job.get("_saving"):
                 return
             job["state"] = state
             if failure:

@@ -14,7 +14,7 @@ from .dispatch_contract import (NOT_SENT, DispatchReceipt,
                                 ExecutionProfile,
                                 derive_facts, merge_config_facts, model_config_fact,
                                 normalize_model_id, not_sent_refusal)
-from .backend_runtime import (Backend, CatalogPolicy, ModelDiscovery, NO_WINDOW,
+from .backend_runtime import (Backend, CatalogPolicy, ModelDiscovery, NO_WINDOW, ProfileSpec,
                               merge_attachments, native_path, parse_json_object, redact, same_path,
                               cmdline_transport_error, timeout_logs, timeout_receipt, write_io_logs)
 from .antigravity_network import AGY_EXE
@@ -195,7 +195,7 @@ def _models(pool: list) -> tuple:
             diagnostics.append({**error, "proxy": bool(env.get("HTTPS_PROXY"))})
         for model in models:
             base, effort = antigravity_acp.split_model(model["id"])
-            name = re.sub(r"\s+\(" + effort + r"\)$", "", model["name"], flags=re.I) if effort else model["name"]
+            name = re.sub(r"\s+\(" + re.escape(effort) + r"\)$", "", model["name"], flags=re.I) if effort else model["name"]
             row = rows.setdefault(base, {"id": base, "name": name, "selectable": True, "offers": []})
             offer = next((offer for offer in row["offers"] if offer["account"] == entry["account"]), None)
             if offer is None:
@@ -308,6 +308,12 @@ BACKENDS = {
                                stall_seconds=300,
                                managed_run=_managed_run, quota=antigravity_quota.quota,
                                managed_account_selection=True, native_accounts_only=True,
+                               profile_spec=ProfileSpec(
+                                   ("agy", "antigravity", "gemini"),
+                                   ("oauth_token.json", "installation_id", "antigravity-keyring-unavailable"),
+                                   session_layout="antigravity",
+                               ),
+                               quota_layout="grouped",
                                managed_efforts=antigravity_acp.EFFORTS,
                                model_selection=antigravity_acp.split_model,
                                catalog_policy=CatalogPolicy(cache_tag="models-v3"),

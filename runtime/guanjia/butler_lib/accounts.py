@@ -26,10 +26,6 @@ def credential_ok(backend: str, entry: dict) -> bool:
     if isinstance(profile, str) and profile.strip():
         path = native_account_dir(backend, profile.strip())
         return path.is_dir() or path.is_file()
-    auth_dir = entry.get("authDir")
-    if isinstance(auth_dir, str) and auth_dir.strip():
-        path = Path(auth_dir)
-        return path.is_dir() or path.is_file()
     return True
 
 
@@ -173,10 +169,7 @@ def status_summary(backend: str, pool: list, *, queue_snapshot: dict | None = No
             "loginStatus": ("browser_confirmed" if entry.get("loginConfirmed") else
                             "previously_used" if last_launch else "unverified"),
             "quota": None,
-            "consecutiveFailures": 0,
             "exhaustedUntil": until_iso if status == "SKIPPED_12H" else None,
             "rateLimitedUntil": until_iso if status == "BUSY_PAUSE" else None,
-            "retrySource": None,
-            "lastSuccess": None,
         })
     return out

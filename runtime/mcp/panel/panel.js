@@ -4,7 +4,6 @@
     const model = $("#model");
     const status = $("#status");
     const modelStatus = $("#model-status");
-    const refresh = $("#refresh");
     const executorAccess = $("#executor-access");
     const modelOrder = $("#model-order");
     const accountStatus = $("#account-status");
@@ -264,7 +263,7 @@
           ...(quota.planBuckets || []).filter(bucket => bucket.remaining != null).map(bucket => `${bucket.remaining.toLocaleString()} ${bucket.unit}`)].join(" · ") + time;
       }
       if (quota.limits?.length) {
-        if (backend.value === "antigravity") {
+        if (executorRows.find(row => row.id === backend.value)?.quotaLayout === "grouped") {
           const grouped = antigravityGroupSegments(quota.limits);
           if (grouped.length) {
             const loose = antigravityFamilyText(quota.limits.filter(limit => !limit.group));
@@ -484,7 +483,7 @@
     }
     function accountName(account) { return account.account === "default" && account.nickname === "default" ? "本机登录" : account.nickname || account.account; }
     function compactQuota(quota) {
-      if (backend.value === "gemini_web") return "Gemini 额度暂无可靠数据";
+      if (executorRows.find(row => row.id === backend.value)?.replyOnlyExecutor) return "网页额度暂无可靠数据";
       if (quota?.status === "validation_required") return "需验证账号";
       if (quota?.status === "banned") return "账号已被封禁";
       if (!quota || quota.status !== "observed") return quota?.status === "authentication_required" ? "需登录" : "额度未查询";
@@ -493,11 +492,10 @@
       if (quota.planBuckets?.length) return quota.planBuckets.filter(x => x.remaining != null).slice(0, 2).map(x => `${x.label || "Coding Plan"} ${x.remaining} ${x.unit || ""}`).join(" · ") || "额度未知";
       if (quota.creditBuckets?.length) return quota.creditBuckets.slice(0, 2).map(x => `${x.label} ${x.remainingCredits} 积分`).join(" · ");
       if (quota.limits?.length) {
-        if (backend.value === "antigravity") {
+        if (executorRows.find(row => row.id === backend.value)?.quotaLayout === "grouped") {
           const grouped = antigravityGroupSegments(quota.limits);
           if (grouped.length) return [...grouped.map(group => `${group.name} · 5 小时 ${antigravityCellText(group.fiveHour)} · 本周 ${antigravityCellText(group.weekly)}`), antigravityFamilyText(quota.limits.filter(x => !x.group))].filter(Boolean).join(" · ") || "额度未知";
         }
-        const selected = chosenModels.length ? chosenModels : settings.allowedModels || [];
         const filtered = quota.limits.filter(x => !/^chat_\d+$/i.test(x.label));
         if (!filtered.length) return "额度未匹配当前模型";
         return filtered.slice(0, 2).map(x => `${x.label} ${x.remainingPercent}%`).join(" · ");
@@ -605,7 +603,6 @@
       currentPolicy = result;
       const browser = result.replyOnlyExecutor === true;
       $("#native-panel").hidden = browser;
-      $("#browser-account").hidden = true;
       if (!preserveModelDraft) showModelSettings();
       const priorAccount = quotaAccount.value;
       quotaAccount.replaceChildren();
@@ -642,12 +639,12 @@
       if (!keepDrafts) {
         model.replaceChildren(new Option("添加模型", ""));
         rows = []; settings = {}; currentPolicy = null;
-        $("#native-panel").hidden = true; $("#browser-account").hidden = true;
+        $("#native-panel").hidden = true;
         chosenModels = []; modelOptions = new Map(); modelPolicy.hidden = true;
       }
       modelStatus.textContent = "";
-      model.disabled = refresh.disabled = true;
-      if (!backend.value) { status.textContent = ""; refresh.disabled = connectAccount.disabled = false; return; }
+      model.disabled = true;
+      if (!backend.value) { status.textContent = ""; connectAccount.disabled = false; return; }
       status.textContent = "";
       try {
         const policyRequest = call("settings", "guanjia_executor_settings", { backend: product }).then(policy => {
@@ -678,18 +675,14 @@
           }
         }
         if (!snapshot) return;
-        const unknown = snapshot.unknownAccounts ? ` · ${snapshot.unknownAccounts} 个账号未核实` : "";
-        const stamp = snapshot.observedAt ? ` · 更新于 ${new Date(snapshot.observedAt).toLocaleString()}` : "";
         const selectableCount = rows.filter(row => row.selectable !== false).length;
         const diagnostic = [...new Set((snapshot.diagnostics || []).filter(row => row.status !== "no_plan").map(diagnosticText).filter(Boolean))].join(" / ");
         const unavailable = visibleCapabilities.entitlements && !selectableCount ? (rows.length ? "账号权益已读取，当前 CLI 无可派工模型" : "当前账号没有可派工的模型") : "";
         modelStatus.textContent = snapshot.refreshFailed ? "模型目录刷新失败" : unavailable || diagnostic || "";
-        refresh.title = `${snapshot.source} · ${selectableCount} 个可派工模型${unknown}${stamp}`;
       } catch (error) { if (thisLoad === generation) modelStatus.textContent = error.message; }
-      finally { if (thisLoad === generation) { modelPolicy.hidden = !currentPolicy; refresh.disabled = false; } }
+      finally { if (thisLoad === generation) modelPolicy.hidden = !currentPolicy; }
     }
     backend.addEventListener("change", async () => { await flushModelSave(); curFilter = "all"; renderReadiness(); await loadModels(); paintQueue(); });
-    refresh.addEventListener("click", () => loadModels(true, true));
     model.addEventListener("change", () => {
       if (!model.value || chosenModels.includes(model.value)) return;
       chosenModels.push(model.value); scheduleAutoSave(); renderModelOrder();
@@ -796,12 +789,11 @@
         if (queuedLoginAction) { const next = queuedLoginAction; queuedLoginAction = null; if (loginJob?.id === id) void checkLoginProgress(next); }
       }
     }
-    let reloginTarget = null;
     async function showLogin(job) {
       if (loginJob?.id !== job.id) return;
       if (loginJob.state !== "pending" && job.state === "pending") return;
       if (job.state === "lost") {
-        loginJob = null; reloginTarget = null;
+        loginJob = null;
         showLoginControls(null);
         loginStatus.textContent = "找不到此授权。请先刷新账号列表。";
         return;
@@ -828,10 +820,6 @@
           await call("login", "", { operation: "ack", id: job.id });
           loginJob = null; showLoginControls(null); loginStatus.textContent = ""; loginDialog.close();
           showToast(`${accountName(account)} 已添加`);
-          if (reloginTarget && reloginTarget.backend === job.backend && reloginTarget.account === job.account) {
-            reloginTarget = null;
-            void resetSkip({ account: job.account }, job.backend);
-          }
           if (job.backend === backend.value) void loadModels(true, true);
         } catch (error) {
           loginStatus.textContent = account ? "账号已入池，正在确认" : "已授权，账号列表回读失败";
@@ -843,7 +831,7 @@
       loginStatus.textContent = message;
       try { await call("login", "", { operation: "ack", id: job.id }); }
       catch (error) { scheduleLoginCheck(4000); return; }
-      loginJob = null; reloginTarget = null; showLoginControls(null);
+      loginJob = null; showLoginControls(null);
       if (!loginDialog.open && job.state !== "cancelled") showToast(message, "error");
     }
     checkLogin.addEventListener("click", () => checkLoginProgress());

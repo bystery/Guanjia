@@ -18,8 +18,8 @@ from pathlib import Path
 from .account_login import BrowserLogin, LoginFailure, profile_directory
 from .executor_contract import model_scoped_only
 from .dispatch_contract import AccountBinding, DispatchReceipt, ExecutionProfile
-from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, ModelDiscovery, NODE, NO_WINDOW,
-                              attach_facts, merge_attachments, reply_fields, run_driver,
+from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, ModelDiscovery, NODE, NO_WINDOW, ProfileSpec,
+                              attach_facts, merge_attachments, redact, reply_fields, run_driver,
                               same_path)
 from .dispatch_contract import (NOT_SENT, QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN, derive_facts,
                                 merge_config_facts, model_config_fact, normalize_model_id,
@@ -288,51 +288,6 @@ def _official_models(entry: dict) -> tuple[str, dict] | None:
     return (provider, models) if models else None
 
 
-def _dispatch_plan_route_with_diag(entry: dict, model: str) -> tuple[tuple[str, str, dict | None] | None, dict | None]:
-    if not entry.get("nativeProfile"):
-        return None, None
-    home = _native_home(entry)
-    plans, plan_diag = _plan_models(entry)
-    providers = _account_models(entry)
-    matches = {route[:2]: plans[name, kind][0] for (name, kind), route in
-               _account_plan_routes(entry, plans, providers).items()
-               if route and name.casefold() == model.casefold()}
-    if len(matches) == 1:
-        (provider, model), expires = next(iter(matches.items()))
-        start_plan = None
-        if provider in _START_PLAN_PROVIDERS and entry.get("identityDigest"):
-            version = windows_file_version(ZCODE_ELECTRON.value())
-            if not version or (expires is not None and expires <= time.time()):
-                return None, plan_diag
-            start_plan = {
-                "version": version,
-                "expiresAt": int((expires or (time.time() + 300)) * 1000),
-                "deviceStatePath": str(ensure_isolated_telemetry(home)),
-            }
-        return (provider, model, start_plan), plan_diag
-    native_provider, native_model = canonical_provider(entry.get("nativeProvider")), entry.get("nativeModel")
-    if _official_kind(native_provider) and isinstance(native_model, str) and native_model.casefold() == model.casefold():
-        return (native_provider, native_model, None), plan_diag
-  # 团队/个人套餐 provider 只依赖 CLI 内置定义：无 plan/JWT 也要能命中原生模型路由。
-    if _official_kind(native_provider) == "subscription" and _usable_profile(home):
-        hit = next((native_id for native_id in _builtin_models(native_provider)
-                    if native_id.casefold() == model.casefold()), None)
-        if hit:
-            return (native_provider, hit, None), plan_diag
-    if entry.get("nativeAuthFamily") or matches:
-        return None, plan_diag
-    matching = [(canonical_provider(provider), native_id) for provider, models in providers.items()
-                if _official_kind(provider)
-                for native_id, meta in models.items() if native_id.casefold() == model.casefold()
-                and isinstance(meta, dict) and meta.get("disabled") is not True]
-    return ((*matching[0], None) if len(matching) == 1 else None), plan_diag
-
-
-def _dispatch_plan_route(entry: dict, model: str) -> tuple[str, str, dict | None] | None:
-    route, _ = _dispatch_plan_route_with_diag(entry, model)
-    return route
-
-
 def _quota_receipt(result: dict) -> dict:
     native = result.get("nativeError")
     if result.get("accepted") or result.get("dispatchState") == "cancelled" or not isinstance(native, dict):
@@ -403,31 +358,41 @@ def _finalize_facts(result: dict, requested_model: str, provider: str) -> dict:
     return result
 
 
-def _plan_preflight(profile: dict) -> tuple:
-    """_run/_managed_run 共用的账号预检：原生凭据可用性 + 官方套餐路由解析。
-    返回 (error, native_home, provider, model, start_plan)——error 非 None 即拒发，
-    此时其余返回值为 None；model 已是路由解析后的原生模型。"""
+def _plan_preflight(profile: ExecutionProfile) -> tuple:
+    """Resolve the installed provider route from the enrolled account and observed model offer."""
     entry = profile["accountEntry"]
-    native_home = _native_home(entry)
-    if native_home is None or not _usable_profile(native_home):
+    home = _native_home(entry)
+    if home is None or not _usable_profile(home):
         return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED"), None, None, None, None
-    route, diag = _dispatch_plan_route_with_diag(entry, profile["model"])
-    if not route:
-        status = (diag or {}).get("status")
-        reason = (diag or {}).get("reason")
-        if status == "unknown":
-            return (not_sent_refusal("E_BACKEND_TRANSIENT",
-                                     error=f"ZCode 官方套餐探测暂时失败（{reason or 'unknown'}），未发送任务"),
+
+    offer = profile.get("modelOffer") or {}
+    model = profile["model"]
+    provider = canonical_provider(offer.get("provider"))
+    if not _official_kind(provider):
+        registered = canonical_provider(entry.get("nativeProvider"))
+        models = _account_models(entry)
+        matches = [(canonical_provider(name), native_id) for name, entries in models.items()
+                   if canonical_provider(name) == registered and _official_kind(registered) == "subscription"
+                   for native_id, metadata in entries.items() if native_id.casefold() == model.casefold()
+                   and metadata.get("disabled") is not True]
+        if len(matches) != 1:
+            return (not_sent_refusal("E_ACCOUNT_MODEL_UNAVAILABLE",
+                                     error="该账号没有已核实的模型路由，请刷新模型目录"),
                     None, None, None, None)
-        if status in ("authentication_required", "identity_unknown"):
-            return (not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED",
-                                     error=f"ZCode 账号凭据或身份未通过核验（{reason or status}）"),
+        provider, model = matches[0]
+    start_plan = None
+    if provider in _START_PLAN_PROVIDERS:
+        expires = offer.get("validUntil")
+        if type(expires) not in (int, float) or expires <= time.time():
+            return (not_sent_refusal("E_ACCOUNT_MODEL_UNAVAILABLE", error="Start Plan 权益过期或缺少截止时间"),
                     None, None, None, None)
-        return (not_sent_refusal("E_ACCOUNT_MODEL_UNAVAILABLE",
-                                 error="账号未确认此模型的官方套餐和 CLI 路由"),
-                None, None, None, None)
-    provider, model, start_plan = route
-    return None, native_home, provider, model, start_plan
+        version = windows_file_version(ZCODE_ELECTRON.value())
+        if version is None:
+            return (not_sent_refusal("E_BACKEND_UNAVAILABLE", error="无法读取 ZCode Start Plan 所需的本机版本"),
+                    None, None, None, None)
+        start_plan = {"version": version, "expiresAt": int(expires * 1000),
+                      "deviceStatePath": str(ensure_isolated_telemetry(home))}
+    return None, home, provider, model, start_plan
 
 
 def _turn_cfg(prompt: str, cwd: Path, run_dir: Path, home: Path, native_home: Path | None,
@@ -454,9 +419,8 @@ def _turn_cfg(prompt: str, cwd: Path, run_dir: Path, home: Path, native_home: Pa
 def _drive_turn(run_dir: Path, cfg: dict, timeout_s: int | None, account: str) -> dict:
     """_run/_managed_run 共用的驱动执行：套餐路由校正 + 按账号守护运行。"""
     return guarded_run_driver(
-        lambda: run_driver("zcode_turn.mjs", run_dir / "zcode-turn-cfg.json", cfg,
-                           None if timeout_s is None else timeout_s + 90),
-        timeout_s=timeout_s,
+        lambda on_spawn: run_driver("zcode_turn.mjs", run_dir / "zcode-turn-cfg.json", cfg,
+                                    None if timeout_s is None else timeout_s + 90, on_spawn=on_spawn),
         cancel_file=Path(cfg["cancelRequestFile"]),
         account=account,
     )
@@ -605,7 +569,7 @@ def _plan_rows(entry: dict, plan: dict, by_id: dict) -> None:
                  "planKind": kind, "validUntil": valid_until, "selectable": selectable}
         if selectable:
             row["name"] = native_id
-            offer["efforts"] = efforts
+            offer.update(efforts=efforts, provider=route[0], nativeId=native_id)
             limit = data.get("limit")
             if isinstance(limit, dict) and type(limit.get("context")) is int and limit["context"] > 0:
                 offer["contextWindow"] = limit["context"]
@@ -770,10 +734,13 @@ def _quota(entry: dict, *, plan_only: bool = False) -> dict:
         if plan_only and value.get("status") in ("observed", "no_plan"):
             _remember_plan(entry, value)
         return value
-    except subprocess.TimeoutExpired:
-        return {"status": "unknown", "reason": "timeout"}
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return {"status": "unknown", "reason": "cli"}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        stderr = getattr(exc, "stderr", None)
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
+        return {"status": "unknown", "reason": type(exc).__name__, "stage": "quota",
+                "error": redact(str(exc)), "exit_code": getattr(exc, "returncode", None),
+                "stderr_tail": redact(stderr[-8192:]) if stderr else None}
 
 
 _LOGIN_CHOICES = tuple(
@@ -791,7 +758,12 @@ BACKENDS = {
                          managed_run=_managed_run, managed_account_selection=True, quota=_quota,
                          managed_efforts=("disabled", "enabled", "low", "medium", "high", "xhigh", "max"),
                          native_accounts_only=True,
-                         catalog_policy=CatalogPolicy(cache_tag="plans-v7", entitlements=True, cache_first=True,
+                         profile_spec=ProfileSpec(
+                             ("zcode",), (".credential-secret", "credentials.json", "config.json",
+                                          "provider_config.json", "telemetry-state.json"),
+                             session_layout="zcode",
+                         ),
+                         catalog_policy=CatalogPolicy(cache_tag="plans-v8", entitlements=True, cache_first=True,
                                                       offer_evidence="active_plan", account_revision=_catalog_account_revision),
                          permission_options=(("full", "完全访问 · --mode yolo"), ("accept-edits", "仅项目编辑 · --mode build")),
                          display_name="ZCode", aliases=(r"zcode",),

@@ -1,6 +1,7 @@
 """Small persistence primitives shared by the runtime and MCP entry point."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import time
@@ -78,24 +79,23 @@ def site_lock(path: Path, *, timeout_s: float = 600.0, poll_s: float = 1.0):
                     import fcntl
                     fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except OSError:
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
-                        "file lock not acquired within %.0fs: %s" % (timeout_s, path))
+                        "file lock not acquired within %.0fs: %s" % (timeout_s, path)) from exc
                 time.sleep(poll_s)
         try:
             yield
         finally:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
     finally:
         lock.close()
 

@@ -44,7 +44,6 @@ def backend_status(backend: str, *, queue_snapshot: dict | None = None) -> dict:
 
 
 CDP_NOT_CONNECTED = "browser_not_connected"
-CDP_NOT_LOGGED_IN = "site_not_logged_in"
 CDP_UNVERIFIED = "connected_unverified"
 CDP_BLOCKED = "page_blocked"
 CDP_READY = "send_receive_ready"

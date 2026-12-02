@@ -45,11 +45,11 @@ def validate_parent(root, parent_run_id, order: dict, *, conn=None) -> dict:
 
 
 def terminal_state(receipt: dict, chain: dict | None = None) -> str:
-    """消费 orchestrator.derive_public_result 派生子 run 终态。"""
+    """消费 run_outcome.project_result 派生子 run 终态。"""
     if isinstance(chain, dict) and chain.get("accepted") is True:
         return dispatch_contract.COMPLETED
-    from .orchestrator import derive_public_result
-    result = derive_public_result(receipt, chain)
+    from .run_outcome import project_result
+    result = project_result(receipt, chain)
     if result["accepted"]:
         return dispatch_contract.COMPLETED
     state = result["facts"]["execution"]["status"]

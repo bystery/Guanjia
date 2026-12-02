@@ -101,8 +101,11 @@ def ensure(entry: dict, region: str, *, force: bool = False) -> dict:
     authSource is an existing, authorized JSON record with auth.accessToken and
     auth.refreshToken. Config and source retain all unrelated user fields.
     """
+    config = entry.get("configSrc")
+    if not config:
+        return {"status": "authentication_required"}
     try:
-        config_path = Path(entry["configSrc"])
+        config_path = Path(config)
         current = token_from_config(config_path.read_bytes())
         if not current:
             return {"status": "authentication_required"}
@@ -166,18 +169,22 @@ def ensure(entry: dict, region: str, *, force: bool = False) -> dict:
                     refreshed = True
             if _expired(token):
                 return {"status": "authentication_required"}
-            with file_lock(config_path.with_suffix(".guanjia-auth.lock")):
-                config = json.loads(config_path.read_text(encoding="utf-8"))
-                latest = token_from_config(json.dumps(config).encode())
-                if not latest or identity(latest) != identity(current):
-                    return {"status": "identity_mismatch"}
-                config["authentication"]["attributes"]["token"] = token
-                write_json(config_path, config)
-            result = {"status": "ready", "refreshed": refreshed, "refreshSupported": True}
-            if not refreshed:
-                result["syncedFromSource"] = True
-            return result
+        with file_lock(config_path.with_suffix(".guanjia-auth.lock")):
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            latest = token_from_config(json.dumps(config).encode())
+            source = json.loads(source_path.read_text(encoding="utf-8-sig"))
+            token = source["auth"]["accessToken"]
+            if not latest or identity(latest) != identity(current) or identity(token) != identity(current):
+                return {"status": "identity_mismatch"}
+            if _expired(token):
+                return {"status": "authentication_required"}
+            config["authentication"]["attributes"]["token"] = token
+            write_json(config_path, config)
+        return {"status": "ready", "refreshed": refreshed, "refreshSupported": True,
+                **({} if refreshed else {"syncedFromSource": True})}
     except HTTPError as exc:
-        return authentication_required(entry) if exc.code in (400, 401, 403) else {"status": "unavailable"}
-    except (OSError, URLError, KeyError, ValueError, TypeError, AttributeError):
-        return {"status": "unavailable"}
+        result = authentication_required(entry) if exc.code in (400, 401, 403) else {"status": "unavailable"}
+        return {**result, "httpStatus": exc.code, "error": str(exc), "stage": "credential_refresh"}
+    except (OSError, URLError, KeyError, ValueError) as exc:
+        return {"status": "unavailable", "stage": "credential_refresh",
+                "exception": type(exc).__name__, "error": str(exc)}

@@ -1,11 +1,8 @@
 # -*- coding: utf-8 -*-
 """Unified two-tier dispatch queue kernel backed by SQLite (``queue_store``).
 
-Account states are derived purely from timestamps:
-  ACTIVE / BUSY_PAUSE(busyUntil) / SKIPPED_12H(skippedUntil) / DISABLED.
-Model-level cooldowns live in ``modelSkippedUntil``. Admission logic is
-centralized in ``_admission`` and shared across ``tier1_refusal``,
-``snapshot``, ``_pool_availability``, and slot scheduling.
+Environment checks are collected before the transaction. Candidate selection and
+capacity are resolved against current SQLite state when the queue is written.
 """
 from __future__ import annotations
 
@@ -13,6 +10,7 @@ import math
 import os
 import random
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import db, executor_policy, session_access
@@ -24,9 +22,6 @@ from . import runs_store
 from .executor_contract import ALL_CATEGORIES, valid_reset_epoch
 from .runtime_config import panel_url
 from .process_identity import create_time, is_alive
-from .storage import now_iso, write_json
-
-SCHEMA = store.SCHEMA
 
 DIRECT_WEB_BACKENDS = frozenset({"deepseek_web", "gemini_web"})
 POLL_INTERVAL_S = 2.0
@@ -38,7 +33,6 @@ MAX_FAILS = 3
 SKIP_12H_S = 12 * 3600.0
 RATE_LIMIT_DEFAULT_S = 45.0
 RATE_LIMIT_MAX_S = 1800.0
-FAILURE_WINDOW_S = 1800.0
 LAUNCH_GAP_S = 1.5
 
 STATUS_ACTIVE = store.STATUS_ACTIVE
@@ -90,18 +84,20 @@ def _credential_ok(backend: str, entry: dict) -> bool:
     return credential_ok(backend, entry)
 
 
-def _admission(backend, account_entry: dict, astate: dict, now: float) -> str | None:
-    """Return None if eligible to take work, otherwise a concise denial string."""
-    backend = _require_backend(backend)
-    account = account_entry.get("account") if isinstance(account_entry, dict) else None
-    if not isinstance(account, str) or not account.strip():
-        return "账号条目无效（缺少有效 account）"
+def _admission(backend: str, account_entry: dict, backend_denial: str | None) -> str | None:
     if account_entry.get("enabled") is False:
         return "账号已停用"
+    if backend_denial:
+        return backend_denial
+    if not _credential_ok(backend, account_entry):
+        return "凭据缺失（未登录或隔离档案不存在）"
+    return None
+
+
+def _backend_denial(backend: str, policy: dict) -> str | None:
     denial = session_access.denial(backend)
     if denial is not None:
         return f"该执行者已在管家面板全局关闭（{denial}）"
-    policy = executor_policy.read(backend)
     policy_denial = executor_policy.denies(policy, policy.get("defaultModel"))
     if policy_denial == "E_EXECUTOR_DISABLED":
         return "执行者策略已停用"
@@ -110,38 +106,66 @@ def _admission(backend, account_entry: dict, astate: dict, now: float) -> str | 
     availability = get_backend(backend).availability()
     if not availability["available"]:
         return f"执行者环境不可用（{availability['reason']}）"
-    if not _credential_ok(backend, account_entry):
-        return "凭据缺失（未登录或隔离档案不存在）"
+    return None
+
+
+@dataclass(frozen=True)
+class AdmissionSnapshot:
+    accounts: dict
+    models: dict
+    disabled_backends: frozenset[str]
+    stale_waiters: tuple
+
+
+def capture_admission() -> AdmissionSnapshot:
+    """Read policy, external availability, credentials and process identity before the write transaction."""
+    accounts, models, disabled = {}, {}, set()
+    for backend in _cli_backends():
+        policy = executor_policy.read(backend)
+        if session_access.denial(backend) is not None:
+            disabled.add(backend)
+        models[backend] = tuple(contract.normalize_model_id(model) for model in
+                                executor_policy.configured_models(policy))
+        entries = _pool_entries(backend, include_disabled=True)
+        denial = _backend_denial(backend, policy) if any(entry.get("enabled") is not False for entry in entries) else None
+        accounts[backend] = {
+            entry["account"]: (entry.get("enabled") is not False, _admission(backend, entry, denial))
+            for entry in entries
+        }
+    with db.connect() as conn:
+        waiting = store.waiter_identities(conn, time.time() - ORPHAN_PENDING_S)
+    stale = tuple((table, *identity) for table, *identity in waiting
+                  if identity[1] is None or identity[1] <= 0 or not is_alive(identity[1], identity[2]))
+    return AdmissionSnapshot(accounts, models, frozenset(disabled), stale)
+
+
+def _cooldown_refusal(astate: dict, ordered: tuple, now: float) -> str | None:
     if store.as_float(astate.get("skippedUntil")) > now:
         return f"账号处于 12 小时跳过中（{astate.get('skipReason') or '跳过'}）"
-    ordered = executor_policy.configured_models(policy)
     if ordered:
         skips = astate.get("modelSkippedUntil") or {}
-        if not any(store.as_float(skips.get(contract.normalize_model_id(model))) <= now for model in ordered):
+        if not any(store.as_float(skips.get(model)) <= now for model in ordered):
             return "全部已配模型仍在冷却"
     return None
 
 
-def tier1_refusal(backend, account_entry, astate, now=None) -> str | None:
-    now = time.time() if now is None else now
-    return _admission(backend, account_entry, astate or {}, now)
-
-
-def _pool_availability(conn, *, now: float | None = None, backend_filter: str | None = None) -> dict:
+def _pool_availability(conn, admission: AdmissionSnapshot, *, now: float | None = None,
+                       backend_filter: str | None = None) -> dict:
     now = time.time() if now is None else now
     enabled = serviceable = busy = denied = 0
     refusals = set()
     busy_earliest = None
-    backends = [backend_filter] if backend_filter else _cli_backends()
+    backends = [backend_filter] if backend_filter else admission.accounts
     for backend in backends:
-        if session_access.denial(backend) is not None:
-            denied += len(_pool_entries(backend))
-            continue
-        for entry in _pool_entries(backend):
+        for account, (is_enabled, refusal) in admission.accounts[backend].items():
+            if not is_enabled:
+                continue
+            if backend in admission.disabled_backends:
+                denied += 1
+                continue
             enabled += 1
-            astate = store.account_state(conn, backend, entry["account"])
-            store.normalize_state(astate, now)
-            if refusal := _admission(backend, entry, astate, now):
+            astate = store.normalize_state(store.account_state(conn, backend, account), now)
+            if refusal := refusal or _cooldown_refusal(astate, admission.models[backend], now):
                 refusals.add(refusal)
                 continue
             until = store.as_float(astate.get("busyUntil"))
@@ -174,7 +198,8 @@ def _availability_reason(avail: dict) -> tuple[bool, str | None]:
     return True, None
 
 
-def _candidates(conn, now: float, counts: dict, excluded: set, *, backend_filter: str | None = None,
+def _candidates(conn, admission: AdmissionSnapshot, now: float, counts: dict, excluded: set, *,
+                backend_filter: str | None = None,
                 account_filter: str | None = None,
                 excluded_backends: frozenset[str] = frozenset()) -> tuple[list, float | None, bool]:
     cfg = store.read_config(conn)
@@ -187,25 +212,25 @@ def _candidates(conn, now: float, counts: dict, excluded: set, *, backend_filter
     capacity = {}
     busy_untils = []
     capacity_blocked = False
-    backends = [backend_filter] if backend_filter else _cli_backends()
+    backends = [backend_filter] if backend_filter else admission.accounts
     for backend in backends:
-        if backend in excluded_backends or session_access.denial(backend) is not None:
+        if backend in excluded_backends or backend in admission.disabled_backends:
             continue
         limit = store.scaffold_row(cfg, backend)["maxAccountInFlight"]
         capacity[backend] = 0
-        for entry in _pool_entries(backend):
-            account = entry["account"]
+        for account, (enabled, denial) in admission.accounts[backend].items():
             if account_filter is not None and account != account_filter:
                 continue
             state = store.normalize_state(store.account_state(conn, backend, account), now)
-            if _admission(backend, entry, state, now) is not None:
+            if not enabled or denial or _cooldown_refusal(state, admission.models[backend], now):
                 continue
             capacity[backend] += limit
             key = (backend, account)
             if key in excluded:
                 continue
-            if state["busyUntil"] > now:
-                busy_untils.append(state["busyUntil"])
+            ready = max(state["busyUntil"], state["lastLaunchAt"] + LAUNCH_GAP_S if state["lastLaunchAt"] else 0)
+            if ready > now:
+                busy_untils.append(ready)
                 continue
             free = limit - counts.get(key, 0)
             if global_full or free <= 0:
@@ -232,47 +257,37 @@ def _pick(entry, candidates, reserved):
     )
 
 
-def _pinned_continue_issue(conn, backend, account, now: float) -> str | None:
+def _pinned_continue_issue(conn, admission: AdmissionSnapshot, backend, account, now: float) -> str | None:
     astate = store.normalize_state(store.account_state(conn, backend, account), now)
     if store.status_of(astate, now) == STATUS_SKIPPED_12H:
         return CONTINUE_UNAVAILABLE_TEXT
-    pool_entry = next(
-        (e for e in _pool_entries(backend, include_disabled=True) if e["account"] == account),
-        None,
-    )
-    if pool_entry is None or pool_entry.get("enabled") is False:
+    entry = admission.accounts[backend].get(account)
+    if entry is None or not entry[0] or backend in admission.disabled_backends:
         return CONTINUE_UNAVAILABLE_TEXT
-    return _admission(backend, pool_entry, astate, now)
-
-
-def _planned_launch(conn, now: float, hit) -> float:
-    (backend, account), state, _ = hit
-    planned = max(now, state["lastLaunchAt"] + LAUNCH_GAP_S) if state["lastLaunchAt"] else now
-    store.reserve_launch(conn, backend, account, planned)
-    return planned
+    return entry[1] or _cooldown_refusal(astate, admission.models[backend], now)
 
 
 def _launch_decision(backend, account, planned) -> dict:
     return {"state": "launch", "backend": backend, "account": account, "plannedLaunchAt": planned}
 
 
-def _poll_pending(conn, entry, pid, created, now, excluded: set,
+def _poll_pending(conn, admission: AdmissionSnapshot, entry, pid, created, now, excluded: set,
                   excluded_backends: frozenset[str] = frozenset()) -> dict:
     run_id = entry["run_id"]
     store.register_waiter(conn, run_id, pid, created)
     backend, account = entry["pinned_backend"], entry["pinned_account"]
     if backend and account:
-        issue = _pinned_continue_issue(conn, backend, account, now)
+        issue = _pinned_continue_issue(conn, admission, backend, account, now)
         if issue is not None:
             store.remove_pending(conn, run_id)
             return {"state": "evicted", "error_code": "E_CONTINUE_ACCOUNT_UNAVAILABLE", "error": issue}
     earlier = store.pending_before(conn, entry, now)
     counts = store.slot_counts(conn)
     candidates, wait_until, capacity_blocked = _candidates(
-        conn, now, counts, excluded, excluded_backends=excluded_backends
+        conn, admission, now, counts, excluded, excluded_backends=excluded_backends
     )
     earlier_candidates = (
-        _candidates(conn, now, counts, set())[0]
+        _candidates(conn, admission, now, counts, set())[0]
         if earlier and (excluded or excluded_backends) else candidates
     )
     reserved = {}
@@ -286,7 +301,7 @@ def _poll_pending(conn, entry, pid, created, now, excluded: set,
     if hit is None:
         if backend is not None:
             candidates, wait_until, capacity_blocked = _candidates(
-                conn, now, counts, excluded, backend_filter=backend, account_filter=account,
+                conn, admission, now, counts, excluded, backend_filter=backend, account_filter=account,
                 excluded_backends=excluded_backends
             )
         if candidates or wait_until is not None or capacity_blocked:
@@ -296,23 +311,24 @@ def _poll_pending(conn, entry, pid, created, now, excluded: set,
         store.remove_pending(conn, run_id)
         return _repick_evicted()
     backend, account = hit[0]
-    planned = _planned_launch(conn, now, hit)
+    store.reserve_launch(conn, backend, account, now)
     store.remove_pending(conn, run_id)
-    store.add_slot(conn, run_id, backend, account, pid, created, now, planned)
-    return _launch_decision(backend, account, planned)
+    store.add_slot(conn, run_id, backend, account, pid, created, now, now)
+    return _launch_decision(backend, account, now)
 
 
 def _poll_once(run_id: str, pid: int, created: float | None) -> dict:
+    admission = capture_admission()
     with db.transaction() as conn:
         now = time.time()
-        store.reap_dead(conn, is_alive, now - ORPHAN_PENDING_S)
+        store.reap_dead(conn, admission.stale_waiters)
         slot = store.active_slot(conn, run_id)
         if slot is not None:
             return _launch_decision(slot["backend"], slot["account"], slot["planned_launch_at"])
         entry = store.pending_entry(conn, run_id)
         if entry is None:
             return {"state": "absent"}
-        return _poll_pending(conn, entry, pid, created, now, set())
+        return _poll_pending(conn, admission, entry, pid, created, now, set())
 
 
 def _repick_evicted() -> dict:
@@ -347,21 +363,22 @@ def repick_slot(
                 for backend, account in excluded_accounts or ()}
     blocked_backends = frozenset(_require_backend(backend) for backend in excluded_backends)
     backend_only = _require_backend(pinned_backend) if pinned_backend else None
+    admission = capture_admission()
     with db.transaction() as conn:
         now = time.time()
-        store.reap_dead(conn, is_alive, now - ORPHAN_PENDING_S)
+        store.reap_dead(conn, admission.stale_waiters)
         if store.active_slot(conn, run_id) is not None:
             counts = store.slot_counts(conn, excluding=run_id)
             candidates, wait_until, capacity_blocked = _candidates(
-                conn, now, counts, excluded, backend_filter=backend_only, account_filter=pinned_account,
+                conn, admission, now, counts, excluded, backend_filter=backend_only, account_filter=pinned_account,
                 excluded_backends=blocked_backends
             )
             if candidates:
                 hit = candidates[0]
                 backend, account = hit[0]
-                planned = _planned_launch(conn, now, hit)
-                store.transfer_slot(conn, run_id, backend, account, planned)
-                return _launch_decision(backend, account, planned)
+                store.reserve_launch(conn, backend, account, now)
+                store.transfer_slot(conn, run_id, backend, account, now)
+                return _launch_decision(backend, account, now)
             store.remove_slot(conn, run_id)
             if wait_until is not None or capacity_blocked:
                 store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created)
@@ -375,7 +392,7 @@ def repick_slot(
                 return {"state": "absent"}
             store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created)
             entry = store.pending_entry(conn, run_id)
-        return _poll_pending(conn, entry, pid, created, now, excluded, blocked_backends)
+        return _poll_pending(conn, admission, entry, pid, created, now, excluded, blocked_backends)
 
 
 def set_config(patch: dict) -> dict:
@@ -414,13 +431,11 @@ def config_read() -> dict:
         return _config_view(store.read_config(conn))
 
 
-def scaffold_max_in_flight(backend: str) -> int:
-    backend = _require_backend(backend)
-    with db.connect() as conn:
-        return store.scaffold_row(store.read_config(conn), backend)["maxAccountInFlight"]
-
-
 def _account_doc(conn, backend, account, astate: dict, now: float) -> dict:
+    failures = astate["failureTimes"]
+    model_counts = dict.fromkeys(astate["modelSkippedUntil"], 0)
+    model_counts.update({key.removeprefix("model:"): len(times) for key, times in failures.items()
+                         if key.startswith("model:")})
     return {
         "backend": backend,
         "account": str(account),
@@ -428,9 +443,9 @@ def _account_doc(conn, backend, account, astate: dict, now: float) -> dict:
         "busyUntil": store.as_float(astate.get("busyUntil")),
         "skippedUntil": store.as_float(astate.get("skippedUntil")),
         "reason": str(astate.get("skipReason") or ""),
-        "accountFailCount": store.as_int(astate.get("accountFailCount")),
-        "transientFailCount": store.as_int(astate.get("transientFailCount")),
-        "modelFailCount": dict(astate.get("modelFailCount") or {}),
+        "accountFailCount": len(failures.get("account", ())),
+        "transientFailCount": len(failures.get("transient", ())),
+        "modelFailCount": model_counts,
         "modelSkippedUntil": dict(astate.get("modelSkippedUntil") or {}),
         "inFlight": store.account_in_flight(conn, backend, account),
     }
@@ -465,14 +480,15 @@ def record_outcome(
     with db.transaction() as conn:
         now = time.time()
         astate = store.normalize_state(store.account_state(conn, backend, account), now)
+        failures = astate["failureTimes"]
+        model_id = contract.normalize_model_id(model)
+        model_key = f"model:{model_id}"
         if category == "ok":
-            astate["accountFailCount"] = 0
-            astate["transientFailCount"] = 0
-            astate["modelFailCount"].pop(contract.normalize_model_id(model), None)
+            for key in ("account", "transient", model_key):
+                failures.pop(key, None)
             if not (astate["skippedUntil"] > now or astate["busyUntil"] > now):
                 astate["skipReason"] = ""
         elif category == "model_unavailable" or (category == "rate_limited" and model_scoped):
-            model_id = contract.normalize_model_id(model)
             if not model_id:
                 raise ValueError(f"{category} 必须提供有效 model")
             until = 0.0
@@ -481,11 +497,11 @@ def record_outcome(
                 until = now + delay * random.uniform(0.75, 1.25)
             elif valid_reset_epoch(reset_at, now):
                 until = reset_at + random.uniform(1.0, 15.0)
-                astate["modelFailCount"][model_id] = 0
+                failures.pop(model_key, None)
             elif astate["modelSkippedUntil"].get(model_id, 0) <= now:
-                count = astate["modelFailCount"].get(model_id, 0) + 1
-                astate["modelFailCount"][model_id] = count
-                if count >= MAX_FAILS:
+                times = failures.setdefault(model_key, [])
+                times.append(now)
+                if len(times) >= MAX_FAILS:
                     until = now + SKIP_12H_S * random.uniform(0.75, 1.25)
             if until > 0:
                 astate["modelSkippedUntil"][model_id] = max(until, astate["modelSkippedUntil"].get(model_id, 0))
@@ -497,18 +513,18 @@ def record_outcome(
             if astate["skippedUntil"] <= now:
                 astate["skipReason"] = reason or "触发速率限制"
         elif category == "transient":
-            count = astate["transientFailCount"] + 1
-            astate["transientFailCount"] = count
+            times = failures.setdefault("transient", [])
+            times.append(now)
+            count = len(times)
             delay = min(600.0, 30.0 * 2 ** min(count - 1, 5))
             astate["busyUntil"] = max(astate["busyUntil"], now + delay * random.uniform(0.75, 1.25))
             if astate["skippedUntil"] <= now:
                 astate["skipReason"] = reason or "上游暂时异常"
         elif category == "account_unavailable":
-            count = astate["accountFailCount"] if now - astate["lastAccountFailAt"] <= FAILURE_WINDOW_S else 0
-            astate["accountFailCount"] = count + 1
-            astate["lastAccountFailAt"] = now
+            times = failures.setdefault("account", [])
+            times.append(now)
             astate["skipReason"] = reason or "账号不可用"
-            if count + 1 >= MAX_FAILS and astate["skippedUntil"] <= now:
+            if len(times) >= MAX_FAILS and astate["skippedUntil"] <= now:
                 astate["skippedUntil"] = now + SKIP_12H_S
         store.save_account_state(conn, backend, account, astate)
         return _account_doc(conn, backend, account, astate, now)
@@ -551,14 +567,15 @@ def reset_account(backend, account) -> dict:
 
 
 def snapshot() -> dict:
+    admission = capture_admission()
     with db.connect() as conn:
         conn.execute("BEGIN")
-        return _snapshot(conn)
+        return _snapshot(conn, admission)
 
 
-def _snapshot(conn) -> dict:
+def _snapshot(conn, admission: AdmissionSnapshot) -> dict:
     now = time.time()
-    avail = _pool_availability(conn, now=now)
+    avail = _pool_availability(conn, admission, now=now)
     available, reason = _availability_reason(avail)
     config = store.read_config(conn)
     max_conc = store.max_concurrency(config)
@@ -566,16 +583,14 @@ def _snapshot(conn) -> dict:
     active = sum(counts.values())
     pending = store.pending_entries(conn)
     rows = []
-    for backend in _cli_backends():
-        if session_access.denial(backend) is not None:
+    for backend, accounts in admission.accounts.items():
+        if backend in admission.disabled_backends:
             continue
         x = store.scaffold_row(config, backend)["maxAccountInFlight"]
-        for entry in _pool_entries(backend, include_disabled=True):
-            account = entry["account"]
+        for account, (enabled, refusal) in accounts.items():
             astate = store.normalize_state(store.account_state(conn, backend, account), now)
-            enabled = entry.get("enabled") is not False
             status = store.status_of(astate, now, enabled=enabled)
-            refusal = _admission(backend, entry, astate, now)
+            refusal = refusal or _cooldown_refusal(astate, admission.models[backend], now)
             in_flight = counts.get((backend, account), 0)
             queue_count = max(0, x - in_flight) if (refusal is None and status == STATUS_ACTIVE) else 0
             pending_untils = [
@@ -631,13 +646,15 @@ def admit(run_id: str, *, pinned_backend=None, pinned_account=None) -> dict:
     if not isinstance(run_id, str) or not run_id.strip():
         return {"accepted": False, "error_code": "E_QUEUE_BAD_RUN_ID", "error": "缺少有效 runId，无法入队"}
 
+    admission = capture_admission()
     with db.transaction() as conn:
-        return admit_in_transaction(conn, run_id, pinned_backend=pinned_backend, pinned_account=pinned_account)
+        return admit_in_transaction(conn, admission, run_id, pinned_backend=pinned_backend, pinned_account=pinned_account)
 
 
-def admit_in_transaction(conn, run_id: str, *, pinned_backend=None, pinned_account=None) -> dict:
+def admit_in_transaction(conn, admission: AdmissionSnapshot, run_id: str, *,
+                         pinned_backend=None, pinned_account=None) -> dict:
     now = time.time()
-    store.reap_dead(conn, is_alive, now - ORPHAN_PENDING_S)
+    store.reap_dead(conn, admission.stale_waiters)
     if store.active_slot(conn, run_id) is not None:
         return {
             "accepted": False,
@@ -656,7 +673,7 @@ def admit_in_transaction(conn, run_id: str, *, pinned_backend=None, pinned_accou
                 "error_code": "E_CONTINUE_ACCOUNT_UNAVAILABLE",
                 "error": CONTINUE_UNAVAILABLE_TEXT,
             }
-        issue = _pinned_continue_issue(conn, pinned_b, pinned_a, now)
+        issue = _pinned_continue_issue(conn, admission, pinned_b, pinned_a, now)
         if issue is not None:
             return {
                 "accepted": False,
@@ -670,7 +687,7 @@ def admit_in_transaction(conn, run_id: str, *, pinned_backend=None, pinned_accou
                 "error_code": "E_UNKNOWN_BACKEND",
                 "error": f"未知或不支持队列调度的执行者: {pinned_b}",
             }
-    avail = _pool_availability(conn, now=now, backend_filter=pinned_b)
+    avail = _pool_availability(conn, admission, now=now, backend_filter=pinned_b)
     if avail["serviceable"] == 0 and avail["busyEarliest"] is None:
         _, detail = _availability_reason(avail)
         return {
@@ -678,11 +695,7 @@ def admit_in_transaction(conn, run_id: str, *, pinned_backend=None, pinned_accou
             "error_code": "E_QUEUE_ZERO_ACCOUNTS",
             "error": f"统一队列无可用账号：{detail}。请打开面板 {panel_url()} 完成配置后再派工",
         }
-    store.enqueue(
-        conn, run_id, now,
-        pinned_backend.strip() if pinned_backend else None,
-        pinned_account.strip() if pinned_account else None,
-    )
+    store.enqueue(conn, run_id, now, pinned_b, pinned_a)
     return {"accepted": True, "queued": True,
             "position": store.pending_position(conn, store.pending_entry(conn, run_id))}
 
@@ -769,15 +782,9 @@ def run_queued(
         raise
 
     backend, account = decision["backend"], decision["account"]
-    planned = store.as_float(decision.get("plannedLaunchAt"))
     try:
-        while True:
-            if cancel_requested():
-                return {"state": "cancelled", "runId": run_id}
-            remaining = planned - time.time()
-            if remaining <= 0:
-                break
-            time.sleep(min(remaining, 0.5))
+        if cancel_requested():
+            return {"state": "cancelled", "runId": run_id}
         _prepare_order(order, backend, account, run_dir)
         runs_store.set_queue_state(run_id, "running", backend=backend, account=account)
         if on_launch is not None:

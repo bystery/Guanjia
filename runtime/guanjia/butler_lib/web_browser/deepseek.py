@@ -44,7 +44,8 @@ class DeepSeekAdapter(SiteAdapterBase):
                          "native_upload": True, "cancellable": False}
 
   # ---- identity ----------------------------------------------------------
-    def chat_id_from_url(self, url: str) -> str | None:
+    @staticmethod
+    def chat_id_from_url(url: str) -> str | None:
         """chatId = the /a/chat/s/<id> segment (home / new-chat page -> None)."""
         marker = "/a/chat/s/"
         u = url or ""
@@ -384,9 +385,6 @@ class DeepSeekAdapter(SiteAdapterBase):
                 var clone=boundNode.cloneNode(true);
                 clone.querySelectorAll('.ds-button,.md-code-block-banner-wrap,.md-code-block-banner').forEach(function(e){{e.remove();}});
                 clone.querySelectorAll('.md-code-block > svg').forEach(function(e){{e.remove();}});
-                clone.querySelectorAll('svg').forEach(function(svg){{
-                    if(!svg.closest('.katex') && !svg.closest('math')) svg.remove();
-                }});
                 var cleanedHtml=clone.outerHTML;
                 return JSON.stringify({{absent:false, userIdx:userIdx, vlReplyIdx:vlReplyIdx, vlKids:kids.length,
                     html:html, cleanedHtml:cleanedHtml, rawText:rawText, actionRowPresent:!!actionRow,
@@ -414,21 +412,19 @@ class DeepSeekAdapter(SiteAdapterBase):
             raw_text = d.get("rawText", "")
             status = "generating"
             evidence = None
-            content_preserved = False
-            if bool(d.get("actionRowPresent")) and raw_text:
+            if d.get("actionRowPresent"):
                 if not adapter._stop_seen_present:
                     adapter._first_sample_already_terminal = True
                 status = "completed"
                 evidence = completion_proof(
                     reply_id, "action_row_present_and_reply_located_after_bound_user_message",
                     observed_pre_terminal=adapter._stop_seen_present)
-                content_preserved = extraction.content_preserved
-            else:
-                if raw_text:
-                    adapter._stop_seen_present = True
+            elif raw_text or cleaned_html:
+                adapter._stop_seen_present = True
             return bound_frame(binding, reply_id, text=text, raw_html=d.get("html", ""),
                                status=status, evidence=evidence,
-                               content_preserved=content_preserved,
+                               content_preserved=extraction.content_preserved,
+                               extraction_warnings=tuple(extraction.issues),
                                assistant_key=d.get("assistantKey") or None,
                                association="verified")
         return sample

@@ -16,12 +16,13 @@ from . import db, dispatch_queue, recovery, runs_store
 
 from butler_lib.backend_runtime import NO_WINDOW
 from butler_lib.runtime_config import data_dir, runs_root
-from butler_lib.storage import file_lock, write_json
+from butler_lib.storage import file_lock, site_lock, write_json
 from butler_lib import orders
 from butler_lib.backends import backend_name
 from butler_lib import workcopy
 from butler_lib.runner_common import (
     exception_chain,
+    prepare_run_input,
     write_runner_pid,
 )
 
@@ -44,23 +45,12 @@ class _WorkflowAlreadyRunning(Exception):
 @contextlib.contextmanager
 def _single_flight(state_dir):
     lock_path = Path(state_dir) / ".runner.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = lock_path.open("a+b")
-    try:
+    with contextlib.ExitStack() as stack:
         try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise _WorkflowAlreadyRunning(str(lock_path))
+            stack.enter_context(site_lock(lock_path, timeout_s=0))
+        except TimeoutError as exc:
+            raise _WorkflowAlreadyRunning(str(lock_path)) from exc
         yield
-    finally:
-        fh.close()
 
 
 def _norm_outputs_to_expected(outputs) -> list:
@@ -120,8 +110,7 @@ def build_task_order(
     *,
     run_id: str | None = None,
 ) -> dict:
-    from butler_lib import dispatch_template, project_rules
-    from butler_lib.backends import get_backend
+    from butler_lib import project_rules
 
     backend = backend_name(task.get("backend"))
     if backend is None and task.get("backend"):
@@ -202,11 +191,6 @@ def build_task_order(
     valid, errors = orders.validate_order_contract(order)
     if not valid:
         raise ValueError(errors[0]["code"])
-    rendered = dispatch_template.render_dispatch_prompt(order)
-    prompt = Path(order["promptFile"])
-    prompt.parent.mkdir(parents=True, exist_ok=False)
-    if rendered:
-        prompt.write_text(rendered, encoding="utf-8")
     return order
 
 
@@ -227,8 +211,6 @@ def _chain_to_task_result(chain, order: dict) -> dict:
 def _mark_task_queue_state(state_dir, task_id: str, run_id: str, position) -> None:
     path = Path(state_dir) / "orchestrator-state.json"
     try:
-        from butler_lib.storage import file_lock, write_json
-
         with file_lock(path.with_suffix(".queue-wait.lock")):
             state = json.loads(path.read_text(encoding="utf-8"))
             row = (state.get("tasks") or {}).get(task_id) if isinstance(state, dict) and isinstance(state.get("tasks"), dict) else None
@@ -250,6 +232,7 @@ def _mark_task_queue_state(state_dir, task_id: str, run_id: str, position) -> No
 
 def _execute_task(task: dict, ctx: dict, plan: dict, default_cwd, ledger: dict, *, queued: bool) -> dict:
     from . import managed_cli
+    from .fs_safety import rmtree_force
 
     handoff = _handoff_text(task, ctx, ledger)
     try:
@@ -258,21 +241,23 @@ def _execute_task(task: dict, ctx: dict, plan: dict, default_cwd, ledger: dict, 
         raise ValueError(f"E_ORDER_BUILD_FAILED: {exc}") from exc
     run_id = order["runId"]
     root = runs_root()
+    admission = dispatch_queue.capture_admission() if queued else None
+    directory = prepare_run_input(order)
     try:
         with db.transaction() as conn:
             if order.get("managedSession"):
                 managed_cli.reserve(conn, root, order)
             runs_store.insert_run(conn, root, order)
-            if queued:
-                verdict = dispatch_queue.admit_in_transaction(conn, run_id, pinned_backend=order.get("pinnedBackend"))
+            if admission is not None:
+                verdict = dispatch_queue.admit_in_transaction(
+                    conn, admission, run_id, pinned_backend=order.get("pinnedBackend"))
                 if not verdict["accepted"]:
                     from .runner_common import refused_chain
                     chain = refused_chain(order, verdict["error_code"], verdict["error"])
                     runs_store.finish(conn, run_id, chain)
                     return _chain_to_task_result(chain, order)
-    except Exception:
-        import shutil
-        shutil.rmtree(root / run_id, ignore_errors=True)
+    except BaseException:
+        rmtree_force(directory)
         raise
 
     state_dir = ctx.get("state_dir")
@@ -369,8 +354,6 @@ def make_workflow_executor(plan: dict, default_cwd: str | None = None, ledger: d
 
 
 def write_summary(out_path, summary: dict) -> None:
-    from butler_lib.storage import file_lock, write_json
-
     write_json(Path(out_path), summary)
 
 
@@ -456,10 +439,10 @@ def run_resume(state_dir, summary_path=None) -> dict:
         state_path = state_dir / "orchestrator-state.json"
         with file_lock(state_path.with_suffix(".queue-wait.lock")):
             state = json.loads(state_path.read_text(encoding="utf-8"))
-        plan = state.get("plan")
+        plan = state.get("plan") if isinstance(state, dict) else None
         if not isinstance(plan, dict) or not isinstance(plan.get("tasks"), list):
             raise ValueError("orchestrator-state.json 缺 plan 或 plan.tasks 非数组")
-    except Exception as exc:
+    except (ValueError, FileNotFoundError) as exc:
         summary = _summary_base({}, state_dir, mode="resume")
         summary.update({"error": "E_BAD_PLAN", "detail": f"{type(exc).__name__}: {exc}"})
         if summary_path:
@@ -483,7 +466,7 @@ def main(argv: list) -> int:
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
         if not isinstance(plan, dict) or not isinstance(plan.get("tasks"), list):
             raise ValueError("plan.json 顶层须为含 tasks 数组的 JSON object")
-    except Exception as exc:
+    except (ValueError, FileNotFoundError) as exc:
         write_summary(
             out_path,
             {

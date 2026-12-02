@@ -13,7 +13,7 @@ import time
 from .cdp_stream import CommandTimeout, ConditionContractError
 from .dom_input import (AttachmentUploadError, attachment_chip_remove_js,
                         cdp_click, dispatch_file_events,
-                        match_chip_counts, require_accept_allows,
+                        require_accept_allows,
                         set_input_files, tally, upload_defaults, wait_card_increment)
 from .reply_contract import Binding, ReplyFrame
 from .reply_extract import extract_reply
@@ -60,7 +60,8 @@ class GeminiAdapter(SiteAdapterBase):
                json.dumps(self.PANEL_INNER_SELECTOR),
                json.dumps(self.PANEL_INNER_SELECTOR)))
 
-    def chat_id_from_url(self, url: str) -> str | None:
+    @staticmethod
+    def chat_id_from_url(url: str) -> str | None:
         """chatId = the /app/<id> segment (the /app home / new-chat page -> None)."""
         m = re.search(r"/app/([^/?#]+)", url or "")
         return m.group(1) if m else None
@@ -286,11 +287,11 @@ class GeminiAdapter(SiteAdapterBase):
                  "function keyOf(e){return e.getAttribute?(e.getAttribute('data-message-id')||e.getAttribute('data-id')||e.getAttribute('id')||''):'';}"
                  "function top(e){var r=e.getBoundingClientRect?e.getBoundingClientRect():null;return r?r.top:0;}"
                  "var nodes=[];"
-                 "uqs.forEach(function(e){nodes.push({e:e,assistant:false});});"
+                 "uqs.forEach(function(e,i){nodes.push({e:e,assistant:false,userIndex:i});});"
                  "panels.forEach(function(e){nodes.push({e:e,assistant:true});});"
                  "nodes.sort(function(a,b){return top(a.e)-top(b.e);});"
                  "var items=nodes.map(function(n,i){var t=(n.e.textContent||'').trim();"
-                 "return {key:keyOf(n.e),index:i,assistant:n.assistant,text:t,blockText:n.assistant?t:''};});"
+                 "return {key:keyOf(n.e),index:i,userIndex:n.userIndex,assistant:n.assistant,text:t,blockText:n.assistant?t:''};});"
                  "var stop=0;var btns=document.querySelectorAll('button[aria-label]');"
                  "for(var i=0;i<btns.length;i++){var l=(btns[i].getAttribute('aria-label')||'').trim();"
                  "if(l.indexOf('停止')>=0||l==='Stop'||l==='Stop generating'){stop++;}}"
@@ -386,11 +387,7 @@ class GeminiAdapter(SiteAdapterBase):
 
     async def bind_turn(self, user_ref: dict, *, prompt: str, request_id: str,
                         baseline: dict | None = None) -> Binding:
-        """Re-attach a sampler binding to an OBSERVED user message (fine send
-        path + crash recovery). Read-only: NEVER types or clicks. The send-time
-        anchor is re-derived by FULL-text reverse search; without a full-text
-        match the anchor is -1 and the sampler falls back to full-text-only
-        evidence (fail-closed when even that is unavailable)."""
+        """Bind the observed user query using its index in the user-query list."""
         probe = f"""(function(){{var PROMPT={json.dumps(prompt)};
             var uqs=document.querySelectorAll('user-query');var idx=-1;
             for(var i=uqs.length-1;i>=0;i--){{var t=(uqs[i].textContent||'').trim();
@@ -399,21 +396,11 @@ class GeminiAdapter(SiteAdapterBase):
         }})()"""
         d = await self._probe_json(probe) or {}
         baseline = baseline or {}
-  # 长 prompt 在 user-query 里可能被站点截断/粘连，文本反查会失败；
-  # 此时用 user_ref 的局部下标或 uqCount-1 兜底锚点。绝不写 @i=-1：
-  # 采样器会把它当"无锚点"逐轮重试，长文场景下直接变成次生超时。
         uq_count = int(d.get("uqCount") or 0)
-        uq_idx = d.get("uqIdx")
-        try:
-            uq_idx = int(uq_idx)
-        except (TypeError, ValueError):
-            uq_idx = -1
-        if uq_idx < 0:
-            fallback = user_ref.get("index") if isinstance(user_ref, dict) else None
-            if isinstance(fallback, int) and 0 <= fallback < uq_count:
-                uq_idx = fallback
-            elif uq_count > 0:
-                uq_idx = uq_count - 1
+        observed_index = user_ref.get("userIndex")
+        uq_idx = observed_index if type(observed_index) is int and 0 <= observed_index < uq_count else d.get("uqIdx", -1)
+        if type(uq_idx) is not int or not 0 <= uq_idx < uq_count:
+            raise ConditionContractError("Gemini could not identify the accepted user query")
         user_message_id = (f"gemi-uq#{d.get('uqCount', '-')}"
                            f"@i={uq_idx if uq_idx >= 0 else '-'}@fp={short_hash(prompt)}")
         return Binding(
@@ -570,39 +557,35 @@ class GeminiAdapter(SiteAdapterBase):
                 "full-compact", "anchor-bounds") else "unverified"
             bound_panel_idx = d.get("boundPanelIdx", -1)
             reply_id = f"gemi-reply@panel#{bound_panel_idx}@u={binding.user_message_id}@fp={prompt_fp}"
-            raw_text = d.get("rawText", "")
             # raw textContent concatenates MathML + TeX + fallback spans; extract cleaned HTML instead
             cleaned_html = _clean_gemini_panel_html(d.get("html", ""))
             extraction = extract_reply(cleaned_html)
             text = extraction.text
             status = "generating"
             evidence = None
-            content_preserved = False
             if bool(d.get("stopPresent")):
                 adapter._stop_seen_present = True
-                adapter._no_stop_last_text = None
-            elif raw_text and adapter._stop_seen_present:
+                adapter._no_stop_last_markup = None
+            elif adapter._stop_seen_present:
                 status = "completed"
                 evidence = completion_proof(
-                    reply_id, "stop_button_seen_present_then_absent_with_nonempty_reply",
+                    reply_id, "stop_button_seen_present_then_absent_for_bound_reply",
                     observed_pre_terminal=True)
-                content_preserved = extraction.content_preserved
-            elif raw_text and text:
-                # 无 stop 按钮时至少要求连续两次非空文本完全稳定，防止首屏刚起流即提前截断。
-                prev_text = getattr(adapter, "_no_stop_last_text", None)
-                if prev_text == text:
+            elif cleaned_html.strip():
+                # Require stable reply markup when observation starts after the stop button disappeared.
+                if getattr(adapter, "_no_stop_last_markup", None) == cleaned_html:
                     adapter._first_sample_already_terminal = True
                     status = "completed"
                     evidence = completion_proof(
-                        reply_id, "nonempty_reply_with_no_stop_button_observed",
+                        reply_id, "stable_reply_markup_with_no_stop_button_observed",
                         observed_pre_terminal=False)
-                    content_preserved = extraction.content_preserved
                 else:
-                    adapter._no_stop_last_text = text
+                    adapter._no_stop_last_markup = cleaned_html
             assistant_key = d.get("panelKey") or turn_scoped_key("gemi", binding.user_message_id)
             return bound_frame(binding, reply_id, text=text, raw_html=d.get("html", ""),
                                status=status, evidence=evidence,
-                               content_preserved=content_preserved,
+                               content_preserved=extraction.content_preserved,
+                               extraction_warnings=tuple(extraction.issues),
                                assistant_key=assistant_key, association=association)
         return sample
 
@@ -622,7 +605,7 @@ class GeminiAdapter(SiteAdapterBase):
             self.log(f"[sample] URL stabilized: {binding.conversation_id} -> {cur_url}")
             return None
         if cur_url != self._stabilized_url:
-            self.log(f"[sample] second URL change after stabilization: returning non-terminal frame")
+            self.log("[sample] second URL change after stabilization: returning non-terminal frame")
             return foreign_frame(binding, f"gemi-reply@panel#-1@fp={prompt_fp}")
         return None
 

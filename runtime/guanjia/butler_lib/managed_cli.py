@@ -70,8 +70,6 @@ def resumable_turn(root: Path, previous: dict, *, conn=None) -> tuple[dict, str]
 
 
 def reserve(conn, root: Path, order: dict, previous: dict | None = None) -> None:
-    import time
-
     run_id = order["runId"]
     session_id = previous["managedSessionId"] if previous else run_id
     if not _ID.fullmatch(session_id):
@@ -119,28 +117,23 @@ def acknowledge_run(run_id: str) -> None:
         )
 
 
-def pending_notifications(root: Path, run_ids: list, owner: str | None, limit: int = 20) -> list:
-    pending = []
-    with db.connect() as conn:
-        for run_id in dict.fromkeys(reversed(run_ids)):
-            row = runs_store.get(run_id, conn=conn)
-            if row is None or not row["session_key"] or (owner is not None and row["owner_session_id"] != owner):
-                continue
-            event = conn.execute(
-                """SELECT * FROM run_events WHERE run_id=? AND kind LIKE 'turn_%'
-                   ORDER BY event_id DESC LIMIT 1""", (run_id,),
-            ).fetchone()
-            if event is not None and event["acked_at"] is None:
-                payload = runs_store.decode(event["payload_json"])
-                pending.append({"runId": run_id, "eventId": payload.get("eventId"),
-                                "cursor": event["event_id"], "type": event["kind"],
-                                "verified": dispatch_contract.verification_status(runs_store.result_of(row))})
-                if len(pending) == limit:
-                    break
-    return pending
-
-
-def pending_for_project(root: Path, cwd: Path, owner: str | None) -> list:
-    with db.connect() as conn:
-        rows = conn.execute("SELECT run_id FROM runs WHERE cwd=? ORDER BY created_at", (str(cwd.resolve()),)).fetchall()
-    return pending_notifications(root, [row[0] for row in rows], owner)
+def pending_for_project(conn, root: Path, cwd: Path, owner: str | None) -> list:
+    """Fetch unacknowledged managed results for the first-prompt hook."""
+    rows = conn.execute(
+        """SELECT r.*, e.event_id, e.kind, e.payload_json
+           FROM runs AS r
+           JOIN run_events AS e ON e.event_id = (
+               SELECT event_id FROM run_events WHERE run_id=r.run_id AND kind LIKE 'turn_%'
+               ORDER BY event_id DESC LIMIT 1
+           )
+           WHERE r.run_root=? AND r.cwd=? AND r.session_key IS NOT NULL
+             AND (? IS NULL OR r.owner_session_id=?) AND e.acked_at IS NULL
+           ORDER BY r.created_at DESC LIMIT 20""",
+        (str(root), str(cwd), owner, owner),
+    ).fetchall()
+    return [{
+        "runId": row["run_id"],
+        "eventId": runs_store.decode(row["payload_json"]).get("eventId"),
+        "cursor": row["event_id"], "type": row["kind"],
+        "verified": dispatch_contract.verification_status(runs_store.result_of(row)),
+    } for row in rows]

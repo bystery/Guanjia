@@ -6,8 +6,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 MIN_PREFIX_LEN = 20  # contract: >=20-char prefix/echo, never short-fragment matching
 
@@ -133,6 +132,8 @@ def attribute_user_message(items: List[Dict[str, Any]], prompt: str, *,
                 "textSha256": sha256_text(it.get("text") or ""),
                 "normalizedLength": len(text),
             }
+            if type(it.get("userIndex")) is int:
+                match["userIndex"] = it["userIndex"]
     return match
 
 def pick_assistant(items: List[Dict[str, Any]], baseline: Dict[str, Any],

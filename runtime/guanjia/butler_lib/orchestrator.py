@@ -15,7 +15,7 @@ import traceback
 from pathlib import Path
 
 from . import orders, runs_store
-from .run_results import derive_public_result
+from .run_outcome import project_result
 from .runtime_config import runs_root
 from .storage import STATE_FILENAME as ORCHESTRATOR_STATE_FILENAME, file_lock, write_json
 
@@ -46,7 +46,6 @@ def task_buckets(tasks: dict) -> dict:
     }
 
 # ---------------------------------------------------------------------------
-# 权威终态派生（单一权威，定义在 butler_lib.run_results，此处保留导出）。
 # ---------------------------------------------------------------------------
 
 class Orchestrator:
@@ -175,7 +174,7 @@ class Orchestrator:
         chain = runs_store.result_of(row)
         order = runs_store.order_of(row) if row is not None else {}
         receipt = chain.get("receipt") if chain is not None else None
-        return {"runId": str(run_id), "found": chain is not None, **derive_public_result(receipt, chain, order)}
+        return {"runId": str(run_id), "found": chain is not None, **project_result(receipt, chain, order)}
 
     def _stage_of(self, tid: str) -> int:
         return (self.dag.task(tid) or {}).get("stage", 0)
@@ -231,7 +230,7 @@ class Orchestrator:
         code = "E_WORKFLOW_TASK_EXCEPTION"
         if row is not None:
             chain = runs_store.result_of(row)
-            if chain is None or derive_public_result(
+            if chain is None or project_result(
                 chain.get("receipt"), chain, runs_store.order_of(row)
             )["status"] == "unknown":
                 code = "E_EXECUTION_UNKNOWN"
@@ -382,7 +381,7 @@ class Orchestrator:
         if row["finished_at"] is None:
             return {"action": "keep", "run_id": run_id, "detail": "派工仍在途，等待同一 runId。"}
         chain = runs_store.result_of(row)
-        result = derive_public_result(chain.get("receipt"), chain, chain["order"])
+        result = project_result(chain.get("receipt"), chain, chain["order"])
         if result["status"] == "unknown":
             return {"action": "needs_review", "run_id": run_id, "detail": "投递终态未知，保持原任务等待核对。"}
         return {"action": "settle_done" if result["accepted"] else "settle_failed", "run_id": run_id,
