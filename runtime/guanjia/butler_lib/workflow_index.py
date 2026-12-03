@@ -1,18 +1,84 @@
-"""Project workflow pointers shared by MCP and garbage collection."""
+"""Index workflow locations in SQLite while keeping task state in the workflow directory."""
 from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
-from . import db
+from . import db, runs_store
+from .fs_safety import is_link_or_junction
+from .runs_schema import WORKFLOW_DDL
+from .storage import STATE_FILENAME
 
 MAX_ENTRIES = 20
 _PREFIX = "workflow.index:"
+CANCELLED_BEFORE_START = "E_CANCELLED_BEFORE_SEND"
+
+
+def _project(cwd: Path) -> str:
+    return os.path.normcase(str(Path(cwd).resolve()))
 
 
 def _key(cwd: Path) -> str:
-    return _PREFIX + os.path.normcase(str(Path(cwd).resolve()))
+    return _PREFIX + _project(cwd)
+
+
+def state_path(cwd: Path, directory: Path) -> Path | None:
+    path = directory / STATE_FILENAME
+    if directory.resolve().parent != cwd.resolve() or any(
+        is_link_or_junction(target) for target in (directory, path)
+    ):
+        return None
+    return path
+
+
+def task_run_id(task: dict) -> str | None:
+    legacy_wait = task.get("queueWait")
+    return task.get("run_id") or (legacy_wait.get("runId") if isinstance(legacy_wait, dict) else None)
+
+
+def _register(conn, cwd: str, directory: Path, tasks: dict) -> None:
+    rows = []
+    for task_id, task in tasks.items():
+        run_ids = {item["run_id"] for item in task.get("history", [])
+                   if "status" in item and item.get("run_id")}
+        if run_id := task_run_id(task):
+            run_ids.add(run_id)
+        rows.extend((rid, cwd, str(directory), task_id) for rid in run_ids)
+    conn.executemany(
+        "INSERT INTO workflow_task_locations (run_id, cwd, state_dir, task_id) VALUES (?, ?, ?, ?)", rows
+    )
+
+
+def migrate_locations(conn) -> None:
+    """Upgrade existing indexes or backfill pre-index databases in the schema transaction."""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(workflow_task_locations)")}
+    for statement in WORKFLOW_DDL.split(";"):
+        if statement.strip():
+            conn.execute(statement)
+    if columns:
+        conn.execute("ALTER TABLE workflow_task_locations ADD COLUMN cancelled_at REAL")
+        return
+    for row in conn.execute(
+        "SELECT key, value_json FROM kv_settings WHERE key GLOB ?", (_PREFIX + "*",)
+    ).fetchall():
+        cwd = row["key"][len(_PREFIX):]
+        entries = json.loads(row["value_json"])
+        seen = set()
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("stateDir"):
+                continue
+            directory = Path(entry["stateDir"])
+            if directory in seen:
+                continue
+            seen.add(directory)
+            path = state_path(Path(cwd), directory)
+            if path is not None and path.is_file():
+                state = json.loads(path.read_text(encoding="utf-8-sig"))
+                _register(conn, cwd, directory, state["tasks"])
+        if len(entries) > MAX_ENTRIES:
+            db.write_kv(conn, row["key"], entries[:MAX_ENTRIES])
 
 
 def read(cwd: Path) -> list | None:
@@ -21,42 +87,96 @@ def read(cwd: Path) -> list | None:
     return None if items is None else [item for item in items if isinstance(item, dict)]
 
 
-def add(cwd: Path, entry: dict) -> None:
+def add(cwd: Path, entry: dict, tasks: dict) -> None:
+    project = _project(cwd)
+    key = _PREFIX + project
     with db.transaction() as conn:
-        items = db.read_kv(conn, _key(cwd))
-        remaining = [
-            item for item in items or []
-            if not isinstance(item, dict) or item.get("workflowId") != entry["workflowId"]
-        ]
-        db.write_kv(conn, _key(cwd), [entry, *remaining])
+        items = db.read_kv(conn, key) or []
+        remaining = [item for item in items if isinstance(item, dict) and item.get("workflowId") != entry["workflowId"]]
+        db.write_kv(conn, key, [entry, *remaining][:MAX_ENTRIES])
+        _register(conn, project, Path(entry["stateDir"]), tasks)
 
 
-def entries() -> list[tuple[Path, dict]]:
+def locate(run_id: str) -> tuple[Path, Path, str] | None:
     with db.connect() as conn:
-        return [
-            (Path(row["key"][len(_PREFIX):]), item)
-            for row in conn.execute(
-                "SELECT key, value_json FROM kv_settings WHERE key LIKE ?", (_PREFIX + "%",)
-            )
-            for item in json.loads(row["value_json"])
-            if isinstance(item, dict)
-        ]
+        row = conn.execute(
+            "SELECT cwd, state_dir, task_id FROM workflow_task_locations WHERE run_id=?", (run_id,)
+        ).fetchone()
+    return None if row is None else (Path(row["cwd"]), Path(row["state_dir"]), row["task_id"])
+
+
+def register_retry(previous_run_id: str, run_id: str) -> None:
+    with db.transaction() as conn:
+        conn.execute("""
+            INSERT INTO workflow_task_locations (run_id, cwd, state_dir, task_id)
+            SELECT ?, cwd, state_dir, task_id FROM workflow_task_locations WHERE run_id=?
+        """, (run_id, previous_run_id))
+
+
+def cancelled_before_start(conn, run_id: str) -> bool:
+    row = conn.execute(
+        "SELECT cancelled_at FROM workflow_task_locations WHERE run_id=?", (run_id,)
+    ).fetchone()
+    return row is not None and row["cancelled_at"] is not None
+
+
+def task_cancellation(conn, run_id: str, task_id: str) -> str | None:
+    row = runs_store.get(run_id, conn=conn)
+    if row is not None and row["task_id"] == task_id and row["state"] == "cancelled":
+        return row["error_code"] or CANCELLED_BEFORE_START
+    return CANCELLED_BEFORE_START if cancelled_before_start(conn, run_id) else None
+
+
+def cancel_before_start(conn, run_id: str) -> bool:
+    return conn.execute(
+        """UPDATE workflow_task_locations SET cancelled_at=coalesce(cancelled_at, ?)
+           WHERE run_id=? AND NOT EXISTS (SELECT 1 FROM runs WHERE run_id=?)""",
+        (time.time(), run_id, run_id),
+    ).rowcount == 1
+
+
+def find(cwd: Path, workflow_id: str) -> dict | None:
+    if Path(workflow_id).name != workflow_id:
+        return None
+    directory = Path(cwd).resolve() / workflow_id
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM workflow_task_locations WHERE cwd=? AND state_dir=? LIMIT 1",
+            (_project(cwd), str(directory)),
+        ).fetchone()
+    return {"workflowId": workflow_id, "stateDir": str(directory)} if row else None
 
 
 def projects() -> list[Path]:
     with db.connect() as conn:
         return [
             Path(row["key"][len(_PREFIX):])
-            for row in conn.execute("SELECT key FROM kv_settings WHERE key LIKE ?", (_PREFIX + "%",))
+            for row in conn.execute("SELECT key FROM kv_settings WHERE key GLOB ?", (_PREFIX + "*",))
         ]
 
 
 def prune(cwd: Path, filter_items, *, dry_run: bool) -> tuple[list, list] | None:
+    project = _project(cwd)
+    key = _PREFIX + project
     with db.connect(write=not dry_run) as conn:
-        items = db.read_kv(conn, _key(cwd))
-        if items is None:
+        recent = db.read_kv(conn, key)
+        if recent is None:
             return None
-        keep, dropped = filter_items(items)
+        recent_paths = {item.get("stateDir") for item in recent if isinstance(item, dict)}
+        overflow = [
+            {"stateDir": row["state_dir"], "workflowId": Path(row["state_dir"]).name}
+            for row in conn.execute(
+                "SELECT DISTINCT state_dir FROM workflow_task_locations WHERE cwd=?", (project,)
+            )
+            if row["state_dir"] not in recent_paths
+        ]
+        keep, dropped = filter_items([*recent, *overflow])
         if not dry_run and dropped:
-            db.write_kv(conn, _key(cwd), keep)
+            dropped_paths = {entry.get("stateDir") for entry, _ in dropped}
+            db.write_kv(conn, key, [item for item in recent
+                                    if not isinstance(item, dict) or item.get("stateDir") not in dropped_paths])
+            conn.executemany(
+                "DELETE FROM workflow_task_locations WHERE cwd=? AND state_dir=?",
+                [(project, path) for path in dropped_paths],
+            )
         return keep, dropped

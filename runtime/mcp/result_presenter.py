@@ -9,7 +9,6 @@ from butler_lib import readiness as executor_readiness
 
 from butler_lib import (
     managed_cli,
-    observation,
     parent_chain,
     recovery,
     run_outcome,
@@ -17,11 +16,12 @@ from butler_lib import (
 from butler_lib import runs_store
 from butler_lib.backends import REGISTRY, backend_name
 
-from butler_lib.storage import NATIVE_REPLY_FILENAME, read_native_reply
+from butler_lib.storage import NATIVE_REPLY_FILENAME, read_native_reply_preview
 
 PARTIAL_PREVIEW_CHARS = 2000
 REPLY_PREVIEW_CHARS = 8000
 REPLY_PREVIEW_CHARS_ENV = "GUANJIA_REPLY_PREVIEW_CHARS"
+SILENCE_WORDING_SECONDS = 60
 PARTIAL_REPLY_ACTION = "已有过程文本，核对已有产物，勿整单重派。"
 _PENDING_ACTION = (
     "继续查询同一 runId（guanjia_wait 或 guanjia_result）或等待完成通知；"
@@ -41,7 +41,8 @@ _FAILURE_ACTIONS = {
     "E_ATTACHMENT_DROPPED": ("站点收到文件但始终未展示附件卡（未发送）", "确认文件类型为该站点可接受后重试，或改用 CLI 执行者"),
     "E_BROWSER_TIMEOUT": ("页面加载超时（未发送）", "重试一次；若持续失败，重启专用浏览器再派"),
     "E_BROWSER_SESSION_CLOSED": ("浏览器会话已断开（未发送）", "重启专用浏览器（用管家设置里的浏览器入口）后重试"),
-    "E_SITE_BUSY": ("页面阻挡：站点正在生成", "等待当前生成结束后重试"),
+    "E_SITE_BUSY": ("站点正处理另一轮任务", "稍后重试"),
+    "E_CONVERSATION_BUSY": ("同一会话已有派工正在执行", "等待该轮结束后重试"),
     "E_SESSION_SETUP_TIMEOUT": ("执行者会话建立超时（未开始执行）", "稍后重试；并发大量派工时请降低并发或分批派工"),
     "E_BROWSER_BLOCKED": ("页面阻挡：未登录/弹窗/验证/页面未就绪", "在该浏览器登录对应站点或处理弹窗后重试"),
     "E_ACCEPTANCE_FAILED": ("执行已完成，验收未通过", "核对验收错误与现有产物，修正未通过的检查项"),
@@ -64,23 +65,28 @@ from .mcp_context import McpContext, owner_mismatch as check_owner_mismatch, req
 
 
 def _partial_reply_fields(run_dir: Path) -> dict:
-    path = Path(run_dir) / NATIVE_REPLY_FILENAME
-    stripped = read_native_reply(run_dir).strip()
+    text, read_error = read_native_reply_preview(run_dir)
+    return _preview_fields(Path(run_dir) / NATIVE_REPLY_FILENAME, text, read_error)
+
+
+def _preview_fields(path: Path, text: str, read_error: dict | None) -> dict:
+    out = {"partialReplyReadError": read_error} if read_error is not None else {}
+    stripped = text.strip()
     chars = len(stripped)
     if chars <= 0:
-        return {}
+        return out
     try:
         age = int(max(0.0, time.time() - path.stat().st_mtime))
     except OSError:
         age = None
     preview = stripped[:PARTIAL_PREVIEW_CHARS]
-    out = {
+    out.update({
         "partialReply": True,
         "partialReplyChars": chars,
         "partialReplyPreview": preview + ("…" if chars > PARTIAL_PREVIEW_CHARS else ""),
         "partialReplyTruncated": chars > PARTIAL_PREVIEW_CHARS,
         "partialReplyFile": str(path),
-    }
+    })
     if age is not None:
         out["partialReplyAgeSeconds"] = age
     return out
@@ -113,7 +119,7 @@ def _headline(status: str, summary: dict, chain: dict | None, obs: dict | None =
         if summary.get("error") == recovery.E_CANCEL_UNCONFIRMED:
             return f"已请求停止 {backend}，但派工进程退出前未写回执，无法确认原生任务是否已停止。请继续核对同一 runId。"
         age = (obs or {}).get("nativeTurnAgeSeconds")
-        if isinstance(age, (int, float)) and age > observation.SILENCE_WORDING_SECONDS:
+        if isinstance(age, (int, float)) and age > SILENCE_WORDING_SECONDS:
             text = f"{backend} 已 {age} 秒无原生进展，可能已中断"
             if (obs or {}).get("artifactsPresent"):
                 text += "；已有产物落盘，可直接验收或补跑缺失部分"
@@ -169,7 +175,7 @@ def result_for_run(
     chain = runs_store.result_of(row)
     runner_state = row["state"]
     if chain is None:
-        obs = observation.snapshot(row)
+        obs = runs_store.observation(row)
         cancel_info = ({"requestedAt": row["cancel_requested_at"], "source": "guanjia_stop"}
                        if row["cancel_state"] else None)
         status = runner_state
@@ -177,7 +183,7 @@ def result_for_run(
             status = ("cancel_requested" if time.time() - row["cancel_requested_at"] < recovery.CANCEL_GRACE_SECONDS
                       else "cancel_requested_alive")
         partial = _partial_reply_fields(run_dir)
-        if partial:
+        if partial.get("partialReply"):
             pending_action = PARTIAL_REPLY_ACTION
         elif status == "cancel_requested":
             pending_action = "停止请求已收到；继续查询同一 runId 等执行者回执，不要重派。"
@@ -185,6 +191,8 @@ def result_for_run(
             pending_action = "停止请求已过宽限，但执行进程仍存活或无法探活；插件不会强杀或伪造终态，继续查询同一 runId 并核对进程证据。"
         else:
             pending_action = obs.get("guidance") or _PENDING_ACTION
+        progress = runs_store.decode(row["progress_json"]) or {}
+        position = progress.get("queuePosition") if status == "queued" else None
         out = _with_owner(
             {
                 "runId": run_id,
@@ -195,6 +203,7 @@ def result_for_run(
                 "headline": _pending_headline(status, (row["backend"] or order.get("backend")), obs),
                 "userAction": pending_action,
                 **partial,
+                **({"queuePosition": position} if position is not None else {}),
                 **({"cancelRequest": cancel_info} if cancel_info else {}),
             },
             order,
@@ -252,20 +261,25 @@ def result_for_run(
         if status == "failed":
             out["reason"], _ = _failure_view(out["summary"].get("error"), error)
         out["headline"] = _headline(status, out["summary"], completion)
-        uncertainty = native.get("deliveryUncertainty") or completion.get("deliveryUncertainty")
-        if uncertain and not view["accepted"] and isinstance(uncertainty, dict) and uncertainty.get("matchedPattern"):
-            out["headline"] = (
-                "疑似配额假完成：回复疑似配额/订阅提示而非任务产出，不要当成功验收；"
-                "核对同一轮的完整回复与实际交付结果"
-            )
+        if status in ("failed", "observation_unknown"):
+            runner_log = run_dir / "dispatch-runner.log"
+            if runner_log.is_file():
+                out["runnerLog"] = str(runner_log)
+            attempts = native.get("attempts") or []
+            if attempts:
+                fields = ("backend", "account", "model", "dispatchState", "error_code", "error")
+                out["attempts"] = [{key: attempt[key] for key in fields if key in attempt} for attempt in attempts]
         if status == "failed":
             action = _failure_view(out["summary"].get("error"), error)[1]
             if "日志" in action:
                 action = f"{action}（本任务目录：{run_dir}）"
             out["userAction"] = action
-        partial = _partial_reply_fields(run_dir) if not reply else {}
-        if partial:
-            out.update(partial)
+        if read_error := native.get("partialReplyReadError"):
+            partial = _preview_fields(run_dir / NATIVE_REPLY_FILENAME, reply or "", read_error)
+        else:
+            partial = _partial_reply_fields(run_dir) if not reply else {}
+        out.update(partial)
+        if partial.get("partialReply"):
             out["userAction"] = PARTIAL_REPLY_ACTION + (f" {out['userAction']}" if out.get("userAction") else "")
         bname = backend_name(out["summary"].get("backend"))
         if bname and REGISTRY[bname].reply_only:
@@ -310,7 +324,7 @@ def _resolve_reply_file(run_dir: Path, reply: str) -> str | None:
             raw_text = candidate.read_text(encoding="utf-8-sig")
             if raw_text == reply or redact(raw_text) == reply:
                 return str(candidate)
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             continue
     return None
 
@@ -354,7 +368,7 @@ def slim_result(payload: dict) -> dict:
             out["acceptance"] = {"errors": acceptance["errors"]}
             if acceptance.get("diagnosticsFile"):
                 out["acceptance"]["diagnosticsFile"] = acceptance["diagnosticsFile"]
-        for key in ("reply", "replyFile", "artifacts", "failureContext", "workspace"):
+        for key in ("reply", "replyFile", "artifacts", "failureContext", "workspace", "attempts", "runnerLog", "partialReplyReadError"):
             if payload.get(key):
                 out[key] = payload[key]
         if payload.get("reason"):
@@ -369,10 +383,13 @@ def slim_result(payload: dict) -> dict:
         out["headline"] = payload["headline"]
     if payload.get("userAction"):
         out["userAction"] = payload["userAction"]
+    if "queuePosition" in payload:
+        out["queuePosition"] = payload["queuePosition"]
     if payload.get("deliveryUncertain") is True:
         out["deliveryUncertain"] = True
-    if payload.get("failureContext"):
-        out["failureContext"] = payload["failureContext"]
+    for key in ("failureContext", "attempts", "runnerLog", "partialReplyReadError"):
+        if payload.get(key):
+            out[key] = payload[key]
     if payload.get("partialReply"):
         for key in ("partialReply", "partialReplyPreview", "partialReplyTruncated", "partialReplyFile"):
             if key in payload:

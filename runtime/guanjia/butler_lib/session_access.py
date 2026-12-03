@@ -5,9 +5,6 @@ from __future__ import annotations
 from . import db
 from .runtime_config import host_id
 
-GLOBAL_SCOPE = "global"
-
-
 def read_allowed() -> list[str] | None:
     allowed = db.get_kv("session_access.allowed", None)
     if allowed is None:

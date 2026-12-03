@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import Iterator
 
 from .runtime_config import data_dir
-from .runs_schema import DDL as _RUNS_DDL
+from .runs_schema import DDL as _RUNS_DDL, WORKFLOW_DDL
 
 DB_FILENAME = "guanjia.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _BUSY_TIMEOUT_MS = 10_000
 
 _DDL = """
@@ -120,40 +120,11 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
             time.sleep(0.025)
 
 
-def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-
-
-def _has_table(conn: sqlite3.Connection, table: str) -> bool:
-    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-    return row is not None
-
-
-def _migrate_legacy_pre_reset(conn: sqlite3.Connection) -> None:
-    """Upgrade pre-reset schema 3-7 databases (before SCHEMA_VERSION was reset to 1) in place."""
-    for statement in (_DDL + _RUNS_DDL).split(";"):
-        if statement.strip():
-            conn.execute(statement)
-    conn.execute("DROP TABLE IF EXISTS session_account_policies")
-    conn.execute("DROP TABLE IF EXISTS notifications")
-    if "slot_index" in _table_columns(conn, "active_slots"):
-        conn.execute("ALTER TABLE active_slots DROP COLUMN slot_index")
-    if "ready_at" not in _table_columns(conn, "pending_queue"):
-        conn.execute("ALTER TABLE pending_queue ADD COLUMN ready_at REAL NOT NULL DEFAULT 0.0")
-    state_cols = _table_columns(conn, "account_states")
-    if "failure_times_json" not in state_cols:
-        conn.execute("ALTER TABLE account_states ADD COLUMN failure_times_json TEXT NOT NULL DEFAULT '{}'")
-    for column in ("account_fail_count", "last_account_fail_at", "transient_fail_count", "model_fail_count_json"):
-        if column in state_cols:
-            conn.execute(f"ALTER TABLE account_states DROP COLUMN {column}")
-
-
 def _initialize(conn: sqlite3.Connection) -> None:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version == SCHEMA_VERSION:
         return
-    legacy_pre_reset = 3 <= version <= 7 and not _has_table(conn, "runs")
-    if version not in (0, 1) and not legacy_pre_reset:
+    if version not in (0, 1, 2):
         raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
     _enable_wal(conn)
     try:
@@ -175,11 +146,17 @@ def _initialize(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE runs DROP COLUMN {column}")
             for column in ("prepared_at", "sent_at", "settled_at"):
                 conn.execute(f"ALTER TABLE attempts DROP COLUMN {column}")
-        elif 3 <= version <= 7 and not _has_table(conn, "runs"):
-            _migrate_legacy_pre_reset(conn)
-        elif version != SCHEMA_VERSION:
+        elif version not in (2, SCHEMA_VERSION):
             raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
         if version != SCHEMA_VERSION:
+            if version == 0:
+                for statement in WORKFLOW_DDL.split(";"):
+                    if statement.strip():
+                        conn.execute(statement)
+            else:
+                from .workflow_index import migrate_locations
+
+                migrate_locations(conn)
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),

@@ -6,13 +6,12 @@ import subprocess
 import time
 from pathlib import Path
 
-from .fs_safety import read_json_dict
-
 from . import managed_cli, runs_store
-from .backend_runtime import (DRIVERS_DIR, NODE, NO_WINDOW, driver_result_receipt,
-                              parse_driver_output, redact, same_path, timeout_receipt)
-from .storage import read_native_reply, write_json
+from .backend_runtime import (DRIVERS_DIR, NODE, NO_WINDOW, NativeTurnFiles, driver_result_receipt,
+                              parse_driver_output, redact, same_path, timeout_receipt, verify_project)
+from .storage import read_native_reply_preview, write_json
 from .process_identity import end_process
+from .run_control import popen
 
 _RUN_ID = re.compile(r"w-butler-[a-f0-9]{32}")
 
@@ -26,16 +25,16 @@ _REFUSALS = {
 def attach_partial_receipt(run_dir: Path, receipt: dict) -> dict:
     """取消/本地超时回执补流式文本：这两个分支会丢弃驱动产物，没有 stream
     兜底主控就会误判“外部没干活”。只改回复字段，accepted/dispatchState 原样。"""
-    text = read_native_reply(run_dir)
-    if not text:
-        return receipt
     existing = receipt.get("reply")
     if isinstance(existing, str) and existing.strip():
-        return receipt  # 回执自带回复时以它为准，流式文本不覆盖
-    merged = dict(receipt)
-    merged.update(reply=text, replySource="stream", partialReply=True,
-                  replyComplete=False, streamChars=len(text))
-    return merged
+        return receipt
+    text, read_error = read_native_reply_preview(run_dir)
+    if read_error is not None:
+        receipt = {**receipt, "partialReplyReadError": read_error}
+    if not text:
+        return receipt
+    return {**receipt, "reply": text, "replySource": "stream", "partialReply": True,
+            "replyComplete": False, "streamChars": len(text)}
 
 
 def _previous_context(runs_root: Path, profile: dict, cwd: Path) -> tuple[dict | None, str | None]:
@@ -73,11 +72,11 @@ def _spawn_driver(driver: str, cfg_path: Path, cfg: dict, run_dir: Path, timeout
     """Popen 派工 + 停止请求轮询（离线测试可替换本函数仿真驱动回执）。
     timeout_s=None 完成驱动：不因执行时长杀执行者，进程退出或用户取消才收尾。"""
     write_json(cfg_path, cfg)
+    files = NativeTurnFiles(run_dir)
     started = time.monotonic()
     try:
-        proc = subprocess.Popen([NODE.require(), str(DRIVERS_DIR / driver), str(cfg_path)],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                creationflags=NO_WINDOW, shell=False)
+        proc = popen([NODE.require(), str(DRIVERS_DIR / driver), str(cfg_path)],
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
     except OSError as exc:
         return {"accepted": False, "dispatchState": "not_sent",
                 "error": f"driver spawn failed: {redact(str(exc))}"}
@@ -95,8 +94,8 @@ def _spawn_driver(driver: str, cfg_path: Path, cfg: dict, run_dir: Path, timeout
         if timeout_s is not None and now - started > timeout_s:
             timed_out = True
             break
-        if (run_dir / "cancel-request.json").is_file():
-            observed = read_json_dict(run_dir / "native-turn.json")
+        if files.cancel_requested():
+            observed = files.read_progress()
   # The native turn can finish before the SDK driver drains its final receipt.
             if observed.get("state") != "completed" or not observed.get("nativeSessionId"):
                 cancel_at = now
@@ -116,18 +115,23 @@ def _spawn_driver(driver: str, cfg_path: Path, cfg: dict, run_dir: Path, timeout
             **timeout_receipt(started, timeout_s), "localStopEvidence": local_stop,
             "cancelForwarded": False, "nativeInterruptSupported": False})
     if cancel_at is not None:
-        observed = read_json_dict(run_dir / "native-turn.json")
-        stopped = local_stop in ("process_tree", "process_group", "exited")
+        result = parse_driver_output(out_s)
+        if result is not None and result.get("dispatchState") == "completed":
+            return driver_result_receipt(result, stdout=out_s, stderr=err_s, exit_code=proc.returncode,
+                                         elapsed_ms=elapsed, log_base=cfg_path)
+        observed = files.read_progress()
+        stopped = local_stop in ("process_tree", "process_group")
+        message = ("已按停止请求终止本地驱动进程树；Qoder SDK 未验证协议级 interrupt"
+                   if stopped else "本地驱动已退出，Qoder 原生停止及子进程状态未获确认")
         return attach_partial_receipt(run_dir, {
-            "accepted": False, "dispatchState": "cancelled", "error_code": "E_CANCELLED",
-            "error": "已按停止请求终止驱动进程树；Qoder SDK 未验证协议级 interrupt，"
-                     "停止为进程级（与适配器 stopTurn 同机制），非原生 interrupt",
+            "accepted": False, "dispatchState": "cancelled" if stopped else "unknown",
+            "error_code": "E_CANCELLED" if stopped else "E_NATIVE_CANCEL_UNVERIFIED",
+            "error": message,
             "cancelForwarded": False, "nativeInterruptSupported": False,
-            "localStopEvidence": local_stop, "stopMechanism": "process_tree",
+            "localStopEvidence": local_stop, "stopMechanism": local_stop,
             "native_session_id": observed.get("nativeSessionId"),
             "nativeInit": {"cwd": observed.get("projectPath")},
-            "elapsed_ms": elapsed, **({} if stopped else {
-                "dispatchState": "unknown", "error_code": "E_NATIVE_CANCEL_UNVERIFIED"})})
+            "elapsed_ms": elapsed})
     return driver_result_receipt(parse_driver_output(out_s), stdout=out_s, stderr=err_s,
                                  exit_code=proc.returncode, elapsed_ms=elapsed, log_base=cfg_path)
 
@@ -135,6 +139,7 @@ def _spawn_driver(driver: str, cfg_path: Path, cfg: dict, run_dir: Path, timeout
 def run(driver: str, config_name: str, cfg: dict, native_profile: Path,
         prompt: str, cwd: Path, run_dir: Path, profile: dict, timeout_s: int | None) -> dict:
     """Create or resume the actual native session in this managed workspace."""
+    files = NativeTurnFiles(run_dir)
     runs_root = run_dir.parent
     resume = profile.get("nativeSessionId")
     fingerprint = "qoder-profile:" + native_profile.name
@@ -158,18 +163,17 @@ def run(driver: str, config_name: str, cfg: dict, native_profile: Path,
         if not any((store / "projects").glob(f"*/{resume}.jsonl")):
             return {"accepted": False, "dispatchState": "not_sent",
                     "error_code": "E_NATIVE_SESSION_NOT_FOUND"}
-    if (run_dir / "cancel-request.json").is_file():
+    if files.cancel_requested():
         return {"accepted": False, "dispatchState": "cancelled",
                 "error_code": "E_CANCELLED_BEFORE_SEND",
                 "error": "停止请求先于发送到达，本轮未发送", "cancelForwarded": False,
                 "nativeInterruptSupported": False,
                 "managedCredentialFingerprint": fingerprint}
     cfg = {**cfg, "prompt": prompt, "nativeSessionId": resume, "nativeConfigDir": str(store),
-           "nativeProgressPath": str(run_dir / "native-turn.json")}
+           "nativeProgressPath": str(files.progress_path)}
     project = str(Path(cwd).resolve())
-    write_json(run_dir / "native-turn.json",
-               {"state": "running", "nativeSessionId": None, "cancelForwarded": False,
-                "projectPath": project, "resumeMode": meta["mode"], "updatedAt": time.time()})
+    files.write_progress(state="running", nativeSessionId=None, cancelForwarded=False,
+                         projectPath=project, resumeMode=meta["mode"])
     result = _spawn_driver(driver, run_dir / config_name, cfg, run_dir, timeout_s)
     accepted = result.get("accepted") is True
     result["managedResume"] = meta
@@ -181,22 +185,17 @@ def run(driver: str, config_name: str, cfg: dict, native_profile: Path,
     observed = result.get("nativeInit") or {}
     native = result.get("native_session_id")
     path = observed.get("cwd")
-    project_ok = isinstance(path, str) and Path(path).resolve() == Path(cwd).resolve()
-    if accepted and (not native or (resume and native != resume) or not project_ok):
+    project_ok = verify_project(result, cwd, path)
+    if accepted and (not native or (resume and native != resume)):
         accepted = False
         result.update(accepted=False, dispatchState="unknown", error_code="E_NATIVE_IDENTITY_UNVERIFIED")
-    result["projectVerified"] = project_ok
-    result["verification"] = {"project": "match" if project_ok else
-                              ("unverified" if not path else "mismatch")}
     if project_ok:
         result["projectPath"] = project
         result["cwdSource"] = "native_init"
     result["nativeConfigDir"] = str(store)
-    write_json(run_dir / "native-turn.json",
-               {"state": ("completed" if accepted
-                          else result.get("dispatchState") or result.get("error_code") or "unknown"),
-                "nativeSessionId": result.get("native_session_id"),
-                "cancelForwarded": bool(result.get("cancelForwarded")),
-                "localStopEvidence": result.get("localStopEvidence"),
-                "projectPath": project, "resumeMode": meta["mode"], "updatedAt": time.time()})
+    files.write_progress(state="completed" if accepted else result.get("dispatchState") or "unknown",
+                         nativeSessionId=result.get("native_session_id"),
+                         cancelForwarded=bool(result.get("cancelForwarded")),
+                         localStopEvidence=result.get("localStopEvidence"),
+                         projectPath=project, resumeMode=meta["mode"])
     return result

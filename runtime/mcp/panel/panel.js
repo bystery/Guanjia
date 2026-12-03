@@ -1,5 +1,5 @@
     const $ = selector => document.querySelector(selector);
-    const names = Object.create(null);
+    const executors = new Map();
     const backend = $("#backend");
     const model = $("#model");
     const status = $("#status");
@@ -41,9 +41,10 @@
     const localKey = isLocal ? window.__GUANJIA_PANEL_KEY__ : "";
     const pending = new Map();
     let nextId = 0, generation = 0;
-    let rows = [], settings = {}, currentPolicy = null;
+    let rows = [], currentPolicy = null;
     let chosenModels = [], modelOptions = new Map();
-    let pendingSave = null, saveTimer = null, saveChain = Promise.resolve();
+    const pendingSaves = new Map();
+    let saveTimer, saveTimerBackend, saveChain = Promise.resolve();
     let accountRows = [], loginJob = null, initialized = false, curFilter = "all";
     let accountBusy = false, rowFocus = null, accountEditorFocus = null;
     const refreshing = new Set();
@@ -54,7 +55,7 @@
     let queueScaffolds = {};             // {backend: {maxAccountInFlight}}
     let queueAccounts = new Map();       // `${backend}/${account}` -> 账号行
     let queueConfigSeq = 0, queueWriteBusy = false;
-    let readinessRows = [], executorRows = [], accessState = {allowed: null};
+    let readinessRows = [], accessState = {allowed: null};
     const STATUS_LABEL = {active: "正常", exhausted: "用完", cooling: "限流", invalid: "需登录", disabled: "停用", unverified: "待核实"};
 
     function esc(value) {
@@ -133,51 +134,60 @@
       el.classList.toggle("error", kind === "error");
     }
     function scheduleAutoSave() {
-      pendingSave = captureSaveSnapshot();
+      const snapshot = captureSaveSnapshot();
+      pendingSaves.set(snapshot.backend, snapshot);
       clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => void flushModelSave(), 280);
+      saveTimerBackend = snapshot.backend;
+      saveTimer = setTimeout(() => void flushModelSave(snapshot.backend), 280);
       markSaveState("pending");
     }
-    function flushModelSave() {
-      clearTimeout(saveTimer); saveTimer = null;
+    function flushModelSave(product = backend.value) {
+      if (product === saveTimerBackend) {
+        clearTimeout(saveTimer);
+        saveTimer = saveTimerBackend = null;
+      }
       saveChain = saveChain.then(async () => {
-        const snapshot = pendingSave;
-        if (!snapshot || !snapshot.backend) return;
-        pendingSave = null;
-        markSaveState("saving");
+        const snapshot = pendingSaves.get(product);
+        if (!snapshot) return;
+        if (product === backend.value) markSaveState("saving");
         try {
           const result = await call("settings", "guanjia_executor_settings", {
-            backend: snapshot.backend,
+            backend: product,
             ...(snapshot.allowedModels.length ? { rankedModels: true, allowedModels: snapshot.allowedModels, modelOptions: snapshot.modelOptions } : {}),
-            ...(snapshot.access ? { access: snapshot.access } : {}) });
-          if (snapshot.backend === backend.value) {
-            settings = result.settings || settings;
+            ...(snapshot.access ? { access: snapshot.access } : {}),
+          });
+          if (pendingSaves.get(product) === snapshot) pendingSaves.delete(product);
+          if (product === backend.value) {
             currentPolicy = result;
             renderModelOrder();
-            markSaveState("saved");
+            markSaveState(pendingSaves.has(product) ? "pending" : "saved");
           }
         } catch (error) {
-          if (!pendingSave) pendingSave = snapshot;
-          markSaveState("error", error.message);
+          if (product === backend.value) markSaveState("error", error.message);
           showToast((error.message || "自动保存失败") + "，更改已保留", "error");
         }
       });
       return saveChain;
     }
 
-    const catalogCapabilities = new Map();
+    function adoptExecutors(entries) {
+      for (const entry of entries) executors.set(entry.id, entry);
+    }
+    function executorLabel(id) { return executors.get(id)?.label || id; }
+
     const effortLabels = { disabled: "关闭", enabled: "开启", minimal: "最小", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最大" };
 
     async function show(result) {
       if (initialized) return;
       if (!Array.isArray(result?.backends)) throw new Error("未收到管家配置。" + reopenHint);
       initialized = true;
-      for (const row of result.executors || []) names[row.id] = row.label || row.id;
-      host.textContent = names[result.host] || result.host || "本机";
+      adoptExecutors(result.executors || []);
+      accessState.allowed = Array.isArray(result.sessionAllowed) ? result.sessionAllowed : null;
+      host.textContent = executorLabel(result.host) || "本机";
       host.title = "当前宿主";
       if (!isLocal) embeddedKey = result.panelKey || "";
       backend.replaceChildren();
-      for (const value of result.backends) backend.add(new Option(names[value] || value, value));
+      for (const value of result.backends) backend.add(new Option(executorLabel(value), value));
       if (isLocal || embeddedKey) {
         try { loginJob = (await call("login", "", { operation: "active" })).job; }
         catch (error) { status.textContent = error.message; }
@@ -185,7 +195,6 @@
       backend.disabled = false;
       backend.value = loginJob?.backend || (result.backends.includes(result.host) ? result.host : "")
         || result.executors?.find(row => row.installed)?.id || result.backends[0] || "";
-      showExecutors(result);
       for (const entry of result.readiness || []) if (entry.state === "ready") probed.add(entry.id);
       renderReadiness(result.readiness || []);
       setPage("accounts");
@@ -194,19 +203,11 @@
       paintQueue();
       if (loginJob) {
         loginControls.hidden = false;
-        loginTitle.textContent = names[loginJob.backend] || loginJob.backend;
+        loginTitle.textContent = executorLabel(loginJob.backend);
         loginDialog.showModal();
         await showLogin(loginJob);
       }
       if (backend.value && !currentPolicy) await loadModels();
-    }
-    function showExecutors(result) {
-      for (const product of result.executors || []) {
-        names[product.id] = product.label || product.id;
-        catalogCapabilities.set(product.id, product.catalogCapabilities || {});
-      }
-      executorRows = result.executors || [];
-      accessState = { allowed: Array.isArray(result.sessionAllowed) ? result.sessionAllowed : null };
     }
     function renderReadiness(entries) { if (Array.isArray(entries)) readinessRows = entries; renderSidebar(); }
     function diagnosticText(row) {
@@ -219,69 +220,27 @@
       const message = row?.httpStatus ? `HTTP ${row.httpStatus}` : reasons[row?.reason];
       return [message, row?.exitCode ? `退出码 ${row.exitCode}` : "", typeof row?.proxy === "boolean" ? (row.proxy ? "已用代理" : "未用代理") : ""].filter(Boolean).join(" · ");
     }
-    function pickAntigravityCell(rows) {
-      if (!rows?.length) return null;
-      const usable = rows.filter(row => row.notApplicable !== true);
-      const numeric = usable.filter(row => row.remainingPercent != null && Number.isFinite(Number(row.remainingPercent)));
-      if (numeric.length) return numeric.reduce((l, r) => Number(l.remainingPercent) <= Number(r.remainingPercent) ? l : r);
-      return usable.length ? null : { notApplicable: true };
+    function quotaCellText(cell) {
+      if (cell?.notApplicable === true) return "不适用";
+      const percent = cell?.remainingPercent;
+      return typeof percent === "number" && Number.isFinite(percent) ? percent + "%" : "未返回";
     }
-    function antigravityCellText(cell) { return !cell ? "未返回" : cell.notApplicable === true ? "不适用" : `${Number(cell.remainingPercent)}%`; }
-    function antigravityCellReset(cell) { return cell && cell.notApplicable !== true && cell.nextResetAt ? ` · 重置 ${new Date(cell.nextResetAt).toLocaleString()}` : ""; }
-    function antigravityGroupSegments(limits) {
+    function groupedQuota(limits) {
       const groups = new Map();
+      const ungrouped = [];
       for (const limit of limits) {
-        if (!limit.group) continue;
-        const name = limit.label || limit.group;
-        const group = groups.get(name) || { name, cells: {} };
-        groups.set(name, group);
-        if (limit.period === "5h" || limit.period === "weekly") (group.cells[limit.period] ||= []).push(limit);
-      }
-      return [...groups.values()].map(group => ({ name: group.name, fiveHour: pickAntigravityCell(group.cells["5h"]), weekly: pickAntigravityCell(group.cells.weekly) }));
-    }
-    function antigravityFamilyText(limits) {
-      const groups = new Map();
-      for (const limit of limits) {
-        const family = /claude|gpt/i.test(limit.label) ? "Claude/GPT" : "Gemini";
-        const group = groups.get(family) || { legacy: null, fiveHour: null, weekly: null };
-        if (limit.period === "5h" || limit.period === "weekly") group[limit.period === "5h" ? "fiveHour" : "weekly"] = limit;
-        else { const value = Number(limit.remainingPercent); if (Number.isFinite(value)) group.legacy = Math.min(group.legacy ?? 100, value); }
-        groups.set(family, group);
-      }
-      return [...groups].map(([name, group]) => group.fiveHour || group.weekly
-        ? `${name} · 5 小时 ${antigravityCellText(group.fiveHour)} · 本周 ${antigravityCellText(group.weekly)}`
-        : group.legacy == null ? "" : `${name} ${group.legacy}%`).filter(Boolean).join(" · ");
-    }
-    function quotaText(quota) {
-      const messages = { identity_unknown: "账号身份未核实", authenticated: "登录已核实，余额未知", unsupported: "此配置未接入余额查询", no_plan: "无 Coding Plan 套餐", authentication_required: "登录已失效", validation_required: "需验证账号", banned: "账号已被封禁", unknown: "余额未知" };
-      if (!quota) return "余额尚未查询";
-      const stamp = quota.observedAt || quota.checkedAt;
-      const time = stamp ? ` · ${new Date(stamp).toLocaleString()}` : "";
-      if (quota.status !== "observed") return [messages[quota.status] || messages.unknown, diagnosticText(quota)].filter(Boolean).join(" · ") + time;
-      if (quota.plans?.length || quota.planBuckets?.length) {
-        return [...(quota.plans || []).map(plan => plan.kind === "daily_card" ? "每日卡" : plan.name),
-          ...(quota.planBuckets || []).filter(bucket => bucket.remaining != null).map(bucket => `${bucket.remaining.toLocaleString()} ${bucket.unit}`)].join(" · ") + time;
-      }
-      if (quota.limits?.length) {
-        if (executorRows.find(row => row.id === backend.value)?.quotaLayout === "grouped") {
-          const grouped = antigravityGroupSegments(quota.limits);
-          if (grouped.length) {
-            const loose = antigravityFamilyText(quota.limits.filter(limit => !limit.group));
-            return [...grouped.map(group => `${group.name} · 5 小时 ${antigravityCellText(group.fiveHour)}${antigravityCellReset(group.fiveHour)} · 本周 ${antigravityCellText(group.weekly)}${antigravityCellReset(group.weekly)}`), loose].filter(Boolean).join(" · ") + time;
-          }
-          return quota.limits.map(limit => {
-            const period = limit.period === "5h" ? "5 小时" : limit.period === "weekly" ? "本周" : "";
-            const value = limit.notApplicable === true ? "不适用" : Number.isFinite(Number(limit.remainingPercent)) ? `${Number(limit.remainingPercent)}%` : "未返回";
-            const reset = limit.nextResetAt ? ` · 重置 ${new Date(limit.nextResetAt).toLocaleString()}` : "";
-            return `${limit.label}${period ? " · " + period : ""} ${value}${reset}`;
-          }).join(" · ") + time;
+        if (!limit.group || !["5h", "weekly"].includes(limit.period)) {
+          ungrouped.push(limit);
+          continue;
         }
-        return quota.limits.map(limit => `${limit.label} ${limit.remainingPercent}%`).join(" · ") + time;
+        if (!groups.has(limit.group)) groups.set(limit.group, { label: limit.label || limit.group, cells: new Map() });
+        groups.get(limit.group).cells.set(limit.period, limit);
       }
-      if (quota.creditBuckets?.length) return quota.creditBuckets.map(bucket => `${bucket.label} ${bucket.remainingCredits} 积分`).join(" · ") + time;
-      const amount = quota.remainingCredits != null ? `${quota.remainingCredits} 积分` : quota.remainingQuota != null ? `${quota.remainingQuota} 剩余额度` : "余额未知";
-      const exhausted = quota.exhausted === true ? " · 上游标记额度耗尽" : quota.remainingQuota === 0 && quota.exhausted === false ? " · 上游未标记额度耗尽" : "";
-      return amount + exhausted + time + (quota.nextResetAt ? ` · 重置 ${new Date(quota.nextResetAt).toLocaleString()}` : "");
+      return [
+        ...[...groups.values()].map(({ label, cells }) =>
+          label + " · 5 小时 " + quotaCellText(cells.get("5h")) + " · 本周 " + quotaCellText(cells.get("weekly"))),
+        ...ungrouped.map(limit => limit.label + " " + quotaCellText(limit)),
+      ].join(" · ");
     }
     function chosenAccount() { return accountRows.find(account => account.account === quotaAccount.value); }
     function showAccountEditor() {
@@ -375,13 +334,14 @@
           button.dataset.action = action; button.dataset.index = index; button.disabled = disabled;
           line.append(button);
         }
-        if (id === inlineModelId) line.append(buildInlineEditor(id, row));
+        if (id === inlineModelId && row && row.selectable !== false) line.append(buildInlineEditor(id, row));
         modelOrder.append(line);
       });
     }
-    function showModelSettings(preferences = settings) {
-      if (pendingSave && pendingSave.backend === backend.value) return;
-      const modes = currentPolicy?.permissionOptions || [];
+    function showModelSettings() {
+      const draft = pendingSaves.get(backend.value);
+      const preferences = draft || currentPolicy?.settings || {};
+      const modes = executors.get(backend.value)?.permissionOptions || [];
       executorAccess.closest(".settings-row").hidden = !modes.length;
       executorAccess.replaceChildren(...modes.map(mode => new Option(mode.label, mode.id)));
       executorAccess.value = preferences.access || "full";
@@ -390,6 +350,8 @@
       const initial = first && (!Array.isArray(allowed) || allowed.includes(first)) ? [first] : [];
       chosenModels = [...new Set([...initial, ...(allowed || [])])];
       modelOptions = new Map(Object.entries(preferences.modelOptions || {}));
+      if (draft) markSaveState("pending");
+      else $("#save-state").hidden = true;
       renderModelOrder();
     }
 
@@ -419,7 +381,7 @@
       globals.hidden = queueMax == null;
       if (queueMax != null) writeStepper("global-max", queueMax);
       const scaffold = queueScaffolds[backend.value] || {};
-      const isBrowserExecutor = executorRows.find(row => row.id === backend.value)?.replyOnlyExecutor === true;
+      const isBrowserExecutor = executors.get(backend.value)?.replyOnlyExecutor === true;
       const wrap = $("#scaffold-max-wrap");
       wrap.hidden = queueMax == null || isBrowserExecutor;
       if (document.activeElement !== $("#scaffold-max .step-input")) {
@@ -482,23 +444,30 @@
       return ["observed", "previously_used", "browser_confirmed"].includes(account.loginStatus) ? "active" : "unverified";
     }
     function accountName(account) { return account.account === "default" && account.nickname === "default" ? "本机登录" : account.nickname || account.account; }
-    function compactQuota(quota) {
-      if (executorRows.find(row => row.id === backend.value)?.replyOnlyExecutor) return "网页额度暂无可靠数据";
-      if (quota?.status === "validation_required") return "需验证账号";
-      if (quota?.status === "banned") return "账号已被封禁";
-      if (!quota || quota.status !== "observed") return quota?.status === "authentication_required" ? "需登录" : "额度未查询";
-      if (quota.remainingCredits != null) return `${quota.remainingCredits} 积分`;
-      if (quota.remainingQuota != null) return `${quota.remainingQuota} 额度`;
-      if (quota.planBuckets?.length) return quota.planBuckets.filter(x => x.remaining != null).slice(0, 2).map(x => `${x.label || "Coding Plan"} ${x.remaining} ${x.unit || ""}`).join(" · ") || "额度未知";
-      if (quota.creditBuckets?.length) return quota.creditBuckets.slice(0, 2).map(x => `${x.label} ${x.remainingCredits} 积分`).join(" · ");
+    function compactQuota(quota, product = backend.value) {
+      const form = executors.get(product);
+      if (form?.replyOnlyExecutor) return "网页额度暂无可靠数据";
+      if (!quota) return "额度未查询";
+      if (quota.status !== "observed") {
+        const messages = {
+          authentication_required: "需登录", validation_required: "需验证账号",
+          banned: "账号已被封禁", no_plan: "无 Coding Plan 套餐",
+        };
+        return [messages[quota.status] || "额度未知", diagnosticText(quota)].filter(Boolean).join(" · ");
+      }
+      if (quota.remainingCredits != null) return quota.remainingCredits + " 积分";
+      if (quota.remainingQuota != null) return quota.remainingQuota + " 额度";
+      if (quota.planBuckets?.length) {
+        return quota.planBuckets.filter(bucket => bucket.remaining != null)
+          .map(bucket => [bucket.label, bucket.remaining, bucket.unit].filter(value => value != null && value !== "").join(" "))
+          .join(" · ") || "额度未知";
+      }
+      if (quota.creditBuckets?.length) {
+        return quota.creditBuckets.map(bucket => bucket.label + " " + bucket.remainingCredits + " 积分").join(" · ");
+      }
       if (quota.limits?.length) {
-        if (executorRows.find(row => row.id === backend.value)?.quotaLayout === "grouped") {
-          const grouped = antigravityGroupSegments(quota.limits);
-          if (grouped.length) return [...grouped.map(group => `${group.name} · 5 小时 ${antigravityCellText(group.fiveHour)} · 本周 ${antigravityCellText(group.weekly)}`), antigravityFamilyText(quota.limits.filter(x => !x.group))].filter(Boolean).join(" · ") || "额度未知";
-        }
-        const filtered = quota.limits.filter(x => !/^chat_\d+$/i.test(x.label));
-        if (!filtered.length) return "额度未匹配当前模型";
-        return filtered.slice(0, 2).map(x => `${x.label} ${x.remainingPercent}%`).join(" · ");
+        if (form?.quotaLayout === "grouped") return groupedQuota(quota.limits);
+        return quota.limits.map(limit => limit.label + " " + quotaCellText(limit)).join(" · ");
       }
       return "额度未知";
     }
@@ -599,11 +568,9 @@
       editAccount({ enabled: event.target.checked });
     });
     function showSettings(result, { preserveModelDraft = false } = {}) {
-      settings = result.settings || {};
+      if (result.backend !== backend.value) return;
       currentPolicy = result;
-      const browser = result.replyOnlyExecutor === true;
-      $("#native-panel").hidden = browser;
-      if (!preserveModelDraft) showModelSettings();
+      if (!preserveModelDraft && !executors.get(result.backend)?.replyOnlyExecutor) showModelSettings();
       const priorAccount = quotaAccount.value;
       quotaAccount.replaceChildren();
       accountRows = result.accounts || [];
@@ -614,75 +581,72 @@
       renderAccounts();
       paintQueue();
       if (!accountDialog.open) showAccountEditor();
-      connectAccount.hidden = !(isLocal || embeddedKey) || (!result.browserLogin && !loginJob);
       connectAccount.disabled = false;
-      loginControls.hidden = !result.browserLogin && !loginJob;
       showLoginControls(loginJob);
-      addAccount.textContent = "生成授权链接";
     }
     async function loadModels(force = false, preserveDrafts = false) {
-      await flushModelSave();
       const product = backend.value;
-      if (executorRows.find(row => row.id === product)?.replyOnlyExecutor) {
-        const request = ++generation;
-        rows = []; chosenModels = []; modelPolicy.hidden = true;
-        try {
-          const policy = await call("settings", "guanjia_executor_settings", { backend: product });
-          if (request === generation && backend.value === product) showSettings(policy);
-        } catch (error) { if (request === generation && backend.value === product) status.textContent = error.message; }
+      const requestId = ++generation;
+      const current = () => requestId === generation && product === backend.value;
+      await flushModelSave(product);
+      if (!current()) return;
+      const form = executors.get(product);
+      if (!form) { status.textContent = ""; return; }
+      const keepDrafts = preserveDrafts && currentPolicy?.backend === product;
+      connectAccount.disabled = true;
+      status.textContent = "";
+      modelStatus.textContent = "";
+      if (!keepDrafts) {
+        currentPolicy = null;
+        rows = [];
+        chosenModels = [];
+        modelOptions = new Map();
+        inlineModelId = null;
+        modelPolicy.hidden = true;
+        renderModelOrder();
+      }
+      const policyRequest = call("settings", "guanjia_executor_settings", { backend: product }).then(policy => {
+        if (!current()) return;
+        showSettings(policy, { preserveModelDraft: keepDrafts });
+        modelPolicy.hidden = form.replyOnlyExecutor;
+      }, error => {
+        if (current()) status.textContent = error.message;
+      });
+      if (form.replyOnlyExecutor) {
+        await policyRequest;
         return;
       }
-      const keepDrafts = preserveDrafts && Boolean(currentPolicy);
-      const previousRows = keepDrafts ? rows : [];
-      const thisLoad = ++generation;
-      connectAccount.disabled = true;
-      if (!keepDrafts) {
-        model.replaceChildren(new Option("添加模型", ""));
-        rows = []; settings = {}; currentPolicy = null;
-        $("#native-panel").hidden = true;
-        chosenModels = []; modelOptions = new Map(); modelPolicy.hidden = true;
-      }
-      modelStatus.textContent = "";
-      model.disabled = true;
-      if (!backend.value) { status.textContent = ""; connectAccount.disabled = false; return; }
-      status.textContent = "";
+      const capabilities = form.catalogCapabilities;
+      const readModels = args => call("models", "guanjia_models", { backend: product, ...args });
       try {
-        const policyRequest = call("settings", "guanjia_executor_settings", { backend: product }).then(policy => {
-          if (thisLoad === generation) { showSettings(policy, { preserveModelDraft: keepDrafts }); modelPolicy.hidden = false; status.textContent = ""; }
-          return policy;
-        }, error => { if (thisLoad === generation && !currentPolicy) status.textContent = error.message; return null; });
-        const capabilities = catalogCapabilities.get(product) || {};
-        const cacheOnly = !force && capabilities.cacheFirst;
-        const readModels = args => call("models", "guanjia_models", { backend: product, ...args }).catch(error => { if (thisLoad === generation) modelStatus.textContent = error.message; return null; });
-        let snapshot = await readModels({ refresh: force, ...(cacheOnly ? { cacheOnly: true } : {}) });
+        let snapshot = await readModels({ refresh: force, cacheOnly: !force && capabilities.cacheFirst === true });
         await policyRequest;
-        if (thisLoad !== generation) return;
-        if (snapshot?.needsProbe) {
-          rows = snapshot.models || [];
-          if (currentPolicy) renderModelOrder();
-          modelStatus.textContent = "";
+        if (!current()) return;
+        if (snapshot.needsProbe) {
+          rows = snapshot.models;
+          renderModelOrder();
           snapshot = await readModels({});
-          if (thisLoad !== generation) return;
+          if (!current()) return;
         }
-        rows = Array.isArray(snapshot?.models) ? snapshot.models : previousRows;
-        const visibleCapabilities = currentPolicy?.catalogCapabilities || capabilities;
-        if (currentPolicy) {
-          showSettings(currentPolicy, { preserveModelDraft: true });
-          if (!keepDrafts) showModelSettings(); else renderModelOrder();
-          if (visibleCapabilities.entitlements && snapshot && !snapshot.refreshFailed) {
-            chosenModels = chosenModels.filter(id => rows.some(row => row.id === id));
-            renderModelOrder();
-          }
-        }
-        if (!snapshot) return;
+        rows = snapshot.models;
+        renderModelOrder();
         const selectableCount = rows.filter(row => row.selectable !== false).length;
-        const diagnostic = [...new Set((snapshot.diagnostics || []).filter(row => row.status !== "no_plan").map(diagnosticText).filter(Boolean))].join(" / ");
-        const unavailable = visibleCapabilities.entitlements && !selectableCount ? (rows.length ? "账号权益已读取，当前 CLI 无可派工模型" : "当前账号没有可派工的模型") : "";
-        modelStatus.textContent = snapshot.refreshFailed ? "模型目录刷新失败" : unavailable || diagnostic || "";
-      } catch (error) { if (thisLoad === generation) modelStatus.textContent = error.message; }
-      finally { if (thisLoad === generation) modelPolicy.hidden = !currentPolicy; }
+        const diagnostic = [...new Set((snapshot.diagnostics || [])
+          .filter(row => row.status !== "no_plan").map(diagnosticText).filter(Boolean))].join(" / ");
+        const unavailable = capabilities.entitlements && !selectableCount
+          ? (rows.length ? "账号权益已读取，当前 CLI 无可派工模型" : "当前账号没有可派工的模型") : "";
+        modelStatus.textContent = snapshot.refreshFailed ? "模型目录刷新失败" : unavailable || diagnostic;
+      } catch (error) {
+        if (current()) modelStatus.textContent = error.message;
+      }
     }
-    backend.addEventListener("change", async () => { await flushModelSave(); curFilter = "all"; renderReadiness(); await loadModels(); paintQueue(); });
+    backend.addEventListener("change", async () => {
+      if (currentPolicy?.backend) await flushModelSave(currentPolicy.backend);
+      curFilter = "all";
+      renderReadiness();
+      await loadModels();
+      paintQueue();
+    });
     model.addEventListener("change", () => {
       if (!model.value || chosenModels.includes(model.value)) return;
       chosenModels.push(model.value); scheduleAutoSave(); renderModelOrder();
@@ -714,7 +678,7 @@
     executorAccess.addEventListener("change", scheduleAutoSave);
     connectAccount.addEventListener("click", () => {
       const product = loginJob?.backend || backend.value;
-      loginTitle.textContent = names[product] || "新增账号";
+      loginTitle.textContent = executorLabel(product) || "新增账号";
       if (!loginJob) { loginStatus.textContent = ""; loginNickname.value = ""; showLoginControls(null); }
       openDialog(loginDialog);
     });
@@ -746,13 +710,17 @@
       loginLinkActions.hidden = !link;
       loginLinkText.hidden = !link;
       loginNickname.closest(".field").hidden = Boolean(job);
-      const providers = currentPolicy?.loginProviders || [];
+      const canConnect = Boolean(isLocal || embeddedKey);
+      const form = executors.get(job?.backend || backend.value);
+      const providers = form?.loginProviders || [];
+      connectAccount.hidden = !canConnect || (!form?.browserLogin && !job);
+      loginControls.hidden = !form?.browserLogin && !job;
       const previousProvider = loginProvider.value;
       loginProvider.replaceChildren(...providers.map(provider => new Option(provider.label, provider.id)));
       if (providers.some(provider => provider.id === previousProvider)) loginProvider.value = previousProvider;
       $("#login-provider-wrap").hidden = Boolean(job) || providers.length < 2;
       addAccount.hidden = Boolean(job);
-      addAccount.disabled = Boolean(job) || !currentPolicy?.browserLogin;
+      addAccount.disabled = Boolean(job) || !canConnect || !form?.browserLogin;
       checkLogin.hidden = !job || job.state === "save_failed";
       retryLoginSave.hidden = job?.state !== "save_failed";
       cancelLogin.hidden = !pending;
@@ -869,7 +837,7 @@
         const shown = accountRows.find(item => item.account === account.account);
         if (observed && shown) { shown.quota = observed.quota; shown.loginStatus = observed.loginStatus; }
         const connected = Boolean(observed) && (["observed", "previously_used", "browser_confirmed"].includes(observed.loginStatus) || observed.authenticated === true);
-        const text = connected ? compactQuota(observed.quota) : observed?.loginStatus === "authentication_required" ? "登录已失效" : "登录状态未核实";
+        const text = connected ? compactQuota(observed.quota, product) : observed?.loginStatus === "authentication_required" ? "登录已失效" : "登录状态未核实";
         showToast(text, connected ? "success" : "error");
       } catch (error) { showToast(error.message, "error"); }
       finally { accountBusy = backend.disabled = false; renderAccounts(); }
@@ -943,14 +911,14 @@
       if (!webCards) return;
       selectedBackend = backend.value || selectedBackend;
       const groups = { web: [], cli: [] };
-      for (const row of executorRows) {
+      for (const row of executors.values()) {
         const id = row.id, web = Boolean(row.replyOnlyExecutor);
         const ready = probed.has(id) && readinessRows.some(r => r.id === id && r.state === "ready");
         const allowed = accessState.allowed == null || accessState.allowed.includes(id);
-        groups[web ? "web" : "cli"].push(`<div class="exec ${id === backend.value ? "active" : ""}" data-id="${esc(id)}"><button class="exec-main" data-action="view" data-id="${esc(id)}"><span>${esc(names[id] || id)}</span><i class="dot ${ready ? "ready" : ""}"></i></button><button type="button" class="folder-btn" data-action="folder" data-id="${esc(id)}" aria-label="${esc(names[id] || id)} 安装目录" title="安装目录"><svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3z"/></svg></button><input type="checkbox" class="allow-check" data-id="${esc(id)}" aria-label="${esc(names[id] || id)} 全局启用" ${allowed ? "checked" : ""}></div>`);
+        groups[web ? "web" : "cli"].push(`<div class="exec ${id === backend.value ? "active" : ""}" data-id="${esc(id)}"><button class="exec-main" data-action="view" data-id="${esc(id)}"><span>${esc(executorLabel(id))}</span><i class="dot ${ready ? "ready" : ""}"></i></button><button type="button" class="folder-btn" data-action="folder" data-id="${esc(id)}" aria-label="${esc(executorLabel(id))} 安装目录" title="安装目录"><svg viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3z"/></svg></button><input type="checkbox" class="allow-check" data-id="${esc(id)}" aria-label="${esc(executorLabel(id))} 全局启用" ${allowed ? "checked" : ""}></div>`);
       }
       function paintRows(parent, html) {
-        const expected = parent === webCards ? executorRows.filter(x => x.replyOnlyExecutor) : executorRows.filter(x => !x.replyOnlyExecutor);
+        const expected = [...executors.values()].filter(row => row.replyOnlyExecutor === (parent === webCards));
         const actual = [...parent.querySelectorAll(":scope > .exec")];
         if (actual.length !== expected.length || actual.some((node, i) => node.dataset.id !== expected[i].id)) { parent.innerHTML = html; return; }
         expected.forEach((row, i) => {
@@ -963,9 +931,9 @@
         });
       }
       paintRows(webCards, groups.web.join("")); paintRows(cliCards, groups.cli.join(""));
-      $("#selected-name").textContent = names[backend.value] || backend.value || "选择执行者";
+      $("#selected-name").textContent = executorLabel(backend.value) || "选择执行者";
       const current = readinessRows.find(r => r.id === backend.value);
-      const web = Boolean(executorRows.find(r => r.id === backend.value)?.replyOnlyExecutor);
+      const web = Boolean(executors.get(backend.value)?.replyOnlyExecutor);
       const webConnected = web && ["connected_unverified", "send_receive_ready"].includes(current?.tier);
       const statusDot = $("#connection-status");
       const ready = probed.has(backend.value) && current?.state === "ready";
@@ -998,18 +966,10 @@
         const probeResult = await call("probe", "guanjia_probe", { apply: true, backend: target });
         for (const info of probeResult.paths || []) bPaths.set(info.key, info);
         const next = await call("init", "", { backend: target });
-        for (const row of next.executors || []) {
-          const known = executorRows.find(entry => entry.id === row.id);
-          if (known) Object.assign(known, row); else executorRows.push(row);
-          names[row.id] = row.label || names[row.id] || row.id;
-        }
+        adoptExecutors(next.executors || []);
         if (next.readiness?.length) readinessRows = [...readinessRows.filter(row => !next.readiness.some(entry => entry.id === row.id)), ...next.readiness];
         probed.add(target); renderSidebar(); void refreshQueue();
-        const matching = executorRows.find(x => x.id === target);
-        if (matching?.replyOnlyExecutor) {
-          const policy = await call("settings", "guanjia_executor_settings", { backend: target });
-          if (backend.value === target) showSettings(policy);
-        }
+        if (backend.value === target && executors.get(target)?.replyOnlyExecutor) await loadModels();
       } catch (e) { showToast(e.message, "error"); }
       finally { bBusy = false; button.classList.remove("loading"); button.disabled = false; button.removeAttribute("aria-busy"); }
     }
@@ -1021,22 +981,18 @@
           if (backend.value === id) return;
           await flushModelSave();
           backend.value = id; setPage("accounts"); curFilter = "all";
-          if (executorRows.find(x => x.id === id)?.replyOnlyExecutor) { rows = []; modelPolicy.hidden = true; }
           renderSidebar();
-          const loadStatus = $("#load-indicator"); loadStatus.hidden = false;
-          try {
-            if (executorRows.find(x => x.id === id)?.replyOnlyExecutor) {
-              const policy = await call("settings", "guanjia_executor_settings", { backend: id });
-              if (id === backend.value) showSettings(policy);
-            } else await loadModels();
-          } finally { loadStatus.hidden = true; }
+          const loadStatus = $("#load-indicator");
+          loadStatus.hidden = false;
+          try { await loadModels(); }
+          finally { loadStatus.hidden = true; }
           renderSidebar(); paintQueue();
         } else if (item.dataset.action === "folder") void openExecutorFolder(id, item);
       });
       target.addEventListener("change", async e => {
         if (!e.target.matches("input.allow-check")) return;
         const id = e.target.dataset.id;
-        const previous = accessState.allowed == null ? executorRows.map(x => x.id) : [...accessState.allowed];
+        const previous = accessState.allowed == null ? [...executors.keys()] : [...accessState.allowed];
         const next = e.target.checked ? [...new Set([...previous, id])] : previous.filter(x => x !== id);
         try {
           const result = await call("session-access", "", { allowed: next });
@@ -1053,7 +1009,7 @@
     let folderBackend = "";
     const folderPanel = $("#folder-panel");
     function closeFolderPanel() { folderPanel.hidden = true; $("#folder-input-wrap").hidden = true; }
-    function folderKey(id) { const row = executorRows.find(entry => entry.id === id); return (row?.installKeys || []).find(key => key !== "GUANJIA_NODE") || ""; }
+    function folderKey(id) { const row = executors.get(id); return (row?.installKeys || []).find(key => key !== "GUANJIA_NODE") || ""; }
     async function scanExecutorFolder(id) {
       const key = folderKey(id), label = $("#folder-auto");
       if (!key) { label.textContent = "此执行者无需指定安装目录"; return; }
@@ -1071,7 +1027,7 @@
     }
     async function openExecutorFolder(id, anchor) {
       folderBackend = id; folderPanel.hidden = false;
-      $("#folder-title").textContent = `${names[id] || id} · 安装目录`;
+      $("#folder-title").textContent = `${executorLabel(id)} · 安装目录`;
       $("#folder-feedback").hidden = true; $("#folder-input-wrap").hidden = true;
       const itemRect = anchor.getBoundingClientRect();
       const popWidth = Math.min(315, innerWidth - 24);
@@ -1097,7 +1053,7 @@
     document.addEventListener("keydown", event => { if (event.key === "Escape" && !folderPanel.hidden) { closeFolderPanel(); event.stopPropagation(); } });
     $("#browser-start").addEventListener("click", async () => {
       const button = $("#browser-start"), webBackend = backend.value;
-      if (!executorRows.some(row => row.id === webBackend && row.replyOnlyExecutor) || button.disabled) return;
+      if (!executors.get(webBackend)?.replyOnlyExecutor || button.disabled) return;
       button.disabled = true; button.classList.add("is-opening"); button.setAttribute("aria-busy", "true");
       try {
         const result = await call("browser-start", "", { backend: webBackend });

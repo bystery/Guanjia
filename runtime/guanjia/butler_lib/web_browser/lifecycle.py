@@ -12,6 +12,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+from .. import runs_store
 from . import attachments as _att
 from . import lifecycle_gates as _gates
 from .cdp_stream import CommandTimeout, ConditionContractError
@@ -162,10 +163,7 @@ class ChatLifecycle:
         if native_first:
             mounted = True
             if _has(adapter, "can_upload_natively"):
-                try:
-                    mounted = await adapter.can_upload_natively()
-                except Exception:
-                    mounted = False
+                mounted = await adapter.can_upload_natively()
             if not mounted:
                 inline, inline_err = _att.inline_attachments(self._attachments, attachments or [], request_id=request_id)
                 if inline is None:
@@ -524,18 +522,13 @@ class ChatLifecycle:
             journal.transition("observing")
         self._log(journal, "observing bound reply (collect_reply)")
         recorder = _FrameRecorder(self.adapter.make_sampler(binding, prompt=prompt))
-        cancel_path = self.journal_path.parent.parent / "cancel-request.json"
+        run_id = self.evidence.run_dir.name
         cancel_clicked = False
 
         async def sample(remaining_s: float):
             nonlocal cancel_clicked
-            if not cancel_clicked and cancel_path.is_file():
-                if _has(self.adapter, "cancel_generation"):
-                    try:
-                        if await self.adapter.cancel_generation():
-                            cancel_clicked = True
-                    except Exception:
-                        pass
+            if not cancel_clicked and _has(self.adapter, "cancel_generation") and runs_store.cancel_requested(run_id):
+                cancel_clicked = await self.adapter.cancel_generation()
             return await recorder(remaining_s)
 
         # 完成驱动使用 480s 本地观察窗；超时仅落 observation_unknown，不取消远端生成

@@ -7,7 +7,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import db
+from . import db, queue_store
 from .runtime_config import data_dir
 
 
@@ -114,6 +114,7 @@ def save_account(backend: str, defaults: list, account: str, changes: dict, *, a
     with db.transaction() as conn:
         pool = _read_pool_rows(conn, backend, defaults)
         entry = next((row for row in pool if row["account"] == account), None)
+        reenabled = entry is not None and entry.get("enabled") is False and changes.get("enabled") is True
         if add:
             digest = changes.get("identityDigest")
             uid = changes.get("uid")
@@ -129,6 +130,8 @@ def save_account(backend: str, defaults: list, account: str, changes: dict, *, a
         else:
             raise ValueError("账号不存在")
         _write_pool_rows(conn, backend, pool)
+        if add or reenabled:
+            queue_store.reset_account_state(conn, backend, account)
 
 
 def remove_account(backend: str, defaults: list, account: str) -> None:

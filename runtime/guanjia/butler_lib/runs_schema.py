@@ -78,3 +78,15 @@ CREATE TABLE IF NOT EXISTS run_events (
 CREATE INDEX IF NOT EXISTS run_events_by_run ON run_events(run_id, event_id);
 CREATE INDEX IF NOT EXISTS run_events_pending ON run_events(kind, acked_at, event_id);
 """
+
+WORKFLOW_DDL = """
+CREATE TABLE IF NOT EXISTS workflow_task_locations (
+    run_id TEXT PRIMARY KEY,
+    cwd TEXT NOT NULL,
+    state_dir TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    cancelled_at REAL
+);
+CREATE INDEX IF NOT EXISTS workflow_task_locations_by_project
+ON workflow_task_locations(cwd, state_dir);
+"""

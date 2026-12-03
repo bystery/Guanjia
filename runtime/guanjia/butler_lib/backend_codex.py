@@ -4,14 +4,13 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
 from . import codex_app_server, codex_login
 from .account_login import BrowserLogin, profile_directory, reported_failure
-from .dispatch_contract import DispatchReceipt, ExecutionProfile, derive_facts, not_sent_refusal
-from .backend_runtime import Backend, CatalogPolicy, ModelDiscovery, ProfileSpec, merge_attachments
+from .dispatch_contract import DispatchReceipt, ExecutionProfile, not_sent_refusal
+from .backend_runtime import Backend, CatalogPolicy, ModelDiscovery, ProfileSpec, attach_facts, discover_models
 from .install_paths import InstallPath
 
 _DEFAULT = Path.home() / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe"
@@ -56,37 +55,27 @@ def _effort_allowed(effort: str) -> dict | None:
 def _finalize(result: dict, profile: ExecutionProfile, *, fingerprint: str | None = None,
               resume: bool = False) -> DispatchReceipt:
     """写入凭据指纹、argv 留证并推导三事实；managedCredentialFingerprint 优先存邮箱身份摘要。"""
-    if fingerprint is not None:
-        result["managedCredentialFingerprint"] = fingerprint
     sandbox = codex_app_server.sandbox_for(profile.get("access", "accept-edits"))
     result["argv_flags"] = {"approvalPolicy": "never", "sandbox": sandbox,
                             "model": profile["model"],
                             "effort": profile.get("effort", "product_default"),
                             "reusedConversation": resume, "adapter": "codex"}
-    result["facts"] = derive_facts({**result, "requestedModel": profile["model"]})
-    actual = (result.get("effectiveConfig") or {}).get("permissionMode")
-    if actual and actual != sandbox:
-        config = result["facts"]["config"]
-        config["status"] = "mismatch"
-        config["detail"] += f"；权限档请求 {sandbox}，客户端回读 {actual}"
-    return result
+    return attach_facts(result, requested_model=profile["model"], requested_permission=sandbox,
+                        credential_fingerprint=fingerprint)
 
 
 def _run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
-         timeout_s: int | None, *, attachments=None) -> DispatchReceipt:
-    return _dispatch(prompt, cwd, run_dir, profile, timeout_s, attachments=attachments, managed=False)
+         timeout_s: int | None) -> DispatchReceipt:
+    return _dispatch(prompt, cwd, run_dir, profile, timeout_s, managed=False)
 
 
 def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
-                 timeout_s: int | None, *, attachments=None) -> DispatchReceipt:
-    return _dispatch(prompt, cwd, run_dir, profile, timeout_s, attachments=attachments, managed=True)
+                 timeout_s: int | None) -> DispatchReceipt:
+    return _dispatch(prompt, cwd, run_dir, profile, timeout_s, managed=True)
 
 
 def _dispatch(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
-              timeout_s: int | None, *, attachments, managed: bool) -> DispatchReceipt:
-    prompt, attachment_error = merge_attachments(prompt, attachments)
-    if attachment_error:
-        return attachment_error
+              timeout_s: int | None, *, managed: bool) -> DispatchReceipt:
     entry = profile["accountEntry"]
     home = _home(entry)
     if home is None or not codex_login.has_credentials(home):
@@ -118,7 +107,7 @@ def _dispatch(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
         executable, home, prompt=prompt, cwd=Path(cwd), run_dir=run_dir,
         model=profile["model"], effort=None if effort == "product_default" else effort,
         access=profile.get("access", "accept-edits"), timeout_s=timeout_s,
-        thread_id=resume, cancel_file=Path(run_dir) / "cancel-request.json",
+        thread_id=resume,
         authorize_account=authorize)
     return _finalize(result, profile, fingerprint=binding, resume=bool(resume))
 
@@ -127,30 +116,18 @@ def _models(pool: list) -> ModelDiscovery:
     def discover(entry):
         home = _home(entry)
         if home is None:
-            return [], {"reason": "account_auth_required",
-                        "error_code": "E_ACCOUNT_AUTH_REQUIRED"}
+            return [], True, {"reason": "account_auth_required", "error_code": "E_ACCOUNT_AUTH_REQUIRED"}
         try:
-            return codex_app_server.list_models(_executable(), home)
+            models, diagnostic = codex_app_server.list_models(_executable(), home)
         except FileNotFoundError as exc:
-            return [], {"reason": "install", "error": str(exc)}
+            return [], True, {"reason": "install", "error": str(exc)}
+        offers = [(model["id"], model["name"],
+                   {"account": entry["account"], "creditMultiplier": None, "nativeId": model["id"],
+                    "selectable": model["enabled"], "isDefault": model["isDefault"],
+                    "efforts": model["efforts"], "evidence": "native_app_server"}) for model in models]
+        return offers, not models, diagnostic
 
-    rows, diagnostics = {}, []
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        results = list(executor.map(discover, pool))
-    for entry, (models, error) in zip(pool, results):
-        if error:
-            diagnostics.append(error)
-        for model in models:
-            row = rows.setdefault(model["id"], {"id": model["id"], "name": model["name"],
-                                                "offers": []})
-            row["offers"].append({"account": entry["account"], "creditMultiplier": None,
-                                  "nativeId": model["id"], "selectable": model["enabled"],
-                                  "isDefault": model["isDefault"],
-                                  "efforts": model["efforts"], "evidence": "native_app_server"})
-    for row in rows.values():
-        row["selectable"] = any(offer["selectable"] for offer in row["offers"])
-    return ModelDiscovery(list(rows.values()), sum(not models for models, _ in results),
-                          "codex app-server 账号目录", diagnostics)
+    return discover_models(pool, discover, "codex app-server 账号目录")
 
 
 def _limit_rows(rate_limits: dict) -> tuple:

@@ -9,7 +9,6 @@ import secrets
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime
 from functools import partial
@@ -18,11 +17,10 @@ from pathlib import Path
 from .account_login import BrowserLogin, LoginFailure, profile_directory
 from .executor_contract import model_scoped_only
 from .dispatch_contract import AccountBinding, DispatchReceipt, ExecutionProfile
-from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, ModelDiscovery, NODE, NO_WINDOW, ProfileSpec,
-                              attach_facts, merge_attachments, redact, reply_fields, run_driver,
-                              same_path)
-from .dispatch_contract import (NOT_SENT, QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN, derive_facts,
-                                merge_config_facts, model_config_fact, normalize_model_id,
+from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, NODE, NO_WINDOW, ProfileSpec,
+                              NativeTurnFiles, attach_facts, discover_models, redact, reply_fields, run_driver,
+                              verify_project)
+from .dispatch_contract import (NOT_SENT, QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN,
                                 not_sent_refusal)
 from .zcode_credentials import credential_secret_env, ensure_credential_secret, profile_file
 from .zcode_guard import guarded_run_driver
@@ -228,20 +226,31 @@ def _account_models(entry: dict) -> dict:
 
 
 def _builtin_models(provider: str, *, include_family_models: bool = False) -> dict:
+    config = _builtin_config()
+    if config is None:
+        raise FileNotFoundError("本机 ZCode 缺少 config/provider/zcode-builtin.json")
     try:
-        builtin = json.loads(_builtin_config().read_text(encoding="utf-8"))
-        rules = builtin["config"]["providerConfigRules"]["providerRules"]
+        rules = json.loads(config.read_text(encoding="utf-8"))["config"]["providerConfigRules"]["providerRules"]
         own = next(rule["config"] for rule in rules if rule["providerId"] == provider)
-        ids = list(own.get("builtinModelIds", []))
+        declarations = [own]
         if include_family_models and _official_kind(provider) == "daily_card":
             family = own["access"]["accountType"]
-            ids.extend(model for rule in rules if _official_kind(rule["providerId"]) == "subscription"
-                       and rule["config"].get("access", {}).get("accountType") == family
-                       and rule["config"]["access"].get("type") == "zhipu-account"
-                       for model in rule["config"].get("builtinModelIds", []))
-        return {name: {"name": name} for name in ids if isinstance(name, str) and name}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
-        return {}
+            declarations.extend(rule["config"] for rule in rules if _official_kind(rule["providerId"]) == "subscription"
+                                and rule["config"].get("access", {}).get("accountType") == family
+                                and rule["config"]["access"].get("type") == "zhipu-account")
+        ids = []
+        for declaration in declarations:
+            models = declaration.get("builtinModelIds", [])
+            if not isinstance(models, list):
+                raise TypeError("builtinModelIds 必须是数组")
+            ids.extend(models)
+    except StopIteration as exc:
+        raise ValueError(f"ZCode 内置配置 {config} 未声明 provider {provider}") from exc
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(f"ZCode 内置配置结构非法：{config}（{type(exc).__name__}: {exc}）") from exc
+    if any(not isinstance(model, str) or not model for model in ids):
+        raise ValueError(f"ZCode 内置配置 {config} 的 {provider} 含非法模型 ID")
+    return {name: {"name": name} for name in ids}
 
 
 def _account_plan_routes(entry: dict, plans: dict, providers: dict) -> dict:
@@ -312,12 +321,18 @@ def _quota_receipt(result: dict) -> dict:
 
 
 def _providers(seed: Path) -> dict:
+    config = seed / "config.json"
     try:
-        providers = json.loads((seed / "config.json").read_text(encoding="utf-8"))["provider"]
-    except (OSError, ValueError, KeyError, TypeError):
+        raw = config.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        # 新登录的隔离档案尚未启动 app-server，先使用已安装的官方模型目录。
         return {}
+    try:
+        providers = json.loads(raw)["provider"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"ZCode provider 配置结构非法：{config}（{type(exc).__name__}: {exc}）") from exc
     if not isinstance(providers, dict):
-        return {}
+        raise ValueError(f"ZCode provider 必须是 JSON 对象：{config}")
     explicit = canonical_provider(os.environ.get("GUANJIA_ZCODE_PROVIDER"))
     result = {}
     for key, row in providers.items():
@@ -327,34 +342,6 @@ def _providers(seed: Path) -> dict:
                 and (not explicit or canonical == explicit)):
             continue
         result.setdefault(canonical, row["models"])
-    return result
-
-
-def _finalize_facts(result: dict, requested_model: str, provider: str) -> dict:
-    effective = result.get("effectiveConfig") or {}
-    config = model_config_fact(requested_model, effective.get("modelId"))
-    observed_provider = effective.get("providerId")
-    if (config["status"] == "match" and isinstance(observed_provider, str) and observed_provider
-            and normalize_model_id(observed_provider) != normalize_model_id(provider)):
-        config = {"status": "mismatch",
-                  "detail": f"配置不符合要求：请求提供商 {provider}，回读 {observed_provider}"}
-    verification = result.get("verification") or {}
-    project_status = verification.get("project")
-    if project_status in ("unverified", "mismatch"):
-        config = merge_config_facts(config, {
-            "status": project_status,
-            "detail": ("原生项目路径与订单 cwd 不一致（续聊身份核验会拒绝）"
-                       if project_status == "mismatch"
-                       else "原生项目路径未回读（执行已完成，项目身份未确认）"),
-        })
-    facts = derive_facts({**result, "requestedModel": requested_model})
-  # sendTurn 被原生拒绝（rejected）或 turn-failed 终态事件 = 已确认失败，不是 unknown。
-    terminal_failed = any(isinstance(event, dict) and (event.get("params") or {}).get("kind") == "turn-failed"
-                          for event in result.get("nativeTerminalEvents") or [])
-    if facts["execution"]["status"] == "unknown" and (result.get("rejected") or terminal_failed):
-        facts["execution"] = {"status": "failed",
-                              "detail": str(result.get("rejected") or result.get("error") or "原生 turn-failed 终态")}
-    result["facts"] = {**facts, "config": config}
     return result
 
 
@@ -399,18 +386,18 @@ def _turn_cfg(prompt: str, cwd: Path, run_dir: Path, home: Path, native_home: Pa
               entry: dict, provider: str, model: str, start_plan, profile: dict,
               timeout_s: int | None, permission: str, *, resume=None, progress=False) -> dict:
     """_run/_managed_run 共用的驱动 cfg 组装（唯一事实源）；managed 追加续聊与进度键。"""
+    files = NativeTurnFiles(run_dir)
     cfg = {"cwd": str(cwd), "prompt": prompt, "model": model, "providerId": provider,
            "dataBaseDir": str(home), "runDir": str(run_dir), "reasoningLevel": profile.get("effort"),
            "turnTimeoutMs": None if timeout_s is None else timeout_s * 1000,
            "zcodePath": ZCODE_CJS.require(), "electronBin": ZCODE_ELECTRON.require(),
            "credentialSecret": ensure_credential_secret(home),
            "seedFiles": list(ZCODE_SEED_FILES), "permissionMode": permission,
-           "permissionAccess": profile.get("access", "accept-edits"), "startPlan": start_plan,
-           "cancelRequestFile": str(run_dir / "cancel-request.json")}
+           "permissionAccess": profile.get("access", "accept-edits"), "startPlan": start_plan}
     if resume:
         cfg["resumeSessionId"] = resume
     if progress:
-        cfg["nativeProgressPath"] = str(run_dir / "native-turn.json")
+        cfg["nativeProgressPath"] = str(files.progress_path)
     if native_home:
         _attach_native_profile(cfg, home, entry)
     return cfg
@@ -418,10 +405,12 @@ def _turn_cfg(prompt: str, cwd: Path, run_dir: Path, home: Path, native_home: Pa
 
 def _drive_turn(run_dir: Path, cfg: dict, timeout_s: int | None, account: str) -> dict:
     """_run/_managed_run 共用的驱动执行：套餐路由校正 + 按账号守护运行。"""
+    cancel_requested = NativeTurnFiles(run_dir).cancel_requested
     return guarded_run_driver(
         lambda on_spawn: run_driver("zcode_turn.mjs", run_dir / "zcode-turn-cfg.json", cfg,
-                                    None if timeout_s is None else timeout_s + 90, on_spawn=on_spawn),
-        cancel_file=Path(cfg["cancelRequestFile"]),
+                                    None if timeout_s is None else timeout_s + 90,
+                                    on_spawn=on_spawn, cancel_requested=cancel_requested),
+        cancel_requested=cancel_requested,
         account=account,
     )
 
@@ -438,21 +427,26 @@ def _with_native_reply(result: dict) -> dict:
                                      stream_chars=result.get("streamChars"))}
 
 
-def _zcode_receipt(result: dict, profile: dict, provider: str) -> DispatchReceipt:
+def _zcode_receipt(result: dict, profile: dict, provider: str, permission: str,
+                   *, fingerprint: str | None = None) -> DispatchReceipt:
     """_run/_managed_run 共用的回执收尾：app-server 不外揭成本时如实标注 + 三事实分离。"""
     if result.get("accepted") and not result.get("usage"):
         result["usage"] = {"cost_usd": "unknown_not_exposed_by_app_server", "credits": "unknown"}
-    return _finalize_facts(_quota_receipt(_with_native_reply(result)), profile["model"], provider)
+    result = _quota_receipt(_with_native_reply(result))
+    terminal_failed = any(isinstance(event, dict) and (event.get("params") or {}).get("kind") == "turn-failed"
+                          for event in result.get("nativeTerminalEvents") or [])
+    execution = None
+    if result.get("dispatchState") in (None, UNKNOWN) and (result.get("rejected") or terminal_failed):
+        execution = {"status": "failed",
+                     "detail": str(result.get("rejected") or result.get("error") or "原生 turn-failed 终态")}
+    return attach_facts(result, requested_model=profile["model"], requested_permission=permission,
+                        requested_provider=provider, execution=execution, credential_fingerprint=fingerprint)
 
 
-def _run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeout_s: int | None,
-         *, attachments=None) -> DispatchReceipt:
+def _run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeout_s: int | None) -> DispatchReceipt:
     """ZCode CLI 单次真实发送（zcode.cjs app-server --stdio，bridges/zcode_app_server.mjs 适配器原文复用）。
     隔离数据根 owned；发送一次不重发；收尾 stdin.end()，不 taskkill。
     timeout_s=None 完成驱动：等原生 turn 终态事件，不设任务截止。"""
-    prompt, attachment_error = merge_attachments(prompt, attachments)
-    if attachment_error:
-        return attach_facts(attachment_error, requested_model=profile["model"])
     error, native_home, provider, model, start_plan = _plan_preflight(profile)
     if error:
         return error
@@ -471,18 +465,14 @@ def _run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeo
     result["argv_flags"] = {"permissionMode": permission, "model": model, "reusedConversation": False,
                             "adapter": "zcode_app_server.mjs",
                             "reasoning": "Flash 新会话未指定时使用 high，显式档优先"}
-    return _zcode_receipt(result, profile, provider)
+    return _zcode_receipt(result, profile, provider, permission)
 
 
-def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeout_s: int | None,
-                 *, attachments=None) -> DispatchReceipt:
+def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeout_s: int | None) -> DispatchReceipt:
     """ZCode 托管型单轮：同原生会话跨进程续聊（session/resume）+ 原生停止（session/stop）。
     协议证据（静态核对 zcode.cjs 内建 schema）：session/resume 参数
     {sessionId 必填, workspace{workspacePath,workspaceKey}}，返回快照含 .session/.settings；
     会话库持久于 ZCODE_DATA_BASE_DIR（.zcode/v2 + sessions），故各轮共用同一隔离数据根。"""
-    prompt, attachment_error = merge_attachments(prompt, attachments)
-    if attachment_error:
-        return attach_facts(attachment_error, requested_model=profile["model"])
     error, native_home, provider, model, start_plan = _plan_preflight(profile)
     if error:
         return error
@@ -498,7 +488,7 @@ def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfil
                                 error="托管模式缺少 managedSessionId，无法绑定稳定隔离数据根。")
     cwd, run_dir = Path(cwd), Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    if (run_dir / "cancel-request.json").is_file():
+    if NativeTurnFiles(run_dir).cancel_requested():
         return {"accepted": False, "dispatchState": "cancelled",
                 "error_code": "E_CANCELLED_BEFORE_SEND", "native_session_id": resume,
                 "managedCredentialFingerprint": fingerprint}
@@ -512,13 +502,9 @@ def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfil
     result = _drive_turn(run_dir, cfg, timeout_s, str(profile["account"]))
     result["isolation"] = seed_info
     result["account"] = profile["account"]
-    result["managedCredentialFingerprint"] = fingerprint
     result["requestedProjectPath"] = str(cwd)
     project_path = result.get("projectPath")
-    project_ok = same_path(project_path, cwd)
-    result["projectVerified"] = project_ok
-    result["verification"] = {
-        "project": "match" if project_ok else ("mismatch" if project_path else "unverified")}
+    project_ok = verify_project(result, cwd, project_path)
     result["cwdSource"] = ("native_message" if project_ok
                            else "native_message_mismatch" if project_path else "unverified")
     result["argv_flags"] = {"permissionMode": permission, "model": model,
@@ -551,10 +537,10 @@ def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfil
                           error="停止请求已转发但未获完整原生确认（stopped 证据或轮结束证据缺失），终态未知。")
   # 三事实分离：原生 turn 已完成是执行事实；项目路径不符只进 config 事实，
   # 不把已完成轮次打成 unknown（续聊身份仍由 managed_cli/qoder_session fail-closed）。
-    return _zcode_receipt(result, profile, provider)
+    return _zcode_receipt(result, profile, provider, permission, fingerprint=fingerprint)
 
 
-def _plan_rows(entry: dict, plan: dict, by_id: dict) -> None:
+def _plan_offers(entry: dict, plan: dict):
     """plan 观测到的权益写入模型目录（每条目一个 active_plan 证据）。"""
     providers = _account_models(entry)
     matches = _account_plan_routes(entry, plan, providers)
@@ -564,11 +550,9 @@ def _plan_rows(entry: dict, plan: dict, by_id: dict) -> None:
                       if name.casefold() == model.casefold() and match}
         selectable = route is not None and len(same_model) == 1
         native_id, data = (route[1], route[2]) if route else (model, {})
-        row = by_id.setdefault(model.casefold(), {"id": model.casefold(), "name": native_id, "offers": []})
         offer = {"account": entry["account"], "creditMultiplier": None, "evidence": "active_plan",
                  "planKind": kind, "validUntil": valid_until, "selectable": selectable}
         if selectable:
-            row["name"] = native_id
             offer.update(efforts=efforts, provider=route[0], nativeId=native_id)
             limit = data.get("limit")
             if isinstance(limit, dict) and type(limit.get("context")) is int and limit["context"] > 0:
@@ -576,46 +560,43 @@ def _plan_rows(entry: dict, plan: dict, by_id: dict) -> None:
         else:
             offer["dispatchReason"] = ("已获权益，当前 CLI 未加载 Start Plan 模型"
                                        if kind == "daily_card" and not route else "官方 CLI 路由未核实")
-        row["offers"].append(offer)
+        yield model.casefold(), native_id, offer
 
 
 def _models(pool: list) -> tuple:
-    by_id = {}
-    unknown = 0
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        plans = list(executor.map(_plan_models, pool))
-    diagnostics = []
-    for entry, (plan, diagnostic) in zip(pool, plans):
-        if plan:
-            _plan_rows(entry, plan, by_id)
-            continue
-        official = _official_models(entry)
-        if official:
-            provider, models = official
-            for native_id in models:
-                row = by_id.setdefault(native_id.casefold(), {"id": native_id.casefold(),
-                                                              "name": native_id, "offers": []})
-                row["offers"].append({"account": entry["account"], "creditMultiplier": None,
-                                      "evidence": "official_route", "provider": provider,
-                                      "selectable": True})
-            unknown += 1
-            diagnostics.append({"scope": "plan", "status": "pending", "reason": "plan_unobserved",
-                                "account": entry["account"], "provider": provider,
-                                "detail": "JWT/plan 权益未观测（待补），按官方 CLI 内置 provider 列出模型"})
-            continue
-        if diagnostic:
-            diagnostics.append(diagnostic)
-            if diagnostic["status"] != "no_plan":
-                unknown += 1
-    for row in by_id.values():
-        row["selectable"] = any(offer["selectable"] for offer in row["offers"])
-    return ModelDiscovery(list(by_id.values()), unknown, "ZCode 官方账号权益", diagnostics)
+    def discover(entry):
+        stage = "plan"
+        try:
+            plan, diagnostic = _plan_models(entry)
+            if plan:
+                stage = "plan_routes"
+                return list(_plan_offers(entry, plan)), False, None
+            stage = "official_directory"
+            official = _official_models(entry)
+        except (OSError, ValueError) as exc:
+            return [], True, {"account": entry["account"], "scope": "catalog", "stage": stage,
+                              "reason": type(exc).__name__, "detail": redact(str(exc))}
+        if official is None:
+            if diagnostic is not None:
+                diagnostic = {**diagnostic, "account": entry["account"]}
+            return [], diagnostic is not None and diagnostic["status"] != "no_plan", diagnostic
+        provider, models = official
+        offers = [(native_id.casefold(), native_id,
+                   {"account": entry["account"], "creditMultiplier": None, "evidence": "official_route",
+                    "provider": provider, "selectable": True}) for native_id in models]
+        return offers, True, {"scope": "plan", "status": "pending", "reason": "plan_unobserved",
+                              "account": entry["account"], "provider": provider,
+                              "detail": "JWT/plan 权益未观测（待补），按官方 CLI 内置 provider 列出模型"}
+
+    return discover_models(pool, discover, "ZCode 官方账号权益")
 
 
 def _plan_models(entry: dict) -> tuple:
     observation = _quota(entry, plan_only=True)
     if observation.get("status") != "observed":
-        return {}, {"scope": "plan", "reason": observation.get("reason"), "status": observation.get("status")}
+        return {}, {"scope": "plan", "reason": observation.get("reason"), "status": observation.get("status"),
+                    **{key: observation[key] for key in ("error", "exit_code", "stderr_tail", "httpStatus", "warnings")
+                       if key in observation}}
     def timestamp(value):
         if not isinstance(value, str) or not value:
             return None
@@ -648,6 +629,8 @@ def _catalog_account_revision(entry: AccountBinding) -> tuple | None:
     try:
         info = _credentials_path(entry).stat()
         return info.st_mtime_ns, info.st_size
+    except ValueError as exc:
+        return "invalid_profile", str(exc)
     except OSError:
         return None
 
@@ -740,7 +723,7 @@ def _quota(entry: dict, *, plan_only: bool = False) -> dict:
             stderr = stderr.decode("utf-8", errors="replace")
         return {"status": "unknown", "reason": type(exc).__name__, "stage": "quota",
                 "error": redact(str(exc)), "exit_code": getattr(exc, "returncode", None),
-                "stderr_tail": redact(stderr[-8192:]) if stderr else None}
+                "stderr_tail": redact(stderr)[-8192:] if stderr else None}
 
 
 _LOGIN_CHOICES = tuple(

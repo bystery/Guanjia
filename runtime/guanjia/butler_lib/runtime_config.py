@@ -53,6 +53,15 @@ def runs_root() -> Path:
     return Path(configured).expanduser().resolve() if configured else data_dir() / "runs"
 
 
+def completion_watchdog_seconds() -> int:
+    """Reminder interval for completion watchers."""
+    try:
+        seconds = int(os.environ.get("GUANJIA_WATCHDOG_SECONDS", "").strip())
+    except ValueError:
+        return 7200
+    return min(max(seconds, 60), 86400)
+
+
 def panel_port(override: int | None = None) -> int:
     if override is not None:
         if type(override) is not int or not 0 <= override <= 65535:

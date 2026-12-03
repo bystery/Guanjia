@@ -552,7 +552,7 @@ class NonBlockingDeferralAndOutboxTests(_Harness):
             started = time.monotonic()
             res = zcode_guard.guarded_run_driver(
                 lambda _track: {"accepted": True},
-                cancel_file=self.tmp / "cancel.json",
+                cancel_requested=lambda: False,
                 account=acct,
             )
             elapsed = time.monotonic() - started
@@ -629,8 +629,8 @@ class NonBlockingDeferralAndOutboxTests(_Harness):
         stop = threading.Event()
         watcher = threading.Thread(
             target=dispatch_runner.watchdog,
-            args=(run_dir, order, old, stop),
-            kwargs={"interval": 0.05, "terminate": lambda: None},
+            args=(run_dir, run_id, old, stop),
+            kwargs={"interval": 0.05, "on_timeout": lambda *_: None},
             daemon=True,
         )
         watcher.start()

@@ -1,6 +1,8 @@
 """Render a delegation with only the context and checks the caller supplied."""
 from __future__ import annotations
 
+from .acceptance import RULES
+
 def _artifact_lines(artifacts: list) -> list[str]:
     lines = []
     for item in artifacts:
@@ -14,19 +16,6 @@ def _artifact_lines(artifacts: list) -> list[str]:
             fields.append(f"至少 {item['minBytes']} 字节")
         lines.append("- " + "，".join(fields))
     return lines
-
-
-def _acceptance_line(check: dict) -> str:
-    kind = check["type"]
-    if kind == "file_contains":
-        return f"{check['path']} 须包含 {check.get('value', '')!r}"
-    if kind == "file_not_empty":
-        return f"{check['path']} 须存在且非空"
-    if kind == "reply_non_empty":
-        return "完整原生回复须非空"
-    if kind == "reply_contains":
-        return f"完整原生回复须包含 {check.get('value', '')!r}"
-    return f"脚本须通过：{check['cmd']}"
 
 
 def render_dispatch_prompt(order: dict) -> str | None:
@@ -63,7 +52,7 @@ def render_dispatch_prompt(order: dict) -> str | None:
       # 空壳就停，且每单烧一笔固定 token；中断可恢复由产物验收与续聊机制兜底，
       # 不靠模板说教。
     if checks := order.get("acceptance"):
-        lines.extend(["验收条件：", *(f"- {_acceptance_line(check)}" for check in checks)])
+        lines.extend(["验收条件：", *(f"- {RULES[check["type"]].describe(check)}" for check in checks)])
 
     if order.get("managedSession") and order.get("expectedReply"):
         lines.append("最终只回复任务要求的内容；验收按全文精确比对，不要附加标题、解释或前后缀。")

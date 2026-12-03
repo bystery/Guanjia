@@ -4,6 +4,18 @@ from .backends import account_pool, get_backend
 from .tool_errors import ToolError
 
 
+def form_capabilities(adapter, *, available: bool) -> dict:
+    return {
+        "replyOnlyExecutor": adapter.reply_only,
+        "catalogCapabilities": adapter.catalog_policy.panel_options(),
+        "permissionOptions": adapter.panel_permissions(),
+        "quotaLayout": adapter.quota_layout,
+        "browserLogin": bool(adapter.browser_login and available),
+        "loginProviders": [{"id": provider, "label": label}
+                           for provider, label, _ in adapter.browser_login_choices],
+    }
+
+
 def configure(backend: str, args: dict) -> dict:
     if "maxAccountInFlight" in args:
         raise ToolError("E_BAD_EXECUTOR_SETTINGS", "请通过队列设置修改单账号并发上限")
@@ -107,13 +119,9 @@ def configure(backend: str, args: dict) -> dict:
                                    else "observed" if state in ("observed", "authenticated")
                                    else item["loginStatus"])
     effective_row = {**row, "access": executor_policy.execution_access(row)}
+    available = adapter.availability()["available"]
     return {"backend": backend, "settings": effective_row, "globalSettings": effective_row, "model": model,
-            "installed": adapter.installed(), "dependenciesReady": adapter.availability()["available"],
+            "installed": adapter.installed(), "dependenciesReady": available,
             "accountSelection": adapter.managed_account_selection,
-            "replyOnlyExecutor": adapter.reply_only,
-            "catalogCapabilities": adapter.catalog_policy.panel_options(),
-            "permissionOptions": adapter.panel_permissions(),
-            "browserLogin": bool(adapter.browser_login and adapter.availability()["available"]),
-            "loginProviders": [{"id": provider, "label": label}
-                               for provider, label, _ in adapter.browser_login_choices],
+            **form_capabilities(adapter, available=available),
             "accounts": status}

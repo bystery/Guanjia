@@ -2,22 +2,18 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
+import queue
 import re
 import subprocess
-import threading
 import time
-from collections import deque
 from pathlib import Path
 
-from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NO_WINDOW, redact,
-                              same_path)
+from .backend_runtime import (JsonLineSession, LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED,
+                              NO_WINDOW, NativeTurnFiles, redact, reply_fields, sanitize_obj, verify_project)
 from .dispatch_contract import (BACKEND_UNAVAILABLE, CANCELLED, COMPLETED, FAILED, NOT_SENT, QUOTA_EXHAUSTED,
                                 RATE_LIMITED, UNKNOWN)
-from .backend_runtime import reply_fields
-from .process_identity import end_process
-from .storage import write_json
+from .run_control import popen
 
 CLIENT_INFO = {"name": "guanjia-codex", "title": "guanjia-codex", "version": "1.1.0"}
 INITIALIZE_TIMEOUT_S = 30
@@ -31,7 +27,6 @@ _SANDBOX = {"full": "danger-full-access", "read": "read-only",
 
 NATIVE_REPLY_NAME = "native-reply.txt"
 NATIVE_IO_NAME = "native-io.log"
-NATIVE_STATE_NAME = "native-turn.json"
 
 _ISOLATION_KEYS = ("CODEX_HOME", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA",
                    "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
@@ -220,98 +215,39 @@ def _belongs(state: _TurnState, method: str, params: dict) -> bool:
 
 
 class AppServerSession:
-    """一个 app-server 子进程：帧队列读线程、stderr 尾部缓冲、请求 id 分配与写锁。"""
+    """Codex app-server 的请求配对与服务端通知分流。"""
 
     def __init__(self, proc: subprocess.Popen, io_log: Path | None = None):
+        self.transport = JsonLineSession(proc, io_log)
         self.proc = proc
-        self._frames: list[dict] = []
-        self._lock = threading.Lock()
-        self._write_lock = threading.Lock()
-        self._log_lock = threading.Lock()
         self._next_id = 1
-        self._eof = False
-        self.stderr_tail: deque = deque(maxlen=40)
-        self._io_log = io_log
-        if io_log is not None:
-            try:
-                io_log.parent.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                logging.getLogger(__name__).exception("Codex I/O log unavailable: %s", io_log)
-                self._io_log = None
-        threading.Thread(target=self._read_stdout, daemon=True).start()
-        threading.Thread(target=self._read_stderr, daemon=True).start()
-
-    def _log(self, direction: str, line: str) -> None:
-        with self._log_lock:
-            if self._io_log is None:
-                return
-            try:
-                with self._io_log.open("a", encoding="utf-8") as handle:
-                    handle.write(f"{direction} {redact(line)}\n")
-            except OSError:
-                logging.getLogger(__name__).exception("Codex I/O log write failed: %s", self._io_log)
-                self._io_log = None
-
-    def _read_stdout(self) -> None:
-        try:
-            for raw in self.proc.stdout:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line:
-                    continue
-                self._log("<", line)
-                try:
-                    frame = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(frame, dict):
-                    with self._lock:
-                        self._frames.append(frame)
-        finally:
-            with self._lock:
-                self._eof = True
-
-    def _read_stderr(self) -> None:
-        try:
-            for raw in self.proc.stderr:
-                line = raw.decode("utf-8", "replace").strip()
-                if line:
-                    with self._lock:
-                        self.stderr_tail.append(line)
-        except (OSError, ValueError):
-            pass
 
     def write(self, payload: dict) -> bool:
-        line = json.dumps(payload, ensure_ascii=False)
-        with self._write_lock:
-            try:
-                self.proc.stdin.write((line + "\n").encode("utf-8"))
-                self.proc.stdin.flush()
-                self._log(">", line)
-                return True
-            except (OSError, ValueError):
-                return False
+        try:
+            self.transport.send(payload)
+            return True
+        except BrokenPipeError:
+            return False
 
     def stderr_preview(self) -> str:
-        with self._lock:
-            return redact("\n".join(self.stderr_tail))
+        return self.transport.stderr_preview()
 
     def next_request_id(self) -> int:
-        with self._lock:
-            request_id = self._next_id
-            self._next_id += 1
-            return request_id
+        request_id = self._next_id
+        self._next_id += 1
+        return request_id
 
     def poll(self, deadline: float | None) -> dict:
-        """取下一帧；本地截止到期 → WaitTimeout，流关闭 → SessionClosed。"""
-        while True:
-            with self._lock:
-                if self._frames:
-                    return self._frames.pop(0)
-                if self._eof:
-                    raise SessionClosed("app-server 在收尾前关闭了 stdout")
-            if deadline is not None and time.monotonic() > deadline:
-                raise WaitTimeout(f"local wait budget exhausted（{LOCAL_WAIT_MESSAGE}）")
-            time.sleep(POLL_S)
+        remaining = None if deadline is None else max(0, deadline - time.monotonic())
+        try:
+            frame = self.transport.receive(remaining)
+        except queue.Empty as exc:
+            raise WaitTimeout(f"local wait budget exhausted（{LOCAL_WAIT_MESSAGE}）") from exc
+        except OSError as exc:
+            raise SessionClosed(f"app-server stdout: {redact(str(exc))}") from exc
+        if frame is None:
+            raise SessionClosed("app-server 在收尾前关闭了 stdout")
+        return frame
 
     def answer_server_request(self, frame: dict) -> bool:
         request_id = frame.get("id")
@@ -356,38 +292,15 @@ class AppServerSession:
             return result
 
     def close(self) -> int | None:
-        """退场：关 stdin → 等真实退出码（≤1s）→ end_process（含进程树）→ 关全部管道。"""
-        try:
-            if self.proc.stdin is not None:
-                self.proc.stdin.close()
-        except (OSError, ValueError):
-            pass
-        code = None
-        try:
-            code = self.proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            try:
-                end_process(self.proc)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            code = self.proc.poll()
-        except OSError:
-            pass
-        for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-            try:
-                if pipe is not None:
-                    pipe.close()
-            except (OSError, ValueError):
-                pass
-        return code
+        self.transport.close(grace=1)
+        return self.proc.returncode
 
 
 def spawn(exe, home, cwd: Path) -> subprocess.Popen:
     flags = NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    return subprocess.Popen([str(exe), "app-server", "--listen", "stdio://"],
-                            cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=env_for(home),
-                            creationflags=flags)
+    return popen([str(exe), "app-server", "--listen", "stdio://"],
+                 cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                 stderr=subprocess.PIPE, env=env_for(home), creationflags=flags)
 
 
 def _dispatch(state: _TurnState, frame: dict) -> None:
@@ -438,14 +351,6 @@ def _dispatch(state: _TurnState, frame: dict) -> None:
             state.done = True
 
 
-def _write_state(run_dir: Path, **fields) -> None:
-    """native-turn.json 进度快照（watchdog/停止 machinery 读的原生活动证据）。"""
-    try:
-        write_json(Path(run_dir) / NATIVE_STATE_NAME, {"updatedAt": time.time(), **fields})
-    except OSError:
-        pass
-
-
 def _turn_reply(state: _TurnState, complete: bool) -> dict:
     final = bool(state.reply.strip())
     text = state.reply if final else state.delta
@@ -467,13 +372,13 @@ class _Abort(Exception):
 def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None,
                effort: str | None = None, access: str = "accept-edits",
                timeout_s: int | None = None, thread_id: str | None = None,
-               cancel_file=None, authorize_account=None) -> dict:
+               authorize_account=None) -> dict:
     """完整单轮生命周期：spawn → initialize → thread/start|resume → turn/start →
     事件循环（取消/流式累积）→ 原生收尾 → 统一回执。timeout_s=None 完成驱动：
     进程退出或原生终态才算完成事件，不设任务截止。"""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    cancel_file = Path(cancel_file) if cancel_file else None
+    files = NativeTurnFiles(run_dir)
     started = time.monotonic()
     state = _TurnState(run_dir)
     session: AppServerSession | None = None
@@ -509,10 +414,8 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
             out["effectiveConfig"] = effective
         if state.cwd_readback:
             # 原生项目路径回读（thread 快照）：只有服务端回传的才算核实证据。
-            match = same_path(state.cwd_readback, project)
             out["projectPath"] = state.cwd_readback
-            out["projectVerified"] = match
-            out["verification"] = {"project": "match" if match else "mismatch"}
+            verify_project(out, project, state.cwd_readback)
         return out
 
     def setup_deadline():
@@ -530,17 +433,11 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         return state.done or (session is not None and session.proc.poll() is not None)
 
     def _terminal_receipt() -> dict:
-        _write_state(run_dir, state=state.turn_status or "completed",
+        files.write_progress(state=state.turn_status or "completed",
                      nativeSessionId=state.thread_id, cancelForwarded=sent_cancel,
                      projectPath=project)
         if state.turn_status == "completed":
-            out = _receipt(accepted=True, dispatchState=COMPLETED,
-                           **_turn_reply(state, True))
-            if not out["reply"].strip():
-                # 终态已确认但回复缺位：execution completed 不改，验收由 error_code 如实承载。
-                out.update(accepted=False, error_code="E_NATIVE_REPLY_UNVERIFIED",
-                           error="turn completed without an agent message")
-            return out
+            return _receipt(accepted=True, dispatchState=COMPLETED, **_turn_reply(state, True))
       # turn 中途失败（error 通知 willRetry=false / 非完成终态）：与 SessionError
       # 分支同口径分类——配额/限流/鉴权拒绝必须产出结构化错误码，否则上游会把
       # 限流误当额度耗尽或普通业务失败，记账与重试处置均失真。
@@ -590,7 +487,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
             if denial := authorize_account(response["account"]):
                 raise _Abort(_receipt(**denial))
         stage = "thread/resume" if thread_id else "thread/start"
-        _write_state(run_dir, state="running", nativeSessionId=None, cancelForwarded=False,
+        files.write_progress(state="running", nativeSessionId=None, cancelForwarded=False,
                      projectPath=project)
         thread_params: dict = {"cwd": str(cwd), "approvalPolicy": "never",
                                "sandbox": sandbox_for(access)}
@@ -619,7 +516,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
             state.effort_readback = native_thread["reasoningEffort"]
         if isinstance(native_thread.get("cwd"), str) and native_thread["cwd"].strip():
             state.cwd_readback = native_thread["cwd"]
-        if cancel_file is not None and cancel_file.is_file():
+        if files.cancel_requested():
             raise _Abort(_receipt(accepted=False, dispatchState=CANCELLED,
                                   error_code="E_CANCELLED_BEFORE_SEND",
                                   error="停止请求先于发送到达，本轮未发送"))
@@ -633,7 +530,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         turn = session.call("turn/start", turn_params, state, setup_deadline())
         sent = True
         state.turn_id = str((turn.get("turn") or {}).get("id") or "") or state.turn_id
-        _write_state(run_dir, state="running", nativeSessionId=state.thread_id,
+        files.write_progress(state="running", nativeSessionId=state.thread_id,
                      cancelForwarded=False, projectPath=project)
 
     def _drive_native_turn() -> dict:
@@ -641,10 +538,10 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         while not state.done:
             if deadline is not None and time.monotonic() > deadline:
                 raise WaitTimeout(f"local wait unconfirmed after {timeout_s}s：{LOCAL_WAIT_MESSAGE}")
-            if cancel_file is not None and cancel_file.is_file():
+            if files.cancel_requested():
                 sent_cancel = True
                 state.cancel_requested = True
-                _write_state(run_dir, state="cancel_requested", nativeSessionId=state.thread_id,
+                files.write_progress(state="cancel_requested", nativeSessionId=state.thread_id,
                              cancelForwarded=True, projectPath=project)
                 request_id = session.next_request_id()
                 written = session.write({"jsonrpc": "2.0", "id": request_id,
@@ -680,7 +577,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
     except _Abort as exc:
         receipt = exc.receipt
     except WaitTimeout as exc:
-        _write_state(run_dir, state="unknown", nativeSessionId=state.thread_id,
+        files.write_progress(state="unknown", nativeSessionId=state.thread_id,
                      cancelForwarded=sent_cancel, projectPath=project)
         # 局部等待预算耗尽只说明本次观察未确认；终态保持 unknown，继续查询同一 runId。
         receipt = _receipt(accepted=False, dispatchState=UNKNOWN if sent else NOT_SENT,
@@ -688,13 +585,13 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                            error=redact(str(exc)),
                            **_turn_reply(state, False))
     except SessionClosed as exc:
-        _write_state(run_dir, state="unknown", nativeSessionId=state.thread_id,
+        files.write_progress(state="unknown", nativeSessionId=state.thread_id,
                      cancelForwarded=sent_cancel, projectPath=project)
         receipt = _receipt(accepted=False, dispatchState=UNKNOWN if sent else NOT_SENT,
                            error_code="E_NATIVE_SESSION_CLOSED", error=redact(str(exc)),
                            **_turn_reply(state, False))
     except SessionError as exc:
-        _write_state(run_dir, state="unknown", nativeSessionId=state.thread_id,
+        files.write_progress(state="unknown", nativeSessionId=state.thread_id,
                      cancelForwarded=sent_cancel, projectPath=project)
         # 分类错误：auth → E_ACCOUNT_AUTH_REQUIRED；exhausted → 额度耗尽，记模型
         # 耗尽窗；rate_limit → E_RATE_LIMITED（429/限流，不计模型额度耗尽），由
@@ -722,7 +619,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         else:
             fields["dispatchState"] = NOT_SENT
         if exc.payload is not None:
-            fields["upstream_error"] = json.loads(redact(json.dumps(exc.payload, ensure_ascii=False)))
+            fields["upstream_error"] = sanitize_obj(exc.payload)
         receipt = _receipt(accepted=False, **fields, **_turn_reply(state, False))
     finally:
         if session is not None:
@@ -797,7 +694,7 @@ def probe_static(exe, home) -> dict:
     except SessionError as exc:
         return done(ok=False, status="unknown", email=None, planType=None, rateLimits={},
                     reason=redact(str(exc)), stderr_tail=session.stderr_preview() if session else None,
-                    upstream_error=json.loads(redact(json.dumps(exc.payload))) if exc.payload is not None else None)
+                    upstream_error=sanitize_obj(exc.payload))
     finally:
         if session is not None:
             session.close()

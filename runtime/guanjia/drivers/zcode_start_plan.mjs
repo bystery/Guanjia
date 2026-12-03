@@ -17,7 +17,9 @@ export function startPlanHost(cfg) {
       throw new Error('ZCode Start Plan 账号或权益已变化');
     }
     const store = JSON.parse(readFileSync(credentials, 'utf8'));
-    if (readCredential(store['oauth:active_provider']) !== family || storeIdentityDigest(store) !== cfg.identityDigest) {
+    const credentialFamily = readCredential(store['oauth:active_provider']);
+    const routeFamily = credentialFamily === 'zai_cn' ? 'zai' : credentialFamily;
+    if (routeFamily !== family || storeIdentityDigest(store) !== cfg.identityDigest) {
       throw new Error('ZCode Start Plan 账号平台不匹配');
     }
     const token = readCredential(store.zcodejwttoken);
@@ -25,7 +27,8 @@ export function startPlanHost(cfg) {
     return token;
   };
   const originalToken = digest(readToken());
-  const device = readDeviceMid(join(dirname(credentials), 'telemetry-state.json'), grant.deviceStatePath);
+  const { device, warnings } = readDeviceMid(join(dirname(credentials), 'telemetry-state.json'), grant.deviceStatePath);
+  if (warnings.length) console.error(JSON.stringify({ warnings }));
   if (!device || !/^\d+(?:\.\d+){1,3}$/.test(grant.version)) {
     throw new Error('ZCode Start Plan 缺少本机产品版本或设备信息');
   }

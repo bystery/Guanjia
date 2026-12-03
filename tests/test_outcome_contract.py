@@ -53,6 +53,7 @@ class OutcomeContractTests(unittest.TestCase):
             self.assertEqual(self._category(false_queue), "transient")
             concurrent = {**base, "httpStatus": 429, "error": "Concurrency limit exceeded"}
             self.assertEqual(self._category(concurrent), "rate_limited")
+            self.assertEqual(self._category({**concurrent, "quotaKind": "exhausted"}), "model_unavailable")
             self.assertEqual(self._category({"accepted": False, "httpStatus": 503}), "transient")
 
     def test_completed_with_failure_signals_not_ok(self) -> None:

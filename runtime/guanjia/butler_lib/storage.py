@@ -57,8 +57,8 @@ def write_atomic_text(path: Path, text: str, *, newline: str | None = None) -> N
         tmp.unlink(missing_ok=True)
 
 @contextmanager
-def site_lock(path: Path, *, timeout_s: float = 600.0, poll_s: float = 1.0):
-    """跨进程文件互斥的唯一平台分支实现（同站派工排队 + 持久化写锁共用）。
+def site_lock(path: Path, *, timeout_s: float = 600.0, poll_s: float = 1.0, wait=time.sleep):
+    """跨进程文件互斥的唯一平台分支实现（网页派工与持久化写入共用）。
 
     非阻塞抢占 + 轮询等待 + 截止时间；OS 在持锁进程退出时自动释放
     （msvcrt/fcntl 都是进程级），因此无需陈旧锁清扫。截止超时抛
@@ -85,7 +85,7 @@ def site_lock(path: Path, *, timeout_s: float = 600.0, poll_s: float = 1.0):
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         "file lock not acquired within %.0fs: %s" % (timeout_s, path)) from exc
-                time.sleep(poll_s)
+                wait(poll_s)
         try:
             yield
         finally:
@@ -104,18 +104,28 @@ def file_lock(path: Path):
     """持久化写锁（阻塞语义）：site_lock 的无限等待特例——平台分支只有
     site_lock 一份实现，杜绝双锁实现各自漂移。临界区都是亚秒级 JSON/账本
     写入，持锁进程退出即由 OS 释放，阻塞等待不会死等。"""
-    with site_lock(path, timeout_s=float("inf")):
+    with site_lock(path, timeout_s=float("inf"), poll_s=0.02):
         yield
 
 NATIVE_REPLY_FILENAME = "native-reply.txt"
 
 
-def read_native_reply(run_dir: Path) -> str:
+def read_native_reply_preview(run_dir: Path) -> tuple[str, dict | None]:
+    """Read optional stream evidence and report read failures separately."""
+    path = Path(run_dir) / NATIVE_REPLY_FILENAME
     try:
-        raw = (Path(run_dir) / NATIVE_REPLY_FILENAME).read_bytes()
-    except OSError:
-        return ""
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return "", None
+    except OSError as exc:
+        winerror = getattr(exc, "winerror", None)
+        code = "E_NATIVE_REPLY_SHARING_CONFLICT" if winerror in (32, 33) else "E_NATIVE_REPLY_READ_FAILED"
+        return "", {"code": code, "path": str(path), "detail": str(exc)}
+
     try:
-        return raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return ""
+        return raw.decode("utf-8-sig"), None
+    except UnicodeDecodeError as exc:
+        incomplete = exc.reason == "unexpected end of data" and exc.end == len(exc.object)
+        prefix = exc.object[:exc.start].decode("utf-8") if incomplete else ""
+        code = "E_NATIVE_REPLY_UTF8_INCOMPLETE" if incomplete else "E_NATIVE_REPLY_UTF8_INVALID"
+        return prefix, {"code": code, "path": str(path), "detail": str(exc)}

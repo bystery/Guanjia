@@ -1,8 +1,10 @@
+import { redactSecrets } from './native_turn_files.mjs';
 // qoder_sdk_core.mjs — Shared Qoder SDK NDJSON control-protocol core.
 
 import { spawn } from 'child_process';
 import { existsSync, appendFileSync } from 'fs';
 import { join } from 'path';
+import { createInterface } from 'node:readline';
 import { StringDecoder } from 'string_decoder';
 
 const PROFILES = {
@@ -90,14 +92,20 @@ export class QoderSDKCore {
 
   // ── Product seams (defaults = plain CLI executable; Qoder CN overrides) ──
 
-  _redactAuth(data) {
-    return String(data).replace(/eyJ[A-Za-z0-9_.=-]+/g, '[redacted]');
-  }
-
   _workerError(message, code = 'E_BACKEND_TRANSIENT') {
-    const tail = this._redactAuth(this.stderrTail).trim();
+    const tail = this.stderrTail.trim();
     return Object.assign(new Error(tail ? `${message}\nQoder stderr: ${tail}` : message),
       {code, beforeSend: !this.userSent});
+  }
+
+  _logNative(direction, data) {
+    if (!this.rawLogPath) return;
+    try {
+      appendFileSync(this.rawLogPath, `[${direction} ${new Date().toISOString()}] ${redactSecrets(data)}\n`);
+    } catch (error) {
+      console.error(`Qoder native I/O log unavailable at ${this.rawLogPath}: ${redactSecrets(error?.stack || error)}`);
+      this.rawLogPath = null;
+    }
   }
 
   async start() {
@@ -105,7 +113,7 @@ export class QoderSDKCore {
       throw new Error(`Qoder runtime not found: ${this.command.join(' ')}`);
     }
     if (!this.configDir || !existsSync(join(this.configDir, '.auth', 'user'))) {
-      throw Object.assign(new Error('Missing isolated Qoder OAuth profile'), {code: 'E_ACCOUNT_AUTH_REQUIRED'});
+      throw this._workerError('Missing isolated Qoder OAuth profile', 'E_ACCOUNT_AUTH_REQUIRED');
     }
     const env = {...process.env};
     const overrides = new Set([
@@ -149,18 +157,11 @@ export class QoderSDKCore {
     // Raw native I/O evidence log (host→CLI and CLI→host NDJSON lines), with
     // device/refresh tokens redacted before anything touches disk.
     if (this.rawLogPath) {
-      const self = this;
       const origWrite = child.stdin.write.bind(child.stdin);
       child.stdin.write = (data, ...rest) => {
-        try { appendFileSync(self.rawLogPath, `[host->cli ${new Date().toISOString()}] ${self._redactAuth(data)}`); } catch {}
+        this._logNative('host->cli', String(data).trimEnd());
         return origWrite(data, ...rest);
       };
-      child.stdout.on('data', (chunk) => {
-        try { appendFileSync(self.rawLogPath, `[cli->host ${new Date().toISOString()}] ${self._redactAuth(chunk)}`); } catch {}
-      });
-      child.stderr.on('data', (chunk) => {
-        try { appendFileSync(self.rawLogPath, `[cli-stderr ${new Date().toISOString()}] ${self._redactAuth(chunk)}`); } catch {}
-      });
     }
 
     this._child = child;
@@ -187,17 +188,20 @@ export class QoderSDKCore {
       }
       // Settle any pending initialize handshake too.
       for (const [reqId, resolve] of this._pendingControlResolve.entries()) {
-        resolve({ subtype: 'error', error: `Qoder CLI exited (code=${code})`, request_id: reqId });
+        resolve({ transportClosed: true, error: `Qoder CLI exited (code=${code})`, request_id: reqId });
       }
       this._pendingControlResolve.clear();
     });
 
     child.stdout.on('data', (chunk) => this._processStdout(chunk));
-    // Drain stderr so a chatty CLI cannot block on a full pipe; when rawLogPath
-    // is configured its own listener records the redacted stderr evidence.
-    const stderrDecoder = new StringDecoder('utf-8');
-    child.stderr.on('data', chunk => {
-      this.stderrTail = (this.stderrTail + stderrDecoder.write(chunk)).slice(-8192);
+    child.stdout.on('end', () => {
+      const remainder = this._lineBuffer + this._decoder.end();
+      if (remainder) this._logNative('cli->host', remainder);
+    });
+    const stderr = createInterface({ input: child.stderr, crlfDelay: Infinity });
+    stderr.on('line', line => {
+      this._logNative('cli-stderr', line);
+      this.stderrTail = (this.stderrTail + redactSecrets(line) + '\n').slice(-8192);
     });
 
     // Initialize handshake: _sendControl returns a sync reqId; the resolver is
@@ -212,7 +216,7 @@ export class QoderSDKCore {
       this._pendingControlResolve.set(initReqId, (response) => {
         clearTimeout(timeout);
         if (response?.subtype === 'success') resolve();
-        else reject(this._workerError(`Qoder initialize error: ${this._redactAuth(JSON.stringify(response))}`));
+        else reject(this._workerError(`Qoder initialize error: ${redactSecrets(JSON.stringify(response))}`));
       });
     });
 
@@ -251,7 +255,8 @@ export class QoderSDKCore {
       }, timeoutMs);
       this._pendingControlResolve.set(reqId, (response) => {
         clearTimeout(timeout);
-        resolve(response);
+        if (response?.transportClosed) reject(this._workerError(response.error));
+        else resolve(response);
       });
     });
   }
@@ -292,6 +297,7 @@ export class QoderSDKCore {
     this._lineBuffer = lines.pop() || ''; // keep incomplete last line
 
     for (const line of lines) {
+      this._logNative('cli->host', line.replace(/\r$/, ''));
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
@@ -457,19 +463,21 @@ export class QoderSDKCore {
       }
       const row = models.find(m => this._matchesTarget(m, this.modelId));
       if (models.length && !row) {
-        throw new Error(`Qoder catalog (${models.length} models, current identity) has no model "${this.modelId}"`);
+        throw this._workerError(
+          `Qoder catalog (${models.length} models, current identity) has no model "${this.modelId}"`,
+          'E_ACCOUNT_MODEL_UNAVAILABLE');
       }
       const nativeKey = row ? (row.modelId || row.value) : this.modelId;
       const modelResp = await this._controlOnce('set_model', { model: nativeKey }, 30000);
       if (modelResp?.subtype !== 'success') {
-        throw this._workerError(`Qoder set_model error: ${this._redactAuth(JSON.stringify(modelResp))}`,
+        throw this._workerError(`Qoder set_model error: ${redactSecrets(JSON.stringify(modelResp))}`,
           'E_ACCOUNT_MODEL_UNAVAILABLE');
       }
       this._spawnModelId = this.modelId;
     }
 
-    this._sendUserMessage(content, attachments);
     this.userSent = true;
+    this._sendUserMessage(content, attachments);
     if (process.env.QODER_DEBUG) {
       console.error(`[qoder-sendTurn] user msg sent, content len=${content?.length || 0}`);
     }

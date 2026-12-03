@@ -10,6 +10,11 @@ from time import time
 from . import db, executor_policy
 from .backends import account_pool, get_backend
 from .backend_runtime import ModelDiscovery
+from .runtime_config import data_dir
+from .storage import site_lock
+
+_CATALOG_TTL_S = 900
+_FAILED_REFRESH_RETRY_S = 30
 
 
 def read(backend: str) -> dict:
@@ -82,16 +87,14 @@ def _cache_read(cache_key: str) -> dict:
         return {}
 
 
-def _cache_write(cache_key: str, payload: dict) -> None:
-    saved_at = payload.get("savedAt")
-    stamp = float(saved_at) if isinstance(saved_at, (int, float)) else time()
-    encoded = json.dumps(payload, ensure_ascii=False)
+def _cache_write(cache_key: str, payload: dict, probed_at: float) -> None:
+    """Publish one result while the caller owns the catalog refresh."""
     with db.transaction() as conn:
         conn.execute(
             """INSERT INTO model_catalogs (cache_key, payload_json, saved_at) VALUES (?, ?, ?)
                ON CONFLICT(cache_key) DO UPDATE SET payload_json = excluded.payload_json,
                                                     saved_at = excluded.saved_at""",
-            (cache_key, encoded, stamp),
+            (cache_key, json.dumps(payload, ensure_ascii=False), probed_at),
         )
 
 
@@ -100,18 +103,17 @@ def _stale(value: dict) -> bool:
     return (
         value.get("refreshFailed") is True
         or not isinstance(saved_at, (int, float))
-        or time() - saved_at >= 900
+        or time() - saved_at >= _CATALOG_TTL_S
     )
 
 
 def _catalog_fingerprint(adapter, pool: list) -> str:
     runtime = adapter.runtime_fingerprint()
     revision = adapter.catalog_policy.account_revision
-    if revision is None:
-        return runtime
     ordered = sorted(pool, key=lambda entry: entry["account"])
     observed = [
-        (entry["account"], entry.get("nativeProfile"), entry.get("identityDigest"), revision(entry))
+        (entry["account"], entry.get("nativeProfile"), entry.get("identityDigest"),
+         revision(entry) if revision is not None else None)
         for entry in ordered
     ]
     return hashlib.sha256(json.dumps([runtime, observed]).encode()).hexdigest()
@@ -123,7 +125,7 @@ def account_model_offers(backend: str, model: str) -> dict[str, dict]:
     if not evidence:
         return {}
     cached = _cache_read(_cache_key(backend))
-    pool = account_pool(backend) if adapter.catalog_policy.account_revision else []
+    pool = account_pool(backend)
     if _stale(cached) or cached.get("verifiedFingerprint") != _catalog_fingerprint(adapter, pool):
         return {}
     matching: dict[str, list[dict]] = {}
@@ -151,15 +153,29 @@ def account_model_offers(backend: str, model: str) -> dict[str, dict]:
     return result
 
 
-def cached_model_multiplier(backend: str, model: str) -> float | None:
-    cached = _cache_read(_cache_key(backend))
-    for row in cached.get("models") or []:
-        if not isinstance(row, dict) or row.get("id") != model:
-            continue
-        for offer in row.get("offers") or []:
-            if isinstance(offer, dict) and type(offer.get("creditMultiplier")) in (int, float):
-                return offer["creditMultiplier"]
-    return None
+def _refresh_due(cached: dict, fingerprint: str, fresh_required: bool, requested_at: float | None) -> bool:
+    last_probe = cached.get("lastProbeAt")
+    if cached.get("checkedFingerprint") != fingerprint:
+        return True
+    if requested_at is not None:
+        return last_probe is None or last_probe < requested_at
+    if not fresh_required:
+        return False
+    if cached.get("refreshFailed"):
+        return last_probe is None or time() - last_probe >= _FAILED_REFRESH_RETRY_S
+    return _stale(cached)
+
+
+def prepare_dispatch(backend: str, *, inherited_model: str | None = None) -> dict | None:
+    """Refresh only backends that need model selection or current entitlement evidence."""
+    adapter = get_backend(backend)
+    policy = executor_policy.read(backend)
+    if policy.get("enabled") is False or policy.get("allowedModels") == []:
+        return None
+    configured = inherited_model or executor_policy.configured_models(policy)
+    if configured and not adapter.catalog_policy.entitlements:
+        return None
+    return snapshot(backend, fresh_required=True)
 
 
 def snapshot(
@@ -174,32 +190,26 @@ def snapshot(
     pool = account_pool(backend)
     fingerprint = _catalog_fingerprint(adapter, pool)
     cached = _cache_read(key)
-    needs_probe = not cached or cached.get("checkedFingerprint") != fingerprint
-    stale = _stale(cached) or needs_probe
     if cache_only and not cached:
         return {"backend": backend, "models": [], "stale": True, "needsProbe": True}
-    if not cache_only and (needs_probe or refresh or (fresh_required and stale)):
-        latest = _cache_read(key)
-        if latest and not refresh and not _stale(latest) and latest.get("checkedFingerprint") == fingerprint:
-            cached, stale = latest, False
-        else:
-            current = {**read(backend), "checkedFingerprint": fingerprint}
-            if current.get("models") or current.get("emptyVerified"):
-                cached = {**current, "savedAt": time(), "verifiedFingerprint": fingerprint}
-                _cache_write(key, cached)
-                stale = False
-            else:
-                if latest:
-                    cached = {
-                        **latest,
-                        "refreshFailed": True,
-                        "checkedFingerprint": fingerprint,
-                        "diagnostics": current.get("diagnostics", []),
-                    }
-                    _cache_write(key, cached)
-                if not latest or fresh_required:
-                    return {**current, "stale": True, "refreshFailed": True, "modelCompatibility": "degraded"}
-                stale = True
+    requested_at = time() if refresh else None
+    if not cache_only and _refresh_due(cached, fingerprint, fresh_required, requested_at):
+        with site_lock(data_dir() / "locks" / f"model-catalog-{backend}.lock", poll_s=0.1):
+            pool = account_pool(backend)
+            fingerprint = _catalog_fingerprint(adapter, pool)
+            cached = _cache_read(key)
+            if _refresh_due(cached, fingerprint, fresh_required, requested_at):
+                current = read(backend)
+                observed_at = time()
+                checked = {"checkedFingerprint": fingerprint, "lastProbeAt": observed_at}
+                if current["models"] or current["emptyVerified"]:
+                    cached = {**current, **checked, "savedAt": observed_at, "verifiedFingerprint": fingerprint}
+                else:
+                    cached = {**(cached or current), **checked, "refreshFailed": True,
+                              "unknownAccounts": current["unknownAccounts"], "diagnostics": current["diagnostics"]}
+                _cache_write(key, cached, observed_at)
+    needs_probe = cached.get("checkedFingerprint") != fingerprint
+    stale = _stale(cached) or needs_probe
     enabled = {str(entry["account"]) for entry in pool}
     models = []
     now = time()
@@ -218,7 +228,7 @@ def snapshot(
                     continue
                 row["selectable"] = any(offer.get("selectable") is True for offer in row["offers"])
             _model_capabilities(adapter, row)
-        if cached.get("verifiedFingerprint") != fingerprint and not cached.get("refreshFailed"):
+        if cached.get("verifiedFingerprint") != fingerprint:
             row["selectable"] = False
         models.append(row)
     return {

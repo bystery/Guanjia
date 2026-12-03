@@ -10,7 +10,7 @@ _GUANJIA_ROOT = str(Path(__file__).resolve().parents[1] / "guanjia")
 if _GUANJIA_ROOT not in sys.path:
     sys.path.insert(0, _GUANJIA_ROOT)
 
-from butler_lib import db, monitor, run_outcome, runs_store
+from butler_lib import db, run_outcome, runs_store, runtime_config
 
 
 def _emit(event: dict) -> None:
@@ -21,6 +21,7 @@ def main(data_dir: str, run_id: str, request_id: str = "") -> int:
     ident = {"runId": run_id, "requestId": request_id}
     cursor = 0
     started = time.monotonic()
+    watchdog_seconds = runtime_config.completion_watchdog_seconds()
     watchdog_fired = False
     with db.read_only(Path(data_dir)) as conn:
         while True:
@@ -50,26 +51,41 @@ def main(data_dir: str, run_id: str, request_id: str = "") -> int:
                        "dispatchState": result["dispatchState"], "accepted": result["accepted"],
                        "outcome": outcome, "error": None if result["accepted"] else chain.get("error")})
                 return 0
-            if not watchdog_fired and time.monotonic() - started >= monitor.DEFAULT_WATCHDOG_SECONDS:
+            if not watchdog_fired and time.monotonic() - started >= watchdog_seconds:
                 watchdog_fired = True
                 _emit({"type": "guanjia.watchdog", **ident})
             time.sleep(0.5)
 
 
 def watch_task(state_dir: str, task_id: str, previous_summary: str = "0", previous_run: str = "",
-               runner_pid: str = "0", runner_created: str = "0") -> int:
-    from watch_workflow import WorkflowWatch, read_snapshot
+               runner_pid: str = "0", runner_created: str = "0", previous_status: str = "") -> int:
+    from watch_workflow import SnapshotError, WorkflowWatch
 
     watch = WorkflowWatch(state_dir, previous_summary, runner_pid, runner_created)
+    ident = {"workflowId": watch.directory.name, "taskId": task_id, "runId": previous_run}
+    try:
+        return _watch_task(watch, ident, previous_status)
+    except SnapshotError as exc:
+        _emit({"type": "guanjia.workflow.task.error", **ident,
+               "error": "E_WORKFLOW_SNAPSHOT_UNREADABLE", "detail": str(exc)})
+        return 1
+
+
+def _watch_task(watch, ident: dict, previous_status: str) -> int:
+    from watch_workflow import read_snapshot
+
+    previous_run = ident["runId"]
+    task_id = ident["taskId"]
     while True:
         summary = watch.summary()
         state = read_snapshot(watch.state_path)
         task = state["tasks"][task_id] if state is not None else None
         status = task["status"] if task is not None else "pending"
         run_id = (task or {}).get("run_id") or previous_run
-        ident = {"workflowId": watch.directory.name, "taskId": task_id, "runId": run_id}
-        if status in ("verified", "failed", "cancelled", "blocked") and (
-                not watch.previous_summary or run_id != previous_run or summary is not None):
+        ident["runId"] = run_id
+        changed = run_id != previous_run or (previous_status and status != previous_status)
+        initial = not previous_status and not watch.previous_summary
+        if status in ("verified", "failed", "cancelled", "blocked") and (initial or changed or summary is not None):
             _emit({"type": "guanjia.workflow.task.completed", **ident, "status": status,
                    "accepted": status == "verified", "error": task.get("error") or None})
             return 0

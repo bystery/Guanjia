@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import sys
 import traceback
 import urllib.request
 from http import client as http_client
@@ -11,6 +12,7 @@ from pathlib import Path
 from threading import Thread
 
 from . import panel_assets
+from .backend_runtime import redact
 from .runtime_config import panel_port, panel_url
 
 
@@ -116,10 +118,10 @@ class LocalPicker:
                 try:
                     result = action(body["args"])
                 except ValueError as exc:
-                    self._json(400, {"error": str(exc)})
+                    self._json(400, {"error": redact(str(exc))})
                     return
                 except Exception:
-                    traceback.print_exc()
+                    print(redact(traceback.format_exc()), file=sys.stderr, end="")
                     self._json(500, {"error": "管家内部错误，与用户操作无关；请重试，若持续出现请重新打开面板"})
                     return
                 self._json(400 if result.get("isError") else 200, result)

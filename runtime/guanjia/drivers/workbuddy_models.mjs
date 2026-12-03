@@ -45,8 +45,8 @@ async function readCatalogs(request) {
         reasoning: model.reasoning ?? null,
         promotions: model.promos ?? [],
       })) };
-    } catch {
-      return { status: "catalog_unavailable" };
+    } catch (error) {
+      return { status: "catalog_unavailable", error: error.message };
     }
   }));
 }
@@ -57,6 +57,7 @@ try {
   const request = JSON.parse(input);
   const entries = await readCatalogs(request);
   process.stdout.write(JSON.stringify({ entries }));
-} catch {
-  process.stdout.write(JSON.stringify({ error: "dsh_catalog_unavailable" }));
+} catch (error) {
+  process.stderr.write(error.stack + "\n");
+  process.exitCode = 1;
 }

@@ -1,3 +1,4 @@
+import { redactSecrets } from '../bridges/native_turn_files.mjs';
 import { pathToFileURL } from 'node:url';
 import { QoderSDKCore } from '../bridges/qoder_sdk_core.mjs';
 
@@ -13,7 +14,7 @@ function requestModels(adapter) {
       if (response?.subtype === 'success' && Array.isArray(response.response?.models)) {
         resolve(response.response.models);
       } else {
-        reject(new Error(adapter._redactAuth(JSON.stringify(response))));
+        reject(new Error(redactSecrets(JSON.stringify(response))));
       }
     });
   });
@@ -49,7 +50,7 @@ async function main(config) {
     const models = modelRows(await requestModels(adapter));
     return { models, reason: models.length ? null : 'empty' };
   } catch (error) {
-    return { models: [], reason: error?.code || error?.name, error: adapter._redactAuth(error?.stack || error) };
+    return { models: [], reason: error?.code || error?.name, error: redactSecrets(error?.stack || error) };
   } finally {
     if (adapter._child) await adapter.stopTurn();
   }
@@ -61,7 +62,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     for await (const chunk of process.stdin) input += chunk;
     console.log(JSON.stringify(await main(JSON.parse(input))));
   } catch (error) {
-    console.error(String(error?.stack || error).replace(/eyJ[A-Za-z0-9_.=-]+/g, '[redacted]'));
+    console.error(redactSecrets(error?.stack || error));
     process.exitCode = 1;
   }
 }

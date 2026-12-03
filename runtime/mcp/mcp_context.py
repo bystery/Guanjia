@@ -8,20 +8,43 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 
 from butler_lib.fs_safety import read_json_dict
 
 from butler_lib import runs_store, runtime_config, session_access
 from butler_lib.backends import backend_name
+from butler_lib.jsonrpc import WORKER_COUNT
 from butler_lib.login_broker import LoginBroker
 from butler_lib.path_security import realpath as _realpath, within as _within
 from butler_lib.storage import STATE_FILENAME
 from butler_lib.tool_errors import ToolError as _ToolError
 
 RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+# Reserve half of the JSON-RPC pool for calls that do not wait for a run.
+_wait_slots = BoundedSemaphore(WORKER_COUNT // 2)
+
+
+@contextmanager
+def wait_budget(seconds: int):
+    acquired = seconds > 0 and _wait_slots.acquire(blocking=False)
+    try:
+        yield seconds if acquired else 0
+    finally:
+        if acquired:
+            _wait_slots.release()
+
+
+def watch_command(script: str, *args) -> dict:
+    watcher = Path(__file__).with_name(script)
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    program = pythonw if os.name == "nt" and pythonw.is_file() else Path(sys.executable)
+    return {"program": str(program), "args": ["-X", "utf8", str(watcher), *map(str, args)]}
 
 
 @dataclass
@@ -155,6 +178,13 @@ def require(args: dict, key: str):
             raise _ToolError("E_MISSING_PARAM", "缺少工作目录 cwd：宿主未提供已授权工作区，请指定绝对路径后重试。")
         raise _ToolError("E_MISSING_PARAM", f"缺少必填参数: {key}")
     return v
+
+
+def require_cwd(args: dict) -> str:
+    cwd = require(args, "cwd")
+    if not isinstance(cwd, str):
+        raise _ToolError("E_BAD_CWD", "工作目录 cwd 必须是字符串")
+    return cwd
 
 
 def _bad_run_id(run_id: str, **extra) -> dict:

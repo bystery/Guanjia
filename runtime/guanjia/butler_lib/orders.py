@@ -2,11 +2,10 @@
 """Unified order construction, validation, script-argv safety, and dispatch journal."""
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import re
 import shutil
+import shlex
 import uuid
 from pathlib import Path
 
@@ -15,6 +14,7 @@ from .backend_runtime import NODE
 from .backends import REGISTRY, backend_name
 from .path_security import anchor_path, within
 from .runtime_config import runs_root
+from .tool_errors import ToolError
 
 ORDER_REQUIRED = ("runId", "turnId", "requestId", "round", "cwd", "promptFile", "backend")
 
@@ -26,8 +26,6 @@ _SCRIPT_FORMS = (
     "python|python3|py <.py 脚本> [args]；"
     "node --check <.js/.mjs/.cjs 脚本>；node <.js/.mjs/.cjs 脚本>"
 )
-_REPLY_ONLY_FILE_ACCEPTANCE = ("file_contains", "file_not_empty", "script")
-_REPLY_ONLY_ACCEPTANCE = ("reply_non_empty", "reply_contains")
 
 
 def path_within_scoped(path, cwd, allowed_paths) -> bool:
@@ -105,6 +103,62 @@ def build_order(
     return order
 
 
+def validate_input_fields(fields: dict) -> None:
+    for key in ("allowedPaths", "attachments"):
+        values = fields.get(key)
+        if values is None:
+            continue
+        code = "E_BAD_ALLOWED_PATHS" if key == "allowedPaths" else "E_BAD_ATTACHMENTS"
+        if not isinstance(values, list):
+            raise ToolError(code, f"{key} 必须是字符串数组")
+        for i, value in enumerate(values):
+            if not isinstance(value, str) or not value.strip():
+                raise ToolError(code, f"{key}[{i}] 必须是非空路径字符串")
+            if key == "attachments" and not os.path.isabs(value):
+                raise ToolError(code, f"{key}[{i}] 必须是已授权材料的绝对路径：{value!r}")
+    if fields.get("projectContext") is not None and not isinstance(fields["projectContext"], str):
+        raise ToolError("E_BAD_PROJECT_CONTEXT", "projectContext 必须是字符串")
+    for key, code in (("readOnly", "E_BAD_READ_ONLY"), ("reportChildren", "E_BAD_CHILD_REPORT_MODE")):
+        if key in fields and type(fields[key]) is not bool:
+            raise ToolError(code, f"{key} 必须为布尔值")
+
+
+def managed_session(fields: dict, backend: str | None) -> bool:
+    default = backend is None or REGISTRY[backend].managed_run is not None
+    managed = fields.get("managedSession", default)
+    if type(managed) is not bool:
+        raise ToolError("E_BAD_MANAGED_MODE", "managedSession 必须为布尔值")
+    return managed
+
+
+def build_and_validate_order(fields: dict, cwd: Path, *, backend: str | None,
+                             pinned_backend: str | None = None, mode=None, run_id=None, tag="") -> dict:
+    from . import project_rules
+
+    goal = fields.get("goal")
+    if not isinstance(goal, str) or not goal.strip():
+        raise ToolError("E_BAD_GOAL", "任务目标必须是非空文字")
+    order = build_order(backend, goal, cwd, tag=tag, mode=mode,
+                        include_none_backend=backend is None, run_id=run_id)
+    order.update(goal=goal, readOnly=fields.get("readOnly", False))
+    if pinned_backend is not None:
+        order["pinnedBackend"] = pinned_backend
+    for key in ("taskId", "allowedPaths", "attachments", "expectedArtifacts", "expectedReply", "artifacts",
+                "acceptance", "projectContext", "contextWindow", "access", "account", "conversationId",
+                "targetId", "parentRunId", "reportChildren", "managedSession", "sessionScope", "ownerSessionId"):
+        if fields.get(key) is not None:
+            order[key] = fields[key]
+    if backend is not None:
+        rules = project_rules.path_for(cwd, backend)
+        if rules.is_file() and not rules.is_symlink() and rules.resolve().is_relative_to(cwd):
+            order["projectInstructionsFile"] = rules.name
+    valid, errors = validate_order_contract(order)
+    if not valid:
+        first = errors[0]
+        raise ToolError(first["code"], first["detail"])
+    return order
+
+
 def validate_order(order: dict) -> tuple[bool, list[str]]:
     if not isinstance(order, dict):
         return False, ["order_not_dict"]
@@ -126,8 +180,8 @@ def _absolute_token(tok: str) -> bool:
 
 
 def _script_token_error(tok: str, cwd, allowed_paths) -> str | None:
-    if _absolute_token(tok):
-        return f"脚本须为 cwd 内相对路径（禁绝对路径/盘符）: {tok}"
+    if _absolute_token(tok) or tok.startswith("-"):
+        return f"脚本须为 cwd 内相对路径（禁绝对路径、盘符或选项）: {tok}"
     if cwd is not None and not path_within_scoped(tok, cwd, allowed_paths):
         return f"脚本路径超出范围（不在 cwd/allowedPaths 内）: {tok}"
     return None
@@ -156,12 +210,23 @@ def _python_exe(token: str, cwd=None) -> tuple[str, str]:
 def script_argv(cmd, cwd=None, allowed_paths=None) -> tuple[list[str] | None, str]:
     import sys
 
-    c = str(cmd or "").strip()
-    if not c:
-        return None, "cmd 为空"
+    if not isinstance(cmd, str) or not cmd.strip():
+        return None, "cmd 必须是非空文字"
+    c = cmd.strip()
     if ".." in c:
         return None, "路径逃逸（..）"
-    tokens = c.split()
+    try:
+        tokens = shlex.split(c, posix=False)
+    except ValueError as exc:
+        return None, f"命令引号不完整：{exc}"
+    args = []
+    for token in tokens:
+        if token[0] in ('"', "'") and token[-1] == token[0]:
+            token = token[1:-1]
+        elif '"' in token or "'" in token:
+            return None, "带引号的参数须完整引用，选项与值之间须留空格"
+        args.append(token)
+    tokens = args
     head = tokens[0].lower()
     arg_tokens: list[str] = []
     if head in _PY_INTERPRETERS:
@@ -213,12 +278,9 @@ def script_argv(cmd, cwd=None, allowed_paths=None) -> tuple[list[str] | None, st
     return argv, ""
 
 
-def is_unsafe_script_cmd(cmd, cwd=None, allowed_paths=None) -> bool:
-    argv, _ = script_argv(cmd, cwd, allowed_paths)
-    return argv is None
-
-
 def _reply_only_violations(order: dict, exp: list, acc: list, expected_reply) -> list[str]:
+    from .acceptance import RULES
+
     fields = []
     goal = order.get("goal")
     if not isinstance(goal, str) or not goal.strip():
@@ -231,26 +293,10 @@ def _reply_only_violations(order: dict, exp: list, acc: list, expected_reply) ->
         fields.append("expectedReply（仅管理型原生会话可用）")
     for i, ac in enumerate(acc):
         kind = ac.get("type") if isinstance(ac, dict) else None
-        if kind in _REPLY_ONLY_FILE_ACCEPTANCE:
+        rule = RULES.get(kind) if isinstance(kind, str) else None
+        if rule is not None and not rule.web:
             fields.append(f"acceptance[{i}].type={kind}（需要文件）")
     return fields
-
-
-def _reply_only_acceptance_errors(acc: list) -> list[dict]:
-    errors = []
-    for i, ac in enumerate(acc):
-        if not isinstance(ac, dict):
-            errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"acceptance[{i}] 必须是对象"})
-            continue
-        kind = ac.get("type")
-        if kind not in _REPLY_ONLY_ACCEPTANCE:
-            errors.append({
-                "code": "E_BAD_ACCEPTANCE",
-                "detail": f"acceptance[{i}].type={kind} 不受网页执行者支持；仅支持 reply_non_empty / reply_contains",
-            })
-        elif kind == "reply_contains" and (not isinstance(ac.get("value"), str) or not ac.get("value")):
-            errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"acceptance[{i}].value 必须是非空文本"})
-    return errors
 
 
 def _artifact_path_errors(order: dict, cwd: str, allowed_paths: list) -> list[dict]:
@@ -272,9 +318,13 @@ def _artifact_path_errors(order: dict, cwd: str, allowed_paths: list) -> list[di
 
 
 def validate_order_contract(order: dict) -> tuple[bool, list[dict]]:
+    from .acceptance import validate_checks
+
     errors: list[dict] = []
-    if type(order.get("readOnly", False)) is not bool:
-        return False, [{"code": "E_BAD_READ_ONLY", "detail": "readOnly 必须为布尔值"}]
+    try:
+        validate_input_fields(order)
+    except ToolError as exc:
+        return False, [{"code": exc.code, "detail": exc.detail}]
     cwd = str(order.get("cwd") or "")
     allowed_paths = order.get("allowedPaths") or []
     exp = order.get("expectedArtifacts", [])
@@ -300,7 +350,7 @@ def validate_order_contract(order: dict) -> tuple[bool, list[dict]]:
                 ),
             })
         else:
-            errors.extend(_reply_only_acceptance_errors(acc))
+            errors.extend(validate_checks(acc, cwd, allowed_paths, web=True))
         errors.extend(_artifact_path_errors(order, cwd, allowed_paths))
         return (not errors), errors
 
@@ -326,39 +376,7 @@ def validate_order_contract(order: dict) -> tuple[bool, list[dict]]:
         if "minBytes" in ea and (type(ea["minBytes"]) is not int or ea["minBytes"] < 1):
             errors.append({"code": "E_BAD_EXPECTED_ARTIFACTS", "detail": f"expectedArtifacts[{i}].minBytes 必须是正整数"})
     errors.extend(_artifact_path_errors(order, cwd, allowed_paths))
-    for i, ac in enumerate(acc):
-        if not isinstance(ac, dict):
-            errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"acceptance[{i}] 必须是对象"})
-            continue
-        kind = ac.get("type")
-        if kind not in ("file_contains", "file_not_empty", "script", "reply_non_empty", "reply_contains"):
-            errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"acceptance[{i}].type 不受支持"})
-            continue
-        p = ac.get("path")
-        if kind in ("file_contains", "file_not_empty"):
-            if not isinstance(p, str) or not p.strip():
-                errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"acceptance[{i}].path 必须是非空路径"})
-            elif not path_within_scoped(p, cwd, allowed_paths):
-                errors.append({
-                    "code": "E_PATH_ESCAPES",
-                    "detail": f"acceptance[{i}].path 越界（不在 cwd/allowedPaths 内）: {p}；当前写入边界=cwd；如需写 cwd 之外，请派工时传 allowedPaths",
-                })
-        elif kind == "script" and p and not path_within_scoped(p, cwd, allowed_paths):
-            errors.append({
-                "code": "E_PATH_ESCAPES",
-                "detail": f"acceptance[{i}].path 越界（不在 cwd/allowedPaths 内）: {p}；当前写入边界=cwd；如需写 cwd 之外，请派工时传 allowedPaths",
-            })
-        if kind == "file_contains" and not isinstance(ac.get("value"), str):
-            errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"acceptance[{i}].value 必须是文本"})
-        if kind == "reply_contains" and (not isinstance(ac.get("value"), str) or not ac.get("value")):
-            errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"acceptance[{i}].value 必须是非空文本"})
-        if kind == "script":
-            argv, why = script_argv(ac.get("cmd"), cwd, allowed_paths)
-            if argv is None:
-                errors.append({
-                    "code": "E_UNSAFE_SCRIPT",
-                    "detail": f"acceptance[{i}].cmd 非法：{why}；允许形式：{_SCRIPT_FORMS}；脚本/模块参数限制在 cwd/allowedPaths 内",
-                })
+    errors.extend(validate_checks(acc, cwd, allowed_paths, web=False))
     return (not errors), errors
 
 
@@ -403,10 +421,6 @@ def check_duplicate_request(order: dict, *, conn=None) -> tuple[bool, dict | Non
 
 def goal_summary(goal, limit: int = 160) -> str:
     return " ".join(str(goal).split())[:limit]
-
-
-def goal_sha256(goal: str) -> str:
-    return hashlib.sha256(" ".join(str(goal).split()).encode("utf-8")).hexdigest()
 
 
 def record_dispatch(conn, order: dict, root: Path) -> None:

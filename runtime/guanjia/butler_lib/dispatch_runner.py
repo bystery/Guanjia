@@ -2,9 +2,9 @@
 """Run a submitted order in a detached process with watchdog & queue failover."""
 from __future__ import annotations
 
+import json
 import os
-import signal
-import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -23,8 +23,9 @@ from butler_lib.executor_contract import (
     outcome_from_receipt,
 )
 from .process_usage import runner_tree_cpu_times
-from .storage import read_native_reply
-from . import accounts, catalog, dispatch_queue, executor_policy, runs_store, session_access
+from .storage import read_native_reply_preview
+from . import accounts, catalog, dispatch_queue, executor_policy, run_control, runs_store, session_access
+from .backend_runtime import sanitize_obj
 from .backends import REGISTRY, account_pool, run_order
 
 WATCH_INTERVAL_S = 30
@@ -58,12 +59,9 @@ _TIMEOUT_ERRORS = {
 }
 
 _POLL_INTERVAL_S = 2.0
-_MAX_TRANSIENT_PER_ACCOUNT = 2
-_MAX_RATE_LIMIT_PER_ACCOUNT = 3
+_SOFT_ATTEMPTS_PER_ACCOUNT = {CATEGORY_TRANSIENT: 2, CATEGORY_RATE_LIMITED: 3}
 _MAX_QUEUE_DEFERS = 20
 _MAX_TOTAL_SOFT_RETRIES = 10
-_CONTINUE_ERROR_CODE = "E_CONTINUE_ACCOUNT_UNAVAILABLE"
-_CONTINUE_ERROR = "原续聊账号当前不可用（冷却/跳过中），请新开非续聊任务由队列重新分配"
 _CANCEL_ERROR = "任务在派工队列等待期间被取消，未发送任何执行者"
 
 def _env_seconds(name: str, default: int) -> int:
@@ -100,7 +98,7 @@ def activity_epoch(run_dir: Path) -> float | None:
 
 def build_timeout_chain(order: dict, run_dir: Path, kind: str, elapsed_s: float) -> dict:
     error_code, message = _TIMEOUT_ERRORS[kind]
-    text = read_native_reply(run_dir)
+    text, read_error = read_native_reply_preview(run_dir)
     receipt = {
         "accepted": False,
         "dispatchState": "unknown",
@@ -112,6 +110,8 @@ def build_timeout_chain(order: dict, run_dir: Path, kind: str, elapsed_s: float)
         "replyComplete": False,
         "streamChars": len(text),
     }
+    if read_error is not None:
+        receipt["partialReplyReadError"] = read_error
     return {
         "runId": order.get("runId"),
         "requestId": order.get("requestId"),
@@ -125,57 +125,41 @@ def build_timeout_chain(order: dict, run_dir: Path, kind: str, elapsed_s: float)
     }
 
 
-def write_timeout_result(run_dir: Path, order: dict, kind: str, elapsed_s: float) -> bool:
+def write_timeout_result(run_dir: Path, order: dict, timeout: run_control.RunTimedOut) -> dict:
     run_id = order["runId"]
+    chain = build_timeout_chain(order, run_dir, timeout.kind, timeout.elapsed_s)
+    if timeout.workspace is not None:
+        chain["workspace"] = timeout.workspace
     with runs_store.db.transaction() as conn:
         latest = runs_store.latest_attempt(run_id, conn=conn)
         attempt_id = latest["attempt_id"] if latest is not None else None
-        chain = build_timeout_chain(order, run_dir, kind, elapsed_s)
-        won = runs_store.finish(conn, run_id, chain, attempt_id=attempt_id, provisional=True)
-        if won:
+        if runs_store.finish(conn, run_id, chain, attempt_id=attempt_id, provisional=True):
             runs_store.add_event(conn, run_id, "watchdog", chain["timeout"])
-        return won
-
-
-def _kill_self_tree() -> None:
-    pid = os.getpid()
-    try:
-        if os.name == "nt":
-            outcome = subprocess.run(
-                ["taskkill.exe", "/PID", str(pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                timeout=15,
-            )
-            if outcome.returncode == 0:
-                return
-        else:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
-            return
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    os._exit(3)
+            return chain
+        previous = runs_store.result_of(runs_store.get(run_id, conn=conn))
+        if previous is None:
+            raise RuntimeError(f"Failed to settle timed-out run {run_id}")
+        return previous
 
 
 def watchdog(
     run_dir: Path,
-    order: dict,
+    run_id: str,
     started: float,
     stop: threading.Event,
     *,
+    on_timeout,
     clock=None,
-    terminate=None,
     interval=None,
 ) -> None:
     clock = time.time if clock is None else clock
-    terminate = _kill_self_tree if terminate is None else terminate
     interval = WATCH_INTERVAL_S if interval is None else interval
     max_s = _env_seconds(MAX_RUNTIME_ENV, DEFAULT_MAX_RUNTIME_S)
     idle_s = _env_seconds(IDLE_TIMEOUT_ENV, DEFAULT_IDLE_TIMEOUT_S)
+    interval = min(interval, max_s, idle_s)
     pid = os.getpid()
     previous_cpu = runner_tree_cpu_times(pid)
-    last_busy_at = None
+    last_busy_at = started
     last_file_activity = activity_epoch(run_dir)
     while not stop.wait(interval):
         now = clock()
@@ -188,7 +172,7 @@ def watchdog(
                 last_busy_at = now
                 cpu_active = True
         previous_cpu = cpu
-        if dispatch_queue.is_pending(order["runId"]):
+        if dispatch_queue.is_pending(run_id):
             # 排队等冷却/空槽期间不消耗活跃执行空闲预算；出槽瞬间保有完整 idle_s 窗口。
             last_busy_at = now
             if decide_timeout(now, started, last_busy_at, idle_s, max_s) != "max":
@@ -202,7 +186,7 @@ def watchdog(
             if file_activity is not None:
                 last_file_activity = file_activity
             if cpu_active or file_advanced:
-                runs_store.touch_heartbeat(order["runId"], at=now)
+                runs_store.touch_heartbeat(run_id, at=now)
             activity = max((value for value in (file_activity, last_busy_at) if value is not None),
                            default=None)
             kind = decide_timeout(now, started, activity, idle_s, max_s)
@@ -210,8 +194,7 @@ def watchdog(
                 continue
         if stop.is_set():
             return
-        if write_timeout_result(run_dir, order, kind, now - started):
-            terminate()
+        on_timeout(kind, now - started)
         return
 
 
@@ -244,7 +227,7 @@ def _poll_wait(run_dir: Path, seconds: float) -> bool:
         remaining = deadline - time.time()
         if remaining <= 0:
             return True
-        time.sleep(min(_POLL_INTERVAL_S, remaining))
+        run_control.wait(min(_POLL_INTERVAL_S, remaining))
 
 
 def _execution_profile(adapter, options: dict, account) -> dict:
@@ -284,6 +267,27 @@ def _model_skipped(skipped: dict, model: str) -> bool:
 
     until = skipped.get(model, skipped.get(normalize_model_id(model)))
     return float(until or 0) > time.time()
+
+
+def _attachment_error(attachments) -> dict | None:
+    from .dispatch_contract import not_sent_refusal
+
+    if attachments is None:
+        return None
+    if not isinstance(attachments, (list, tuple)):
+        return not_sent_refusal("E_ATTACHMENT_INVALID", error="attachments 必须是绝对路径数组")
+    for raw in attachments:
+        if not isinstance(raw, str) or not raw.strip() or not Path(raw).is_absolute():
+            return not_sent_refusal("E_ATTACHMENT_INVALID", error=f"授权材料必须是绝对路径: {raw!r}")
+        path = Path(raw)
+        try:
+            if not path.is_file():
+                raise OSError("不是可读文件")
+            with path.open("rb") as handle:
+                handle.read(1)
+        except OSError as exc:
+            return not_sent_refusal("E_ATTACHMENT_UNREADABLE", error=f"授权材料不可读: {path}（{exc}）")
+    return None
 
 
 def _dispatch_once(
@@ -362,10 +366,13 @@ def _dispatch_once(
         profile["modelOffer"] = offer
     if offer.get("nativeId"):
         profile["model"] = offer["nativeId"]
+    attachments = options.get("attachments")
+    if error := _attachment_error(attachments):
+        return {**base, **error}
+    run_control.check()
     attempt_id = runs_store.prepare_attempt(run_dir.name, backend, account, resolved_model)
     if attempt_id is None or not runs_store.mark_maybe_sent(attempt_id):
         return {**base, "dispatchState": contract.CANCELLED, "error_code": "E_CANCELLED_BEFORE_SEND"}
-    attachments = options.get("attachments")
     receipt = run_order(
         backend,
         prompt,
@@ -373,8 +380,9 @@ def _dispatch_once(
         Path(run_dir),
         profile,
         timeout_s,
-        **({"attachments": attachments} if attachments else {}),
+        **({"attachments": attachments} if adapter.reply_only and attachments else {}),
     )
+    run_control.check()
     if not isinstance(receipt, dict):
         raise TypeError(f"Adapter {backend} returned {type(receipt).__name__} instead of a receipt")
     receipt = {
@@ -400,6 +408,7 @@ def _dispatch_once(
     if not retry and state == contract.NOT_SENT:
         receipt.update(dispatchState=contract.UNKNOWN, deliveryUncertain=True,
                        error_code=contract.DELIVERY_UNCERTAIN)
+    run_control.check()
     return receipt
 
 
@@ -416,6 +425,8 @@ def orchestrate_order(
     prompt: str,
     *,
     timeout_s: int | None = None,
+    prepare=None,
+    on_wait=None,
 ) -> dict:
     """Dispatch one model per acquired slot and reclaim capacity between attempts."""
     from butler_lib import dispatch_contract as contract
@@ -423,9 +434,17 @@ def orchestrate_order(
     run_dir = Path(run_dir)
     backend = str(order.get("backend") or "")
     requested_backend = order.get("pinnedBackend") or backend
-    adapter = REGISTRY[backend]
+    adapter = REGISTRY[backend] if backend else None
     cwd = Path(order.get("cwd") or ".")
     active_prompt = prompt
+    prepared = False
+
+    def _prepare_execution() -> None:
+        nonlocal order, cwd, active_prompt, prepared
+        if prepare is not None:
+            order, active_prompt = prepare(order)
+            cwd = Path(order["cwd"])
+        prepared = True
     attempts: list = []
     missing_models: set[str] = set()
 
@@ -434,7 +453,6 @@ def orchestrate_order(
         merged.setdefault("backend", backend)
         merged["requestedBackend"] = requested_backend
         merged["attempts"] = list(attempts)
-        merged["accountAttempts"] = list(attempts)
         if accepted is not None:
             merged["accepted"] = bool(accepted)
             merged["ok"] = bool(accepted)
@@ -446,7 +464,7 @@ def orchestrate_order(
             "ok": False,
             "dispatchState": state,
             "error_code": code or "E_TASK_FAILED",
-            "error": str(error)[:300],
+            "error": str(error),
         }
         if account:
             terminal["account"] = account
@@ -462,7 +480,7 @@ def orchestrate_order(
         rejected = exhausted_models.setdefault((backend, account), set())
         inherited = order.get("model") if order.get("managedSession") and order.get("nativeSessionId") else None
         models = ([inherited] if inherited else
-                  catalog.dispatch_models(backend, executor_policy.read(backend), account=account))
+                  catalog.dispatch_models(backend, executor_policy.read(backend), account=account, cache_only=True))
         if not models:
             missing_models.add(backend)
         available = [model for model in models
@@ -472,6 +490,8 @@ def orchestrate_order(
         if runs_store.cancel_requested(run_dir.name):
             return _cancel_terminal()
 
+        if not prepared:
+            _prepare_execution()
         model = available[0]
         receipt = _dispatch_once(backend, active_prompt, cwd, run_dir, order, entry, model, timeout_s)
         attempts.append({**receipt, "account": account, "model": model})
@@ -502,7 +522,14 @@ def orchestrate_order(
         return ("transfer", category)
 
     def _run_web() -> dict:
+        if runs_store.cancel_requested(order["runId"]):
+            return _cancel_terminal()
+        runs_store.set_queue_state(order["runId"], "running", backend=backend)
+        _prepare_execution()
         web_prompt = order.get("goal") if isinstance(order.get("goal"), str) else prompt
+        context = order.get("projectContext")
+        if context and context.strip():
+            web_prompt = f"{web_prompt.rstrip()}\n\n【项目上下文】\n{context.strip()}"
         receipt = _dispatch_once(
             backend,
             web_prompt,
@@ -521,19 +548,18 @@ def orchestrate_order(
         from . import orders
         from .runner_common import sync_runtime_order
 
-        if order.get("backend") == new_backend and order.get("account") == account:
-            return orders.validate_options(order, new_backend)
         candidate = {**order, "backend": new_backend, "account": account}
         if err := orders.validate_options(candidate, new_backend):
             return err
-        order.clear()
+        if order.get("backend") == new_backend and order.get("account") == account:
+            return None
         order.update(candidate)
         rendered = sync_runtime_order(order, run_dir, new_backend, account)
         if rendered:
             active_prompt = rendered
         return None
 
-    def _run_queue(reuse: str, *, pinned_backend: str | None, bound: str | None = None) -> dict:
+    def _run_queue(*, pinned_backend: str | None, bound: str | None = None) -> dict:
         nonlocal adapter, backend
         run_id = order["runId"]
         excluded = set()
@@ -542,53 +568,82 @@ def orchestrate_order(
         queue_defers = 0
         total_soft_retries = 0
         next_model_account = None
+        poll = dispatch_queue.AdmissionPoll()
+        prepared_backends: set[str] = set()
+        last_wait = None
+
+        def queue_event(event: str, **fields) -> None:
+            print(json.dumps({"event": event, "runId": run_id, **fields}, ensure_ascii=False),
+                  file=sys.stderr, flush=True)
+
         try:
             while not runs_store.cancel_requested(run_id):
-                if reuse:
-                    account, reuse = reuse, ""
-                else:
-                    decision = dispatch_queue.repick_slot(
-                        run_id, excluded_accounts=excluded, excluded_backends=excluded_backends, acquire_if_absent=True,
-                        pinned_backend=pinned_backend, pinned_account=bound,
-                    )
-                    state = decision["state"]
-                    if state == "evicted":
-                        if next_model_account is not None and not bound:
-                            excluded.add(next_model_account)
-                            next_model_account = None
-                            continue
-                        if bound:
-                            return _terminal(_CONTINUE_ERROR_CODE, _CONTINUE_ERROR, account=bound)
-                        if attempts:
-                            return _final(attempts[-1], accepted=False)
-                        if missing_models:
-                            return _terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE)
-                        return _terminal(decision["error_code"], decision["error"])
-                    if state == "queued":
-                        runs_store.set_queue_state(run_id, "queued", position=decision.get("position"))
-                        wait_until = decision["waitUntil"]
-                        delay = min(max(0.0, wait_until - time.time()), 60.0) if wait_until else _POLL_INTERVAL_S
-                        if not _poll_wait(run_dir, delay):
-                            return _cancel_terminal()
+                run_control.check()
+                decision = dispatch_queue.repick_slot(
+                    run_id, excluded_accounts=excluded, excluded_backends=excluded_backends, acquire_if_absent=True,
+                    pinned_backend=pinned_backend, pinned_account=bound, poll=poll,
+                    prepared_backends=prepared_backends,
+                )
+                state = decision["state"]
+                if state == "prepare":
+                    candidate = decision["backend"]
+                    if runs_store.cancel_requested(run_id):
+                        return _cancel_terminal()
+                    inherited = order.get("model") if order.get("nativeSessionId") else None
+                    directory = catalog.prepare_dispatch(candidate, inherited_model=inherited)
+                    if directory and directory.get("refreshFailed"):
+                        queue_event("catalog_refresh_failed", backend=candidate,
+                                    diagnostics=sanitize_obj(directory["diagnostics"]))
+                    prepared_backends.add(candidate)
+                    dispatch_queue.resume_prepared(run_id)
+                    continue
+                prepared_backends.clear()
+                if state == "evicted":
+                    queue_event("evicted", errorCode=decision["error_code"],
+                                excludedAccounts=sorted(excluded), excludedBackends=sorted(excluded_backends))
+                    if next_model_account is not None and not bound:
+                        excluded.add(next_model_account)
+                        next_model_account = None
                         continue
-                    if state != "launch":
-                        raise ValueError(f"E_BAD_REPICK_STATE: repick_slot 返回非法 state: {state!r}")
-                    new_backend, account = decision["backend"], decision["account"]
-                    next_model_account = None
-                    if opt_err := _sync_order_for_backend(new_backend, account):
-                        if bound:
-                            return _terminal(opt_err, "原续聊配置当前不可用", account=bound)
-                        refusal = {"backend": new_backend, "account": account, "accepted": False,
-                                   "dispatchState": contract.NOT_SENT, "error_code": opt_err}
-                        attempts.append(refusal)
-                        if outcome_from_receipt(refusal).category == CATEGORY_EXECUTOR_UNAVAILABLE:
-                            excluded_backends.add(new_backend)
-                        else:
-                            excluded.add((new_backend, account))
-                        continue
-                    backend, adapter = new_backend, REGISTRY[new_backend]
-                    runs_store.set_queue_state(run_id, "running", backend=backend, account=account)
-
+                    if attempts:
+                        return _final(attempts[-1], accepted=False)
+                    if missing_models:
+                        return _terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE, account=bound)
+                    return _terminal(decision["error_code"], decision["error"], account=bound)
+                if state == "queued":
+                    runs_store.set_queue_state(run_id, "queued", position=decision.get("position"))
+                    if on_wait is not None:
+                        on_wait(decision["position"])
+                    wait_until = decision["waitUntil"]
+                    wait_key = (decision["position"], wait_until)
+                    if wait_key != last_wait:
+                        queue_event("queued", position=decision["position"], waitUntil=wait_until,
+                                    pinnedBackend=pinned_backend, pinnedAccount=bound)
+                        last_wait = wait_key
+                    delay = (min(max(0.0, wait_until - time.time()), dispatch_queue.ADMISSION_REFRESH_S)
+                             if wait_until else _POLL_INTERVAL_S)
+                    if not _poll_wait(run_dir, delay):
+                        return _cancel_terminal()
+                    continue
+                if state != "launch":
+                    raise ValueError(f"E_BAD_REPICK_STATE: repick_slot 返回非法 state: {state!r}")
+                new_backend, account = decision["backend"], decision["account"]
+                next_model_account = last_wait = None
+                if opt_err := _sync_order_for_backend(new_backend, account):
+                    queue_event("options_refused", backend=new_backend, account=account, errorCode=opt_err)
+                    if bound:
+                        return _terminal(opt_err, "原续聊配置当前不可用", account=bound)
+                    refusal = {"backend": new_backend, "account": account, "accepted": False,
+                               "dispatchState": contract.NOT_SENT, "error_code": opt_err,
+                               "error": f"执行者策略拒绝本轮配置（{opt_err}）"}
+                    attempts.append(refusal)
+                    if outcome_from_receipt(refusal).category == CATEGORY_EXECUTOR_UNAVAILABLE:
+                        excluded_backends.add(new_backend)
+                    else:
+                        excluded.add((new_backend, account))
+                    continue
+                backend, adapter = new_backend, REGISTRY[new_backend]
+                runs_store.set_queue_state(run_id, "running", backend=backend, account=account)
                 entry = _pool_entry(backend, account)
                 state = dispatch_queue.account_skip_state(backend, account)
                 remaining = state["busyUntil"] - time.time()
@@ -602,6 +657,8 @@ def orchestrate_order(
                         return result
                     kind, value = result
 
+                queue_event(kind, backend=backend, account=account, outcome=value,
+                            errorCode=attempts[-1].get("error_code") if attempts else None)
                 if kind == "next_model":
                     next_model_account = (backend, account)
                     dispatch_queue.defer_slot(run_id, 0, pinned_backend=backend, pinned_account=account)
@@ -613,45 +670,43 @@ def orchestrate_order(
                             "E_QUEUE_DEFER_LIMIT", "队列连续重排等待次数超限，已停止重试", account=account
                         )
                     dispatch_queue.defer_slot(run_id, value, pinned_backend=pinned_backend, pinned_account=bound)
-                elif bound:
-                    if value == CATEGORY_EXECUTOR_UNAVAILABLE:
-                        return _final(attempts[-1], accepted=False)
-                    if backend in missing_models:
-                        return _terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE, account=bound)
-                    if value in (CATEGORY_TRANSIENT, CATEGORY_RATE_LIMITED) and total_soft_retries < _MAX_TRANSIENT_PER_ACCOUNT:
-                        total_soft_retries += 1
-                        wait_s = max(1.0, min(120.0, dispatch_queue.account_skip_state(backend, account)["busyUntil"] - time.time()))
-                        dispatch_queue.defer_slot(run_id, wait_s, pinned_backend=pinned_backend, pinned_account=bound)
-                        continue
-                    return _terminal(_CONTINUE_ERROR_CODE, _CONTINUE_ERROR, account=bound)
-                elif value == CATEGORY_EXECUTOR_UNAVAILABLE:
-                    excluded_backends.add(backend)
-                elif value in (CATEGORY_ACCOUNT_UNAVAILABLE, CATEGORY_MODEL_UNAVAILABLE):
-                    excluded.add((backend, account))
-                elif value in (CATEGORY_TRANSIENT, CATEGORY_RATE_LIMITED):
+                    continue
+                if cap := _SOFT_ATTEMPTS_PER_ACCOUNT.get(value):
                     total_soft_retries += 1
                     counts = account_soft_fails.setdefault((backend, account), {})
                     counts[value] = counts.get(value, 0) + 1
-                    cap = _MAX_TRANSIENT_PER_ACCOUNT if value == CATEGORY_TRANSIENT else _MAX_RATE_LIMIT_PER_ACCOUNT
-                    if counts[value] >= cap:
+                    if total_soft_retries >= _MAX_TOTAL_SOFT_RETRIES or (bound and counts[value] >= cap):
+                        return _final(attempts[-1], accepted=False)
+                    if bound:
+                        busy_until = dispatch_queue.account_skip_state(backend, account)["busyUntil"]
+                        wait_s = max(1.0, min(120.0, busy_until - time.time()))
+                        queue_event("retry_wait", backend=backend, account=account, delay=wait_s)
+                        dispatch_queue.defer_slot(run_id, wait_s, pinned_backend=pinned_backend, pinned_account=bound)
+                    elif counts[value] >= cap:
                         excluded.add((backend, account))
-                    if total_soft_retries >= _MAX_TOTAL_SOFT_RETRIES:
-                        return _final(attempts[-1], accepted=False) if attempts else _terminal(
-                            "E_RETRY_EXHAUSTED", "暂态异常/限流重试次数已达上限，已停止重排"
-                        )
+                    continue
+                if bound:
+                    if attempts:
+                        return _final(attempts[-1], accepted=False)
+                    if backend in missing_models:
+                        return _terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE, account=bound)
+                    if value == CATEGORY_MODEL_UNAVAILABLE:
+                        return _terminal("E_ACCOUNT_MODEL_UNAVAILABLE", "原续聊模型当前不可用", account=bound)
+                    return _terminal("E_ACCOUNT_UNAVAILABLE", f"原续聊账号当前状态为 {state['status']}", account=bound)
+                if value == CATEGORY_EXECUTOR_UNAVAILABLE:
+                    excluded_backends.add(backend)
+                elif value in (CATEGORY_ACCOUNT_UNAVAILABLE, CATEGORY_MODEL_UNAVAILABLE):
+                    excluded.add((backend, account))
             return _cancel_terminal()
         finally:
             dispatch_queue.release_run(run_id)
 
-    if adapter.reply_only:
+    if adapter is not None and adapter.reply_only:
         return _run_web()
     pinned_account = str(order.get("pinnedAccount") or order.get("managedAccount") or "")
     if order.get("continueFrom") or pinned_account:
         bound = pinned_account or str(order.get("account") or "")
         if not bound:
             return _terminal("E_MANAGED_IDENTITY_UNVERIFIED", "续聊订单缺少可绑定的原账号，无法继续会话")
-        return _run_queue(bound, pinned_backend=backend, bound=bound)
-    return _run_queue(
-        str(order.get("account") or ""),
-        pinned_backend=str(order.get("pinnedBackend") or "") or None,
-    )
+        return _run_queue(pinned_backend=order.get("pinnedBackend") or backend, bound=bound)
+    return _run_queue(pinned_backend=order.get("pinnedBackend"))

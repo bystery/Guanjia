@@ -3,22 +3,30 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import os
+import queue
 import re
 import subprocess
+import threading
 import time
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, NotRequired, Protocol, TypedDict
+from typing import NamedTuple, NotRequired, TypedDict
 from urllib.parse import unquote, urlsplit
 
-from . import executor_contract
+from . import executor_contract, runs_store
 from .account_login import BrowserLogin
 from .dispatch_contract import (AccountBinding, DispatchReceipt, ExecutionProfile, NOT_SENT,
-                                derive_facts)
+                                derive_facts, merge_config_facts, normalize_model_id)
+from .fs_safety import read_json_dict
 from .install_paths import InstallPath, command_on_path, windows_install_candidates
 from .process_identity import end_process
+from .run_control import popen
 from .storage import write_json
 
 try:
@@ -40,7 +48,32 @@ BRIDGES_DIR = ASSETS_ROOT / "bridges"
 NODE = InstallPath("GUANJIA_NODE", command_on_path("node") or "node",
                    windows_install_candidates("nodejs", "node.exe"), ("node",))
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-_TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_-]{10,}[.=A-Za-z0-9_-]*")
+REDACTED = "[REDACTED]"
+_SECRET_NAME = (
+    r"authorization|auth|(?:set[_-]?)?cookie|(?:x[_-]?)?api[_-]?key|"
+    r"(?:(?:access|refresh|id|auth|oauth|security_oauth)[_-]?)?token|"
+    r"(?:(?:client|credential|zcode_credential)[_-]?)?secret|"
+    r"password|passwd|pwd|credentials?|(?:access|private)[_-]?key|bearer"
+)
+_SECRET_FIELD_RE = re.compile(
+    rf"""(?i)(\b(?:{_SECRET_NAME})\b["']?[ \t]*[:=][ \t]*)"""
+    r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|"""
+    r"""\[REDACTED\]|(?:bearer|basic)[ \t]+[^\s"',;&}\]]+|(?!\\["'])[^\s"',;&}\]]+)"""
+)
+_ESCAPED_SECRET_FIELD_RE = re.compile(
+    rf"""(?i)(\b(?:{_SECRET_NAME})\b(?:\\["']|["'])?[ \t]*[:=][ \t]*)(\\(["']))(?:(?!\\\3)[^\r\n])*\\\3"""
+)
+_SECRET_HEADER_RE = re.compile(
+    r"""(?im)(^[ \t]*(?:proxy-authorization|authorization|(?:set-)?cookie)[ \t]*:[ \t]*)[^\r\n]+"""
+    r"""|(\b(?:proxy-authorization|authorization|(?:set-)?cookie)[ \t]*:[ \t]*)[^\s"'\\][^"'\r\n\\]*"""
+)
+_SECRET_QUERY_RE = re.compile(
+    rf"""(?i)([?&](?:{_SECRET_NAME}|key)=)([^&#\s"'\\]+)"""
+)
+_SECRET_TOKEN_RE = re.compile(
+    r"eyJ[A-Za-z0-9_-]{10,}[.=A-Za-z0-9_-]*|\bsk-[A-Za-z0-9_-]{12,}|"
+    r"(?i:\bbearer[ \t]+[A-Za-z0-9._~+/=-]+)"
+)
 
 Run = Callable[[str, Path, Path, ExecutionProfile, int | None], DispatchReceipt]
 
@@ -69,6 +102,33 @@ class ModelDiscovery(NamedTuple):
     diagnostics: list
 
 Discover = Callable[[list[AccountBinding]], tuple[list[ModelRecord], int, str] | ModelDiscovery]
+
+def discover_models(pool: list, discover: Callable, source: str, *, offer_flags=("selectable",)) -> ModelDiscovery:
+    """Collect account observations and combine their offers by model ID."""
+    rows, diagnostics = {}, []
+    unknown = 0
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        for offers, unverified, diagnostic in executor.map(discover, pool):
+            unknown += int(unverified)
+            if diagnostic is not None:
+                diagnostics.append(diagnostic)
+            for model, name, offer in offers:
+                row = rows.setdefault(model, {"id": model, "name": name, "offers": []})
+                row["offers"].append(offer)
+    for row in rows.values():
+        for flag in offer_flags:
+            row[flag] = any(offer[flag] for offer in row["offers"])
+    return ModelDiscovery(list(rows.values()), unknown, source, diagnostics)
+
+
+def merge_project_verification(config: dict, receipt: dict) -> dict:
+    status = (receipt.get("verification") or {}).get("project")
+    if status not in ("unverified", "mismatch"):
+        return config
+    detail = ("原生项目路径与订单 cwd 不一致，续聊身份核验会拒绝" if status == "mismatch"
+              else "原生项目路径未回读，项目身份未确认")
+    return merge_config_facts(config, {"status": status, "detail": detail})
+
 
 @dataclass(frozen=True)
 class CatalogPolicy:
@@ -120,25 +180,6 @@ def reply_fields(reply, source: str, complete: bool, *, partial=None, stream_cha
         "partialReply": bool(text) and not complete if partial is None else bool(partial),
         "streamChars": stream_chars if type(stream_chars) is int and stream_chars >= 0 else len(text),
     }
-
-
-class ExecutorAdapter(Protocol):
-    """Formal adapter contract satisfied by all registered executors."""
-
-    default_model: str | None
-    default_account: str
-    reply_only: bool
-    native_accounts_only: bool
-    managed_account_selection: bool
-    managed_efforts: tuple[str, ...]
-    can_set_context: bool
-    display_name: str
-
-    def installed(self) -> bool: ...
-    def availability(self) -> dict: ...
-    def default_pool(self) -> list: ...
-    def parse_model(self, model: str) -> tuple[str, str | None]: ...
-    def classify_outcome(self, receipt: dict, *, has_side_effect: bool = False) -> executor_contract.TurnOutcome: ...
 
 
 @dataclass(frozen=True)
@@ -244,7 +285,169 @@ class Backend:
         return hashlib.sha256(json.dumps(evidence).encode()).hexdigest()
 
 def redact(value):
-    return _TOKEN_RE.sub("eyJ<redacted>", str(value)) if value else value
+    """Redact free text. Use sanitize_obj for parsed protocol payloads."""
+    if not value:
+        return value
+
+    def replace_field(match: re.Match) -> str:
+        original = match[0][len(match[1]):]
+        quote = original[0] if original[0] in ("'", '"') else ""
+        return f"{match[1]}{quote}{REDACTED}{quote}"
+
+    text = _ESCAPED_SECRET_FIELD_RE.sub(lambda match: match[1] + match[2] + REDACTED + match[2], str(value))
+    text = _SECRET_HEADER_RE.sub(lambda match: (match[1] or match[2]) + REDACTED, text)
+    text = _SECRET_QUERY_RE.sub(rf"\g<1>{REDACTED}", text)
+    text = _SECRET_FIELD_RE.sub(replace_field, text)
+    return _SECRET_TOKEN_RE.sub(REDACTED, text)
+
+
+_SENSITIVE_KEY_PARTS = (
+    "token", "cookie", "password", "passwd", "secret", "credential",
+    "authorization", "api_key", "apikey", "access_key", "private_key",
+)
+
+
+def sanitize_obj(obj):
+    """Redact structured diagnostics while retaining their JSON shape."""
+    if isinstance(obj, dict):
+        cleaned = {}
+        for key, value in obj.items():
+            name = str(key).casefold().replace("-", "_")
+            sensitive = name in ("auth", "bearer", "pwd") or any(part in name for part in _SENSITIVE_KEY_PARTS)
+            cleaned[key] = REDACTED if sensitive else sanitize_obj(value)
+        return cleaned
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_obj(value) for value in obj]
+    return redact(obj) if isinstance(obj, str) else obj
+
+
+class NativeTurnFiles:
+    """Observe stop requests and persist progress for one native turn."""
+
+    def __init__(self, run_dir: Path):
+        self.run_id = run_dir.name
+        self.progress_path = run_dir / "native-turn.json"
+        self._progress_error = None
+
+    def cancel_requested(self) -> bool:
+        return runs_store.cancel_requested(self.run_id)
+
+    def read_progress(self) -> dict:
+        return read_json_dict(self.progress_path)
+
+    def write_progress(self, **fields) -> None:
+        try:
+            write_json(self.progress_path, {"updatedAt": time.time(), **fields})
+        except OSError as exc:
+            detail = redact(str(exc))
+            if detail != self._progress_error:
+                logging.getLogger(__name__).warning("Native progress unavailable at %s: %s: %s",
+                                                    self.progress_path, type(exc).__name__, detail)
+            self._progress_error = detail
+
+
+class JsonLineSession:
+    """Own a child's NDJSON frame queue, stdio logs and process shutdown."""
+
+    def __init__(self, proc: subprocess.Popen, io_log: Path | None = None):
+        self.proc = proc
+        self._frames = queue.SimpleQueue()
+        self._eof = False
+        self._stderr = deque(maxlen=64)
+        self._log_lock = threading.Lock()
+        self._io_log = io_log
+        self._readers = (
+            threading.Thread(target=self._read_stdout, daemon=True),
+            threading.Thread(target=self._read_stderr, daemon=True),
+        )
+        for reader in self._readers:
+            reader.start()
+
+    @staticmethod
+    def _line(raw: bytes | str) -> str:
+        return (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw).rstrip("\r\n")
+
+    def _log(self, direction: str, line: str) -> None:
+        with self._log_lock:
+            if self._io_log is None:
+                return
+            try:
+                with self._io_log.open("a", encoding="utf-8") as handle:
+                    handle.write(f"{direction} {line}\n")
+            except OSError as exc:
+                logging.getLogger(__name__).warning("Native I/O log unavailable at %s: %s: %s",
+                                                    self._io_log, type(exc).__name__, redact(str(exc)))
+                self._io_log = None
+
+    def _read_stdout(self) -> None:
+        try:
+            for raw in self.proc.stdout:
+                line = self._line(raw)
+                if not line.strip():
+                    continue
+                try:
+                    frame = json.loads(line)
+                except json.JSONDecodeError:
+                    self._log("<", redact(line))
+                    continue
+                if self._io_log is not None:
+                    self._log("<", json.dumps(sanitize_obj(frame), ensure_ascii=False))
+                if isinstance(frame, dict):
+                    self._frames.put(frame)
+        except (OSError, ValueError) as exc:
+            self._frames.put(exc)
+        finally:
+            self._frames.put(None)
+
+    def _read_stderr(self) -> None:
+        try:
+            for raw in self.proc.stderr:
+                line = self._line(raw)
+                if line.strip():
+                    cleaned = redact(line)
+                    self._stderr.append(cleaned)
+                    self._log("!", cleaned)
+        except (OSError, ValueError) as exc:
+            self._stderr.append(f"{type(exc).__name__}: {redact(str(exc))}")
+
+    def receive(self, timeout: float | None = None) -> dict | None:
+        if self._eof:
+            return None
+        frame = self._frames.get(timeout=timeout)
+        if isinstance(frame, Exception):
+            raise OSError(f"Native stdout read failed: {type(frame).__name__}: {redact(str(frame))}") from frame
+        self._eof = frame is None
+        return frame
+
+    def send(self, payload: dict) -> None:
+        line = json.dumps(payload, ensure_ascii=False)
+        data = line + "\n"
+        self.proc.stdin.write(data.encode("utf-8") if getattr(self.proc.stdin, "encoding", None) is None else data)
+        self.proc.stdin.flush()
+        if self._io_log is not None:
+            self._log(">", json.dumps(sanitize_obj(payload), ensure_ascii=False))
+
+    def stderr_preview(self) -> str:
+        return "\n".join(self._stderr.copy()).strip()
+
+    def close(self, *, grace: float) -> str:
+        try:
+            try:
+                if self.proc.stdin is not None:
+                    self.proc.stdin.close()
+            except BrokenPipeError:
+                pass  # The child may already have closed its side of stdin.
+            try:
+                self.proc.wait(timeout=grace)
+                return "exited"
+            except subprocess.TimeoutExpired:
+                return end_process(self.proc)
+        finally:
+            for reader in self._readers:
+                reader.join(timeout=1)
+            for pipe in (self.proc.stdout, self.proc.stderr):
+                pipe.close()
+
 
 def native_path(raw) -> Path | None:
     """原生回读路径归一：Windows 绝对路径、/D:/ URI 路径、file:// URI、百分号转义。
@@ -302,42 +505,48 @@ def cmdline_transport_error(args) -> dict | None:
                       f"{WIN_CMDLINE_LIMIT} 个 UTF-16 代码单元，含终止符）；未发送、未裁剪。请改用支持 stdin/文件输入的"
                       "执行者，或在本轮目标中精简后重试。")}
 
-def merge_attachments(prompt: str, attachments) -> tuple[str, dict | None]:
-    """CLI 侧：附带文件绝对路径以「随单附带文件」清单完整并入 prompt（不截断不摘要）。
+def verify_project(receipt: dict, requested, observed) -> bool:
+    match = same_path(observed, requested)
+    receipt["projectVerified"] = match
+    receipt.setdefault("verification", {})["project"] = "match" if match else "mismatch" if observed else "unverified"
+    return match
 
-    文件不可读/非绝对路径 → not_sent 明确报错，绝不缺材料静默发送。
-    """
-    if not attachments:
-        return prompt, None
-    if not isinstance(attachments, (list, tuple)):
-        return "", {"accepted": False, "dispatchState": NOT_SENT, "error_code": "E_ATTACHMENT_INVALID",
-                    "error": "attachments 必须是绝对路径数组"}
-    lines = []
-    for raw in attachments:
-        path = Path(raw) if isinstance(raw, str) and raw.strip() else None
-        if path is None or not path.is_absolute():
-            return "", {"accepted": False, "dispatchState": NOT_SENT, "error_code": "E_ATTACHMENT_INVALID",
-                        "error": f"授权材料必须是绝对路径: {raw!r}"}
-        try:
-            if not path.is_file():
-                raise OSError("不是可读文件")
-            with path.open("rb") as handle:
-                handle.read(1)
-        except OSError as exc:
-            return "", {"accepted": False, "dispatchState": NOT_SENT, "error_code": "E_ATTACHMENT_UNREADABLE",
-                        "error": f"授权材料不可读: {path}（{exc}）"}
-        lines.append(f"- {path}")
-    merged = (f"{prompt}\n\n【随单附带文件】\n以下附带文件已随本任务一并给出（完整清单共 "
-              f"{len(lines)} 项），请一并查看；同时可按需查阅工作目录内其他相关文件：\n" + "\n".join(lines))
-    return merged, None
 
-def attach_facts(receipt: dict, *, requested_model: str | None = None,
-                 acceptance: dict | None = None) -> dict:
-    """缺 facts 时按权威推导补齐；已有更丰富原生证据的 facts 不覆盖。"""
-    if "facts" not in receipt:
-        enriched = {**receipt, "requestedModel": requested_model or receipt.get("requestedModel")}
-        receipt["facts"] = derive_facts(enriched, acceptance)
+def attach_facts(receipt: dict, *, requested_model: str | None = None, acceptance: dict | None = None,
+                 requested_permission: str | None = None, require_permission: bool = False,
+                 requested_provider: str | None = None, model_aliases: tuple[str, ...] = (),
+                 execution: dict | None = None, credential_fingerprint: str | None = None) -> dict:
+    """Finish an adapter receipt with centrally derived configuration and execution facts."""
+    if credential_fingerprint is not None:
+        receipt["managedCredentialFingerprint"] = credential_fingerprint
+    effective = receipt.get("effectiveConfig") or {}
+    enriched = {**receipt, "requestedModel": requested_model or receipt.get("requestedModel")}
+    facts = derive_facts(enriched, acceptance)
+    observed_model = effective.get("modelId")
+    if facts["config"]["status"] == "mismatch" and model_aliases:
+        if normalize_model_id(observed_model) in map(normalize_model_id, model_aliases):
+            facts["config"] = {"status": "match",
+                              "detail": f"模型回读与请求一致（请求 {requested_model}，回读 {observed_model}，思考档变体）"}
+    config = facts["config"]
+    observed_provider = effective.get("providerId")
+    if (config["status"] == "match" and requested_provider and isinstance(observed_provider, str)
+            and observed_provider and normalize_model_id(observed_provider) != normalize_model_id(requested_provider)):
+        config = {"status": "mismatch",
+                  "detail": f"配置不符合要求：请求提供商 {requested_provider}，回读 {observed_provider}"}
+    config = merge_project_verification(config, receipt)
+    if requested_permission:
+        observed = effective.get("permissionMode") or receipt.get("effectivePermissionMode")
+        if observed and observed != requested_permission:
+            config = merge_config_facts(config, {"status": "mismatch",
+                "detail": f"配置不符合要求：请求权限档 {requested_permission}，回读 {observed}"})
+        elif require_permission and not observed:
+            config = merge_config_facts(config, {"status": "unverified", "detail": "权限档未回读，无法确认配置符合"})
+    facts["config"] = config
+    if execution is not None:
+        facts["execution"] = execution
+    receipt["facts"] = facts
     return receipt
+
 
 LOCAL_WAIT_UNCONFIRMED = "E_LOCAL_WAIT_UNCONFIRMED"
 LOCAL_WAIT_MESSAGE = "本次本地观察未确认，远端可能仍在执行，继续查询同一 runId"
@@ -431,12 +640,12 @@ def driver_result_receipt(result: dict | None, *, stdout: str, stderr: str, exit
     logs = write_io_logs(log_base, stdout, stderr)
     if result is None:
         return {"accepted": False, "error_code": "E_DRIVER_OUTPUT_INVALID",
-                "error": (f"driver output invalid; stdout_tail={redact(stdout[-400:])}; "
-                          f"stderr_tail={redact(stderr[-400:])}; stdout_log={logs['stdout_log']}"),
+                "error": (f"driver output invalid; stdout_tail={redact(stdout)[-400:]}; "
+                          f"stderr_tail={redact(stderr)[-400:]}; stdout_log={logs['stdout_log']}"),
                 "elapsed_ms": elapsed_ms, "exit_code": exit_code, **logs}
     result["elapsed_ms"] = result.get("elapsed_ms") or elapsed_ms
     result["exit_code"] = exit_code
-    result["stderr_tail"] = redact(stderr[-600:]) or None
+    result["stderr_tail"] = redact(stderr)[-600:] or None
     result.update(logs)
   # 退出码与结构化回执交叉校验：驱动声称 accepted 却非零退出
   # （打印结果后崩溃等）→ 终态降级 unknown，不伪造 completed。
@@ -448,18 +657,49 @@ def driver_result_receipt(result: dict | None, *, stdout: str, stderr: str, exit
                            + f"（驱动回执 accepted 但退出码 {exit_code} 非零，终态降级 unknown，继续查询同一 runId）").strip()
     return result
 
-def run_driver(driver: str, cfg_path: Path, cfg: dict, timeout_s: int | None = None, *, on_spawn=None) -> dict:
+def _wait_driver(proc, timeout_s, cancel_requested, cancel_pipe):
+    if cancel_requested is None:
+        return proc.communicate(timeout=timeout_s)
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
+    while True:
+        if not cancel_pipe.closed and cancel_requested():
+            try:
+                cancel_pipe.write(b"cancel\n")
+            except BrokenPipeError:
+                logging.getLogger(__name__).warning("Driver %s closed its cancellation pipe", proc.pid)
+            finally:
+                cancel_pipe.close()
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout_s)
+        try:
+            return proc.communicate(timeout=0.25 if remaining is None else min(0.25, remaining))
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def run_driver(driver: str, cfg_path: Path, cfg: dict, timeout_s: int | None = None, *,
+               on_spawn=None, cancel_requested: Callable[[], bool] | None = None) -> dict:
     """派工给 drivers/*.mjs 薄驱动。驱动 stdout 只输出机器结果 JSON，stderr 诊断。
     timeout_s=None 完成驱动：subprocess 等待不带截止，进程退出即完成事件。"""
     write_json(cfg_path, cfg)
     t0 = time.monotonic()
     try:
-        with subprocess.Popen([NODE.require(), str(DRIVERS_DIR / driver), str(cfg_path)],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW) as proc:
+        with ExitStack() as stack:
+            driver_input = cancel_pipe = None
+            if cancel_requested is not None:
+                read_fd, write_fd = os.pipe()
+                driver_input = stack.enter_context(os.fdopen(read_fd, "rb"))
+                cancel_pipe = stack.enter_context(os.fdopen(write_fd, "wb", buffering=0))
+            proc = stack.enter_context(popen([NODE.require(), str(DRIVERS_DIR / driver), str(cfg_path)],
+                                            stdin=driver_input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            creationflags=NO_WINDOW))
+            if driver_input is not None:
+                driver_input.close()
             try:
                 if on_spawn is not None:
                     on_spawn(proc.pid)
-                stdout, stderr = proc.communicate(timeout=timeout_s)
+                stdout, stderr = _wait_driver(proc, timeout_s, cancel_requested, cancel_pipe)
             except subprocess.TimeoutExpired as exc:
                 end_process(proc)
                 exc.stdout, exc.stderr = proc.communicate()
@@ -469,11 +709,9 @@ def run_driver(driver: str, cfg_path: Path, cfg: dict, timeout_s: int | None = N
                 proc.communicate()
                 raise
     except subprocess.TimeoutExpired as exc:
-        return attach_facts({**timeout_receipt(t0, timeout_s), **timeout_logs(cfg_path, exc)},
-                            requested_model=cfg.get("model"))
+        return {**timeout_receipt(t0, timeout_s), **timeout_logs(cfg_path, exc)}
     out = stdout.decode("utf-8", "replace")
     err = stderr.decode("utf-8", "replace")
     elapsed = int((time.monotonic() - t0) * 1000)
-    return attach_facts(driver_result_receipt(parse_driver_output(out), stdout=out, stderr=err,
-                                              exit_code=proc.returncode, elapsed_ms=elapsed, log_base=cfg_path),
-                        requested_model=cfg.get("model"))
+    return driver_result_receipt(parse_driver_output(out), stdout=out, stderr=err,
+                                 exit_code=proc.returncode, elapsed_ms=elapsed, log_base=cfg_path)

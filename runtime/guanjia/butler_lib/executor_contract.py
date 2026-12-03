@@ -202,6 +202,13 @@ def outcome_from_receipt(
                       ("error_code", "providerCode", "providerBusinessCode")}
     reason = _reason(receipt)
     rate_limited = code == RATE_LIMITED or _has_429_marker(receipt)
+    model_unavailable = code in _MODEL_UNAVAILABLE_CODES or (
+        state == NOT_SENT and QuotaDenial.from_receipt(receipt) is not None
+    )
+    # Structured exhausted or model-scoped evidence survives a generic HTTP 429.
+    confirmed_model_limit = model_unavailable and (
+        receipt.get("quotaKind") == "exhausted" or model_scoped_only(receipt)
+    )
     status = next((str(receipt[key]).removeprefix("HTTP ") for key in _429_STATUS_KEYS
                    if key in receipt and str(receipt[key]).removeprefix("HTTP ").isdigit()), "")
     transient = (code in ("E_BACKEND_TRANSIENT", "E_NATIVE_SESSION_CLOSED", "E_NETWORK_ERROR",
@@ -218,15 +225,10 @@ def outcome_from_receipt(
     elif (receipt.get("isQueued") is True or "10605" in provider_codes
           or code == "E_BACKEND_QUEUED"):
         category = CATEGORY_QUEUED
-    elif rate_limited and any(marker in " ".join(
-            str(receipt.get(key) or "") for key in ("reason", "error", "detail", "providerCode")
-            ).casefold() for marker in ("concurrency", "并发")):
+    elif (rate_limited and not confirmed_model_limit) or (state == NOT_SENT and code in _ACCOUNT_HOLD_CODES):
         category = CATEGORY_RATE_LIMITED
-    elif (code in _MODEL_UNAVAILABLE_CODES
-          or (state == NOT_SENT and QuotaDenial.from_receipt(receipt))):
+    elif model_unavailable:
         category = CATEGORY_MODEL_UNAVAILABLE
-    elif rate_limited or (state == NOT_SENT and code in _ACCOUNT_HOLD_CODES):
-        category = CATEGORY_RATE_LIMITED
     elif state == NOT_SENT and code in _EXECUTOR_REFUSAL_CODES:
         category = CATEGORY_EXECUTOR_UNAVAILABLE
     elif code in _ACCOUNT_UNAVAILABLE_CODES or code in extra_account_codes:

@@ -16,17 +16,16 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import runs_store
+from . import run_control, runs_store
 from .runtime_config import data_dir as _data_dir
 from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NODE,
-                              Backend, CatalogPolicy, ModelDiscovery)
+                              Backend, CatalogPolicy, ModelDiscovery, redact)
 from .dispatch_contract import (BACKEND_UNAVAILABLE, CANCELLED, COMPLETED, NOT_SENT, UNKNOWN,
-                                QUOTA_PROMPT_REPLY_WARNING, DispatchReceipt, ExecutionProfile,
-                                detect_quota_prompt_reply)
+                                DispatchReceipt, ExecutionProfile)
 from .web_browser import deepseek, gemini, transport
 from .web_browser.cdp_stream import (CdpError, CommandTimeout, ConditionContractError,
                                      SessionClosed)
-from .web_browser.evidence import EvidenceStore, build_evidence_payload, sanitize_text
+from .web_browser.evidence import EvidenceStore, build_evidence_payload
 from .web_browser.identity import sha256_text
 from .web_browser.journal import RECONCILABLE_STATES, SCHEMA_JOURNAL, SendJournal
 from .web_browser.lifecycle import (STATUS_BLOCKED, STATUS_FAILED, STATUS_FINISHED,
@@ -45,34 +44,6 @@ _NO_TAB_STATES = ("observed", "failed", "interrupted")
 SITE_ADAPTERS = {"deepseek": deepseek.DeepSeekAdapter,
                  "gemini": gemini.GeminiAdapter}
 
-
-def inline_attachment_contract_text() -> str:
-    """网页执行者附件契约文案（单一事实源：数值与通路取自各适配器
-    upload_capability 声明与 ChatLifecycle 公开内联预算常量，接口层不复写
-    数值、防漂移）。供 MCP schema 的 attachments description 与使用文档引用；
-    未声明任何附件通路的站点不出现在文案里。"""
-    clauses: list[str] = []
-    for site, adapter_cls in SITE_ADAPTERS.items():
-        cap = getattr(adapter_cls, "upload_capability", None)
-        cap = cap if isinstance(cap, dict) else {}
-        parts: list[str] = []
-        if cap.get("native_upload") is True:
-            native = "材料经站点原生上传（类型以页面活体 accept 清单为准）"
-            if cap.get("inline_text") is True:
-                native += "；上传入口未挂载时自动回退内联"
-            parts.append(native)
-        if cap.get("inline_text") is not True:
-            if parts:
-                clauses.append("%s：%s" % (site, "；".join(parts)))
-            continue
-        limit = int(cap.get("inline_text_max_total_bytes")
-                    or ChatLifecycle.INLINE_TEXT_MAX_TOTAL_BYTES)
-        parts.append("回退/纯内联通路：文本材料随正文内联送达，≤%d 个文件、"
-                     "总量 ≤%dKB、后缀须在纯文本白名单内（该预算属粘贴通路，"
-                     "非站点限制）"
-                     % (ChatLifecycle.INLINE_TEXT_MAX_FILES, limit // 1024))
-        clauses.append("%s：%s" % (site, "；".join(parts)))
-    return "；".join(clauses)
 
 # CDP target ids are opaque [A-Za-z0-9_-] tokens; anything else is rejected before
 # it can reach a /json/ URL or a devtools WS path (order-carried value = untrusted).
@@ -107,7 +78,7 @@ def _discover_web(_pool: list) -> ModelDiscovery:
 
 
 # ---------------------------------------------------------------------------
-# diagnostics helpers (⑧: accurate type + stage + sanitized cause + file path)
+# Diagnostics with exception type, stage, sanitized cause, and log path
 # ---------------------------------------------------------------------------
 
 def _classify(exc: Exception) -> str:
@@ -144,7 +115,7 @@ def _safe_error(stage: str, exc: Exception) -> str:
     sanitized detail lives in diagnostics.log (local controlled directory).
     """
     raw = "%s: %s" % (type(exc).__name__, exc)
-    return "stage=%s %s" % (stage, sanitize_text(raw)[:400])
+    return "stage=%s %s" % (stage, redact(raw)[:400])
 
 
 def _origin(url: str) -> str:
@@ -153,7 +124,7 @@ def _origin(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# tab resolution + lifecycle consultation (①②⑦)
+# Tab resolution and consultation lifecycle
 # ---------------------------------------------------------------------------
 
 async def _tab_alive(port: int, target_id: str, origin: str, evidence: EvidenceStore) -> bool:
@@ -176,17 +147,38 @@ async def _consult(adapter_class, port: int, conversation_url: str, recorded_tar
                    timeout_s, resume: bool, tab_info: dict, *, attachments=None):
     """Resolve the tab (reuse recorded when alive, else open the conversation),
     then drive ChatLifecycle. ``tab_info`` is updated in place so the caller's
-    cleanup knows exactly which tab we opened (①: only temporary tabs close)."""
+    cleanup can close only tabs opened for this run."""
     with ExitStack() as interaction, ExitStack() as conversation:
         chat_id = adapter_class.chat_id_from_url(conversation_url)
         if chat_id:
             _lock_conversation(conversation, adapter_class.site_id, chat_id, evidence)
         if not resume:
             interaction.enter_context(_site_dispatch_lock(adapter_class.site_id, evidence))
+        run_control.check()
         return await _consult_tab(
             adapter_class, port, conversation_url, recorded_target_id, prompt, request_id,
             evidence, timeout_s, resume, tab_info, interaction, conversation, chat_id, attachments=attachments,
         )
+
+
+async def _consult_with_watchdog(*args, **kwargs):
+    if run_control.current() is None:
+        return await _consult(*args, **kwargs)
+    run_control.check()
+    task = asyncio.create_task(_consult(*args, **kwargs))
+    try:
+        while True:
+            done, _ = await asyncio.wait((task,), timeout=0.25)
+            if done:
+                return task.result()
+            run_control.check()
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 async def _consult_tab(adapter_class, port: int, conversation_url: str, recorded_target_id,
@@ -220,7 +212,7 @@ async def _consult_tab(adapter_class, port: int, conversation_url: str, recorded
         lc = ChatLifecycle(adapter, evidence=evidence, timeout_s=timeout_s, interval_s=0.4,
                            on_bound=finish_interaction)
         if resume:
-  # ② reconcile the original chat by identity; NEVER resends.
+            # Reconcile the original chat by identity without resending the prompt.
             return await lc.recover(prompt=prompt, request_id=request_id)
   # continue 模式的会话身份钉子：期望 chatId 由适配器从记录的会话 URL 解析；
   # 新对话（基址 /app）解析为 None，生命周期层自然跳过该门。
@@ -234,13 +226,17 @@ async def _consult_tab(adapter_class, port: int, conversation_url: str, recorded
                             expected_chat_id=chat_id)
 
 
-_SITE_LOCK_TIMEOUT_S = 600.0
-# 查询侧对账处于 MCP 同步工具循环内，需短超时防止阻塞宿主工具调用；全新派工仍用 600s/480s
+_OBSERVATION_LOCK_TIMEOUT_S = 600.0
+# 查询侧对账在 MCP 同步工具内使用较短的观察窗口。
 _RECONCILE_LOCK_TIMEOUT_S = 5.0
 _RECONCILE_OBSERVE_TIMEOUT_S = 15.0
 
-class _SiteLockTimeout(TimeoutError):
-    """区分 site_lock 排队超时与 consult 执行期超时（后者交由 _classify 处理）。"""
+class _SiteBusy(TimeoutError):
+    pass
+
+
+class _ConversationBusy(TimeoutError):
+    pass
 
 
 def _lock_conversation(stack: ExitStack, site: str, chat_id: str,
@@ -252,7 +248,7 @@ def _lock_conversation(stack: ExitStack, site: str, chat_id: str,
     except TimeoutError as exc:
         if evidence is not None:
             evidence.log("conversation lock busy: %s" % exc)
-        raise _SiteLockTimeout(str(exc)) from exc
+        raise _ConversationBusy(str(exc)) from exc
 
 
 @contextmanager
@@ -261,10 +257,10 @@ def _site_dispatch_lock(site: str, evidence: EvidenceStore):
     lock_path = _data_dir() / "locks" / ("web-%s.lock" % site)
     with ExitStack() as lock:
         try:
-            lock.enter_context(site_lock(lock_path, timeout_s=_SITE_LOCK_TIMEOUT_S))
+            lock.enter_context(site_lock(lock_path, timeout_s=0))
         except TimeoutError as exc:
-            evidence.log("site interaction lock timeout: %s" % exc)
-            raise _SiteLockTimeout(str(exc)) from exc
+            evidence.log("site interaction lock busy: %s" % exc)
+            raise _SiteBusy(str(exc)) from exc
         yield
 
 
@@ -295,8 +291,7 @@ def _record_port(journal_path: Path, port, target_id=None) -> None:
 
 def _previous_record(run_dir: Path, profile: ExecutionProfile):
     """Recorded targetId from the previous run (continue mode without an explicit
-    targetId). Only reused when it matches the EXPLICIT conversation reference —
-    we never guess which conversation to continue (⑦)."""
+    targetId). Reuse it only when it matches the explicit conversation reference."""
     prev = profile.get("managedPreviousRunId")
     native = profile.get("nativeSessionId")
     if not prev or not native:
@@ -311,7 +306,7 @@ def _previous_record(run_dir: Path, profile: ExecutionProfile):
 
 
 # ---------------------------------------------------------------------------
-# verbatim prompt integrity (④)
+# Verbatim prompt integrity
 # ---------------------------------------------------------------------------
 
 def _verbatim_error(evidence: EvidenceStore, journal_path: Path, prompt: str):
@@ -336,7 +331,7 @@ def _verbatim_error(evidence: EvidenceStore, journal_path: Path, prompt: str):
 
 
 # ---------------------------------------------------------------------------
-# evidence persistence for non-finished outcomes (⑥)
+# Evidence persistence for unfinished runs
 # ---------------------------------------------------------------------------
 
 def _persist_outcome(evidence: EvidenceStore, result, journal_path: Path) -> None:
@@ -352,9 +347,8 @@ def _persist_outcome(evidence: EvidenceStore, result, journal_path: Path) -> Non
   # cached result carries no raw_html, so rewriting would erase reply.html).
         if result.reply_text or result.raw_html:
             evidence.write_reply(result.reply_text or "", result.raw_html or "")
-  # ⑧ never swallow the cause: record the classified outcome + sanitized
-  # error in diagnostics.log for every non-finished run (the core only
-  # logs the unknown branch; blocked/failed/interrupted are logged here).
+        # Record the outcome and sanitized error in diagnostics.log. The lifecycle
+        # already logs unknown outcomes; this also covers blocked, failed, and interrupted runs.
         evidence.log("outcome status=%s error_code=%s error=%s"
                      % (result.status, result.error_code, result.error or ""))
         evidence.write_evidence(build_evidence_payload(
@@ -365,7 +359,7 @@ def _persist_outcome(evidence: EvidenceStore, result, journal_path: Path) -> Non
 
 
 # ---------------------------------------------------------------------------
-# status mapping (⑤) + tab-close decision (①)
+# Status mapping and tab cleanup
 # ---------------------------------------------------------------------------
 
 def _close_decision(status, opened: bool, journal) -> bool:
@@ -407,17 +401,9 @@ def _receipt(result, evidence: EvidenceStore, journal_path: Path) -> DispatchRec
 
     if status == STATUS_FINISHED:
         # Empty extracted text with intact raw HTML (e.g., formula/table/code replies) is valid.
-        receipt = {"accepted": True, "dispatchState": COMPLETED, "requestAccepted": True,
-                   **_reply_integrity(result.reply_text, complete=True),
-                   "contentPreserved": bool(result.content_preserved), **common}
-        quota_warning = detect_quota_prompt_reply(result.reply_text)
-        if quota_warning is not None:
-            receipt["warnings"] = [*(common.get("warnings") or []), {
-                "code": "W_QUOTA_PROMPT_REPLY", "message": QUOTA_PROMPT_REPLY_WARNING, **quota_warning,
-            }]
-            evidence.log("quota-prompt suspected: pattern=%s snippet=%r"
-                         % (quota_warning["matchedPattern"], quota_warning["snippet"]))
-        return receipt
+        return {"accepted": True, "dispatchState": COMPLETED, "requestAccepted": True,
+                **_reply_integrity(result.reply_text, complete=True),
+                "contentPreserved": bool(result.content_preserved), **common}
 
     if status == STATUS_OBSERVATION_UNKNOWN:
   # incomplete / delivery unknown: remote may still be generating. Keep the
@@ -564,7 +550,7 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
                 "error": "网页执行者仅使用网页当前设置；不接受模型或思考档参数，请移除后重派（模型与思考档请在网页界面设置）"}
 
     run_dir = Path(run_dir)
-    evidence = EvidenceStore(run_dir)  # ⑥ creates run_dir/browser/
+    evidence = EvidenceStore(run_dir)  # Creates run_dir/browser/.
     journal_path = evidence.journal_path
     request_id = run_dir.name
     stage = "init"
@@ -579,7 +565,7 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
         existing = SendJournal.load(journal_path)
         resume = existing is not None and existing.may_have_sent
 
-  # ② terminal/cached journals recover with ZERO browser operations.
+        # Recover cached terminal outcomes directly from the journal.
         if resume and existing.state in _NO_TAB_STATES:
             stage = "recover_cached"
             evidence.log("cached/terminal recovery state=%s (zero browser ops, no resend)" % existing.state)
@@ -588,9 +574,8 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
             _persist_outcome(evidence, result, journal_path)
             return _receipt(result, evidence, journal_path)
 
-  # ⑦ resolve mode + recorded conversation/target. Web continuation is
-  # order-driven: conversationId arrives as profile nativeSessionId, with
-  # an optional explicit targetId (else the previous run's recorded tab).
+        # The order supplies conversationId as profile nativeSessionId.
+        # If targetId is absent, use the tab recorded by the previous run.
   # continueFrom/managedSession never apply (reply_only, managed_run=None).
         recorded_target = None
         if resume:
@@ -623,27 +608,25 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
                      % (mode, conversation_url, recorded_target, resume))
 
         stage = "consult"
-  # 同站排队：同一站点同时只允许一个 run 驱动页面（跨进程文件锁，
-  # OS 在持锁进程退出时自动释放）；跨站不受影响。排队超时 → 诚实回执。
         site = getattr(adapter_class, "site_id", "") or "web"
         try:
-            result = asyncio.run(_consult(adapter_class, port, conversation_url, recorded_target,
-                                          prompt, request_id, evidence, timeout_s, resume, tab_info,
-                                          attachments=attachments))
-        except _SiteLockTimeout:
-  # 只拦截排队超时（锁从未获得 = 确实未开页面、未发送）；consult 执行期
-  # 的 TimeoutError 原样穿透，由 _classify → E_BROWSER_TIMEOUT 如实上报。
-            result = LifecycleResult(ok=False, status=STATUS_BLOCKED, site=site,
-                                     request_id=request_id,
-                                     error_code="E_SITE_QUEUE_TIMEOUT",
-                                     error="同一站点已有派工在执行，排队 %ds 未获得执行权"
-                                           "（未打开页面、未发送）；跨站点派工不受影响，可稍后重试"
-                                           % int(_SITE_LOCK_TIMEOUT_S))
+            result = asyncio.run(_consult_with_watchdog(
+                adapter_class, port, conversation_url, recorded_target, prompt, request_id,
+                evidence, timeout_s, resume, tab_info, attachments=attachments,
+            ))
+        except (_SiteBusy, _ConversationBusy) as exc:
+            same_chat = isinstance(exc, _ConversationBusy)
+            result = LifecycleResult(
+                ok=False, status=STATUS_BLOCKED, site=site, request_id=request_id,
+                error_code="E_CONVERSATION_BUSY" if same_chat else "E_SITE_BUSY",
+                error="同一会话已有派工正在执行，本轮未发送" if same_chat else
+                      "同一站点正处理另一轮页面输入，本轮未发送，可稍后重试",
+            )
         final_status = result.status
   # recovery reconnects by stored port/targetId (the tab actually used)
         _record_port(journal_path, port, tab_info.get("target_id"))
 
-  # ④ verbatim prompt integrity (fresh sends only; resume reads the original).
+        # Verify the prompt on a fresh send. Recovery reads the original prompt.
         if not resume:
             verr = _verbatim_error(evidence, journal_path, prompt)
             if verr:
@@ -664,7 +647,10 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
         stage = "map_receipt"
         return _receipt(result, evidence, journal_path)
 
-    except Exception as exc:  # ⑧ never `pass`: classify type + stage, sanitize, record path
+    except run_control.RunTimedOut:
+        _record_port(journal_path, port, tab_info.get("target_id"))
+        raise
+    except Exception as exc:  # Classify and record the sanitized error.
         try:
             _record_port(journal_path, port, tab_info.get("target_id"))
         except OSError as port_exc:
@@ -685,7 +671,7 @@ def recover_run(run_dir: Path, *, timeout_s=None, reconcile=False) -> DispatchRe
     journal_path = run_dir / "browser" / "journal.json"
     if not journal_path.is_file():
         raise RecoverError("E_NO_JOURNAL", "run_dir 无 browser/journal.json")
-    lock_timeout = _RECONCILE_LOCK_TIMEOUT_S if reconcile else _SITE_LOCK_TIMEOUT_S
+    lock_timeout = _RECONCILE_LOCK_TIMEOUT_S if reconcile else _OBSERVATION_LOCK_TIMEOUT_S
     with ExitStack() as lock:
         try:
             lock.enter_context(site_lock(journal_path.with_name("observation.lock"), timeout_s=lock_timeout))
@@ -767,8 +753,8 @@ def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
                 result = asyncio.run(_consult(adapter_class, port, conversation_url,
                                               ident.get("targetId"), None, request_id,
                                               evidence, timeout_s, True, tab_info))
-            except _SiteLockTimeout as exc:
-                raise RecoverError("E_SITE_QUEUE_TIMEOUT",
+            except _ConversationBusy as exc:
+                raise RecoverError("E_CONVERSATION_BUSY",
                                    "同一会话已有派工在执行；稍后恢复") from exc
             _record_port(journal_path, port, tab_info.get("target_id"))
         final_status = result.status
@@ -779,7 +765,7 @@ def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
 
     except RecoverError:
         raise  # precondition failure stays an explicit error (never a receipt)
-    except Exception as exc:  # ⑧ classify type + stage, sanitize, record path
+    except Exception as exc:  # Classify and record the sanitized error.
         final_status, receipt = _exception_receipt(
             evidence, journal_path, stage, exc, recovered=True
         )

@@ -11,22 +11,21 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import time
 import uuid
 from pathlib import Path
 
 from butler_lib import dag, orders, process_identity, runs_store, session_access, workflow_index
-from butler_lib.orchestrator import Orchestrator, cancel_path
+from butler_lib.orchestrator import Orchestrator
 from butler_lib.workcopy import workflow_parallelism
 from butler_lib.backends import backend_name, get_backend
 from butler_lib.dag import Dag, normalize_plan
 from butler_lib.dispatch_queue import DIRECT_WEB_BACKENDS as _WEB_DIRECT_BACKENDS
 from butler_lib.path_security import anchor_path, realpath as _realpath, within as _within
-from butler_lib.storage import STATE_FILENAME, file_lock, write_json
+from butler_lib.storage import STATE_FILENAME, write_json
 from butler_lib.tool_errors import ToolError as _ToolError
 
-from .mcp_context import McpContext, RUN_ID_RE, check_session_access, require
+from .mcp_context import McpContext, RUN_ID_RE, check_session_access, require_cwd, watch_command
 
 def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
     """校验允许根并将 plan.cwd、各 task.cwd 与 allowedPaths 归一化为真实绝对路径。"""
@@ -37,6 +36,10 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
     if roots and not _within(top_real, roots):
         return {"ok": False, "error": "E_CWD_OUTSIDE_ALLOWED_ROOTS",
                 "detail": "顶层 cwd 不在任何允许根内: %s" % cwd_raw}
+    try:
+        orders.validate_input_fields(plan)
+    except _ToolError as exc:
+        return {"ok": False, "error": exc.code, "detail": exc.detail}
     for t in plan["tasks"]:
         if not isinstance(t, dict):
             return {"ok": False, "error": "E_BAD_PLAN",
@@ -45,8 +48,10 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
             return {"ok": False, "error": "E_BAD_PLAN",
                     "detail": "taskId 不合法（须为 1-64 位字母/数字/下划线/连字符）: %r"
                               % (t.get("id"),)}
-        if type(t.get("readOnly", False)) is not bool:
-            return {"ok": False, "error": "E_BAD_READ_ONLY", "detail": f"task[{t['id']}].readOnly 必须为布尔值"}
+        try:
+            orders.validate_input_fields(t)
+        except _ToolError as exc:
+            return {"ok": False, "error": exc.code, "detail": f"task[{t['id']}] {exc.detail}"}
         if orders.has_model_settings(t):
             return {"ok": False, "error": orders.PANEL_MODEL_SETTINGS_CODE,
                     "detail": f"task[{t['id']}]：{orders.PANEL_MODEL_SETTINGS_DETAIL}"}
@@ -59,13 +64,14 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
                    if isinstance(raw_backend, str) and raw_backend.strip() else None)
         if raw_backend and raw_backend.strip() and backend is None:
             return {"ok": False, "error": "E_BAD_BACKEND", "detail": t.get("id")}
+        try:
+            managed = orders.managed_session(t, backend)
+        except _ToolError as exc:
+            return {"ok": False, "error": exc.code, "detail": f"task[{t['id']}] {exc.detail}"}
         if backend is not None and backend not in _WEB_DIRECT_BACKENDS:
             t.pop("backend", None)
             t["pinnedBackend"] = backend
             backend = None
-        managed = t.get("managedSession", False)
-        if type(managed) is not bool:
-            return {"ok": False, "error": "E_BAD_MANAGED_MODE", "detail": t.get("id")}
         if backend is None:
           # 队列任务：执行者未定——validate_options/适配器能力校验移交 runner 出槽
           # 后（execution.execute 复核全量契约）；backend 键从任务中移除，runner 以
@@ -93,8 +99,7 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
         ap = t.get("allowedPaths") or []
         if ap:
             new_ap = []
-            for p in ap:
-                ps = str(p)
+            for ps in ap:
                 q_raw = anchor_path(ps, effective)
                 q = _realpath(q_raw)
                 if q is None or (roots and not _within(q, roots)):
@@ -109,6 +114,10 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
 
 def _validate_resume_plan_paths(plan: dict, roots: list) -> str | None:
     """resume 前重新核对落盘 plan 中的 cwd 与 allowedPaths 是否为合法真实路径（防状态篡改）。"""
+    try:
+        orders.validate_input_fields(plan)
+    except _ToolError as exc:
+        return exc.detail
     plan_cwd = str(plan.get("cwd") or "").strip()
     if not plan_cwd:
         return "plan.cwd 缺失（不回退推断，状态不可信）"
@@ -124,6 +133,10 @@ def _validate_resume_plan_paths(plan: dict, roots: list) -> str | None:
     for t in (plan.get("tasks") or []):
         if not isinstance(t, dict):
             continue
+        try:
+            orders.validate_input_fields(t)
+        except _ToolError as exc:
+            return f"task[{t.get('id')}] {exc.detail}"
         t_cwd = str(t.get("cwd") or "").strip()
         eff = anchor_path(t_cwd, plan_cwd) if t_cwd else plan_cwd
         if roots and not _within(eff, roots):
@@ -157,7 +170,7 @@ def _check_task_access(task: dict) -> None:
 def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     """提交多任务工作流（落盘 plan、启动 detached workflow_runner 并返回 workflowId）。"""
     plan = args.get("plan")
-    cwd_raw = str(require(args, "cwd"))
+    cwd_raw = require_cwd(args)
     if not isinstance(plan, dict):
         return {"accepted": False, "error": "E_BAD_PLAN",
                 "detail": "plan 必须是含非空 tasks 数组的 JSON object", "isError": True}
@@ -228,17 +241,15 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     summary_path = state_dir / "workflow-summary.json"
     log_path = state_dir / "workflow-runner.log"
 
-    process, _ = ctx.spawn_runner_detached(
-        [*ctx.workflow_runner_command, str(plan_path),
-         str(state_dir), str(summary_path)], log_path)
-
-  # 提交成功后把定位指针原子合并进 cwd 索引（新窗口续跑入口的查找表）
     workflow_index.add(cwd, {
         "workflowId": state_dir.name,
         "stateDir": str(state_dir),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
         "summaryFile": str(summary_path),
-    })
+    }, state["tasks"])
+    process, _ = ctx.spawn_runner_detached(
+        [*ctx.workflow_runner_command, str(plan_path),
+         str(state_dir), str(summary_path)], log_path)
 
     runner = _monitor_identity(process)
     monitor_info = _completion_monitor(state_dir, 0, runner)
@@ -257,7 +268,7 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
 
 def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
     """从项目 workflow 索引恢复已有工作流并启动 workflow_runner --resume。"""
-    cwd_raw = str(require(args, "cwd"))
+    cwd_raw = require_cwd(args)
     roots, roots_error = _workflow_cwd_guard(ctx, cwd_raw)
     if roots_error is not None:
         return roots_error
@@ -275,8 +286,10 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
     items = ctx.visible_workflows(cwd, items, scope)
     wf_id = str(args.get("workflowId") or "").strip()
     if wf_id:
-        entry = next((e for e in items
-                      if str(e.get("workflowId") or "") == wf_id), None)
+        entry = next((e for e in items if e.get("workflowId") == wf_id), None)
+        if entry is None:
+            located = workflow_index.find(cwd, wf_id)
+            entry = next(iter(ctx.visible_workflows(cwd, [located], scope)), None) if located else None
         if entry is None:
             return {"accepted": False, "error": "E_WORKFLOW_NOT_IN_INDEX",
                     "detail": "workflowId 不在该 cwd 的定位索引中: %s" % wf_id,
@@ -355,19 +368,9 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
         "stateDir": str(state_dir), "summaryFile": summary_path,
         "resumeLog": str(log_path),
         "completionMonitor": _completion_monitor(state_dir, previous_summary, runner),
-        "taskCompletionMonitors": _task_monitors(state_dir, state["tasks"], previous_summary, runner),
+        "taskCompletionMonitors": _task_monitors(state_dir, state["tasks"], previous_summary, runner, resuming=True),
         "note": ("立即将 completionMonitor 和 taskCompletionMonitors 各自挂为宿主后台任务。"
                  "续跑汇总见 summaryFile。"),
-    }
-
-
-def _watch_command(script: str, *args) -> dict:
-    watcher = Path(__file__).with_name(script)
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    watch_prog = str(pythonw if (os.name == "nt" and pythonw.is_file()) else sys.executable)
-    return {
-        "program": watch_prog,
-        "args": ["-X", "utf8", str(watcher), *map(str, args)],
     }
 
 
@@ -379,50 +382,47 @@ def _monitor_identity(process) -> tuple[int, int]:
 
 
 def _completion_monitor(state_dir: Path, previous_summary: int, runner: tuple[int, int]) -> dict:
-    return _watch_command("watch_workflow.py", state_dir, previous_summary, *runner)
+    return watch_command("watch_workflow.py", state_dir, previous_summary, *runner)
 
 
-def _task_monitors(state_dir: Path, tasks: dict, previous_summary: int, runner: tuple[int, int]) -> list:
+def _task_monitors(state_dir: Path, tasks: dict, previous_summary: int, runner: tuple[int, int], *,
+                   resuming: bool = False) -> list:
     return [
         {"taskId": tid, "runId": task.get("run_id"),
-         "completionMonitor": _watch_command(
+         "completionMonitor": watch_command(
              "watch_hidden.py", "--workflow", state_dir, tid, previous_summary,
-             task.get("run_id") or "", *runner,
+             task.get("run_id") or "", *runner, task["status"] if resuming else "",
          )}
         for tid, task in tasks.items()
-        if not previous_summary or task["status"] not in ("verified", "cancelled")
+        if not resuming or task["status"] not in ("verified", "cancelled")
     ]
 
 
 def _workflow_task(ctx: McpContext, args: dict, run_id: str) -> tuple[Path, str, dict] | None:
-    from butler_lib.fs_safety import is_link_or_junction
-
     if not RUN_ID_RE.fullmatch(run_id):
         return None
-    for cwd, entry in workflow_index.entries():
-        directory = Path(entry["stateDir"])
-        state_file = directory / STATE_FILENAME
-        if directory.resolve().parent != cwd.resolve() or any(
-            is_link_or_junction(path) for path in (directory, state_file)
-        ):
-            continue
-        try:
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            continue
-        for tid, task in state["tasks"].items():
-            snapshot = task if task.get("run_id") == run_id else next(
-                (old for old in task.get("history", [])
-                 if old.get("run_id") == run_id and "status" in old), None
-            )
-            if snapshot is None:
-                continue
-            if args.get("ownerSessionId") is not None and not ctx.record_visible(
-                state["plan"], ctx.session_scope(args)
-            ):
-                raise _ToolError("E_SESSION_SCOPE_MISMATCH", "当前主会话无权访问该工作流子任务")
-            return directory, tid, snapshot
-    return None
+    location = workflow_index.locate(run_id)
+    if location is None:
+        return None
+    cwd, directory, tid = location
+    state_file = workflow_index.state_path(cwd, directory)
+    if state_file is None:
+        return None
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    task = state["tasks"].get(tid)
+    if task is None:
+        return None
+    snapshot = task if workflow_index.task_run_id(task) == run_id else next(
+        (old for old in task.get("history", []) if old.get("run_id") == run_id and "status" in old), None
+    )
+    if snapshot is None:
+        return None
+    if args.get("ownerSessionId") is not None and not ctx.record_visible(state["plan"], ctx.session_scope(args)):
+        raise _ToolError("E_SESSION_SCOPE_MISMATCH", "当前主会话无权访问该工作流子任务")
+    return directory, tid, snapshot
 
 
 def workflow_task_result(ctx: McpContext, args: dict, run_id: str) -> dict | None:
@@ -430,15 +430,19 @@ def workflow_task_result(ctx: McpContext, args: dict, run_id: str) -> dict | Non
     if located is None:
         return None
     directory, tid, task = located
-    status = task["status"]
+    status, error = task["status"], task.get("error")
+    with runs_store.db.connect() as conn:
+        cancellation = workflow_index.task_cancellation(conn, run_id, tid)
+    if cancellation is not None:
+        status, error = "cancelled", cancellation
     terminal = status in ("verified", "failed", "cancelled", "blocked")
     result = {"runId": run_id, "workflowId": directory.name, "taskId": tid,
               "status": "queued" if status in ("pending", "ready") else status,
               "taskStatus": status, "terminal": terminal}
     if terminal:
         result["accepted"] = status == "verified"
-    if task.get("error"):
-        result["error"] = task["error"]
+    if error:
+        result["error"] = error
     return result
 
 
@@ -446,17 +450,11 @@ def stop_workflow_task(ctx: McpContext, args: dict, run_id: str) -> dict | None:
     located = _workflow_task(ctx, args, run_id)
     if located is None:
         return None
-    directory, tid, snapshot = located
-    state_file = directory / STATE_FILENAME
-    with file_lock(state_file.with_suffix(".queue-wait.lock")):
-        task = json.loads(state_file.read_text(encoding="utf-8"))["tasks"][tid]
-        if task.get("run_id") != run_id:
-            return {"runId": run_id, "stoppable": False, "status": snapshot["status"],
-                    "reason": "already_finished"}
-        if task["status"] not in ("pending", "ready", "dispatched"):
-            return {"runId": run_id, "stoppable": False, "status": task["status"],
-                    "reason": "already_finished"}
-        if runs_store.get(run_id) is not None:
+    _, _, task = located
+    if task["status"] not in ("pending", "ready", "dispatched"):
+        return {"runId": run_id, "stoppable": False, "status": task["status"],
+                "reason": "already_finished"}
+    with runs_store.db.transaction() as conn:
+        if not workflow_index.cancel_before_start(conn, run_id):
             return None
-        write_json(cancel_path(directory, run_id), {"runId": run_id, "taskId": tid})
-        return {"runId": run_id, "stoppable": True, "status": "cancel_requested"}
+    return {"runId": run_id, "cancelled": True, "fromQueue": True, "status": "cancelled"}

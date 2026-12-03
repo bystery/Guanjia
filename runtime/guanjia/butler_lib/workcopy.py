@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import fnmatch
+import logging
 import os
 import shutil
 import subprocess
+import traceback
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
+from . import db, process_identity, runs_store
+from .backend_runtime import redact
 from .fs_safety import is_link_or_junction, rmtree_force
 from .parent_chain import RUN_ID_RE
 from .path_security import scoped_file
@@ -72,7 +77,7 @@ def _git_paths(cwd, *args) -> list[str]:
 def _remove_worktree(repository: Path, path: Path, *options: str) -> None:
     if is_link_or_junction(path):
         raise ValueError(f"E_WORKCOPY_UNSAFE_REMOVE: {path}")
-    if path.exists() or f"worktree {path.as_posix()}" in _git_paths(
+    if f"worktree {path.as_posix()}" in _git_paths(
         repository, *options, "worktree", "list", "--porcelain"
     ):
         _git(repository, *options, "worktree", "remove", "--force", path)
@@ -169,6 +174,21 @@ def _remove(directory: Path, repository: Path | None = None) -> None:
         rmtree_force(directory)
 
 
+def _release(directory: Path, run_id: str, repository: Path | None = None, *, conn=None) -> dict | None:
+    try:
+        _remove(directory, repository)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        evidence = {"state": "failed", "error": "E_WORKCOPY_CLEANUP",
+                    "directory": str(directory), "detail": redact(str(exc))}
+        logging.getLogger(__name__).warning("Workspace cleanup failed for %s\n%s",
+                                            directory, redact(traceback.format_exc()))
+        with (db.transaction() if conn is None else nullcontext(conn)) as writer:
+            if runs_store.get(run_id, conn=writer) is not None:
+                runs_store.add_event(writer, run_id, "workspace_cleanup_failed", evidence)
+        return evidence
+    return None
+
+
 _GIT_PATHS = (".", ":(exclude,glob)**/.butler-workflow*", ":(exclude,glob)**/.butler-workflow*/**")
 
 
@@ -218,8 +238,32 @@ class Workspace:
                      input=b"\0".join(paths) + b"\0", index=index)
         return _git(cwd, *options, "write-tree", index=index).stdout.decode("ascii").strip()
 
+    def _create_directory(self) -> None:
+        if not self.directory.exists():
+            self.directory.mkdir(parents=True)
+            return
+        previous_id = self.order.get("managedPreviousRunId")
+        if not previous_id:
+            raise FileExistsError(f"E_WORKCOPY_EXISTS: {self.directory}")
+        workspace_id = self.directory.name
+        run_id = self.order["runId"]
+        with db.transaction() as conn:
+            session = runs_store.session(conn, workspace_id)
+            rows = {row["run_id"]: row for row in runs_store.workspace_runs(conn, workspace_id)}
+            current, previous = rows.get(run_id), rows.get(previous_id)
+            if (session is None or session["last_run_id"] != run_id or current is None
+                    or current["session_key"] != workspace_id or current["runner_pid"] != os.getpid()
+                    or current["finished_at"] is not None or previous is None
+                    or previous["session_key"] != workspace_id):
+                raise RuntimeError(f"E_WORKCOPY_OWNERSHIP: {run_id} cannot reclaim {self.directory}")
+            if any(_owns_workspace(row, ignore_pid=os.getpid())
+                   for other_id, row in rows.items() if other_id != run_id):
+                raise RuntimeError(f"E_WORKCOPY_IN_USE: {self.directory}")
+            _remove(self.directory, self.git_root)
+            self.directory.mkdir()
+
     def prepare(self) -> tuple[dict, str]:
-        self.directory.mkdir(parents=True)
+        self._create_directory()
         try:
             if self.git_root is not None:
                 head = _git(self.git_root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
@@ -239,7 +283,7 @@ class Workspace:
             self.baseline.write_text(base, encoding="ascii")
             return _map_order(self.order, self.source, self.task, self.project_root), base
         except BaseException:
-            self.release()
+            self.release_after_run()
             raise
 
     def _diff(self, before: str, after: str, *flags: str) -> subprocess.CompletedProcess:
@@ -309,12 +353,22 @@ class Workspace:
     def release(self) -> None:
         _remove(self.directory, self.git_root)
 
+    def release_after_run(self, *, conn=None) -> dict | None:
+        return _release(self.directory, self.order["runId"], self.git_root, conn=conn)
+
+
+def _owns_workspace(row, *, ignore_pid=None) -> bool:
+    if row["finished_at"] is None:
+        return True
+    pid = row["runner_pid"]
+    return pid is not None and pid != ignore_pid and process_identity.is_alive(pid, row["runner_create_time"])
+
 
 def _decode_paths(data: bytes) -> list[str]:
     return [os.fsdecode(path) for path in data.split(b"\0") if path]
 
 
-def abandon(order: dict, run_dir: Path) -> dict | None:
+def abandon(order: dict, run_dir: Path, *, conn) -> dict | None:
     task_id = _workcopy_id(order)
     # Durable run settlement also handles rows that could not create a workcopy.
     if not RUN_ID_RE.fullmatch(task_id):
@@ -323,29 +377,35 @@ def abandon(order: dict, run_dir: Path) -> dict | None:
     if not directory.exists():
         return None
     if not (directory / "baseline").is_file() or not Path(order["cwd"]).is_dir():
-        _remove(directory)
-        return None
+        cleanup = _release(directory, order["runId"], conn=conn)
+        return {"cleanup": cleanup} if cleanup is not None else None
     workspace = Workspace(order)
     try:
-        return workspace.settle(workspace.baseline.read_text(encoding="ascii"), run_dir, accepted=False)
+        delivery = workspace.settle(workspace.baseline.read_text(encoding="ascii"), run_dir, accepted=False)
     finally:
-        workspace.release()
+        cleanup = workspace.release_after_run(conn=conn)
+    if cleanup is not None:
+        delivery["cleanup"] = cleanup
+    return delivery
 
 
-def collect_expired(cutoff: float, *, active: set[str], dry_run: bool) -> dict:
+def collect_expired(cutoff: float, *, dry_run: bool) -> dict:
     report = {"removed": 0, "errors": []}
     root = _workcopies()
     if not root.is_dir():
         return report
     for directory in sorted(root.glob("w-butler-*")):
         try:
-            if not RUN_ID_RE.fullmatch(directory.name) or directory.name in active:
+            if not RUN_ID_RE.fullmatch(directory.name):
                 continue
-            if directory.stat().st_mtime >= cutoff:
-                continue
-            if not dry_run:
-                _remove(directory)
-            report["removed"] += 1
+            with db.transaction() as conn:
+                if directory.stat().st_mtime >= cutoff:
+                    continue
+                if any(_owns_workspace(row) for row in runs_store.workspace_runs(conn, directory.name)):
+                    continue
+                if not dry_run:
+                    _remove(directory)
+                report["removed"] += 1
         except (OSError, ValueError, RuntimeError) as exc:
             report["errors"].append({"path": str(directory), "error": str(exc)})
     return report

@@ -1,12 +1,25 @@
 // zcode_turn.mjs — ZCode CLI 单轮驱动：node zcode_turn.mjs <cfg.json>
-// 经 ZCodeAppServerAdapter 运行于 cfg.dataBaseDir 隔离数据根；支持 resumeSessionId 与 cancelRequestFile。
+// 经 ZCodeAppServerAdapter 运行于 cfg.dataBaseDir 隔离数据根；父进程在 stdin 转发取消信号。
 import { ZCodeAppServerAdapter } from '../bridges/zcode_app_server.mjs';
 import { matchesProfileIdentity } from './zcode_quota.mjs';
 import { startPlanHost } from './zcode_start_plan.mjs';
-import { readFileSync, existsSync, writeFileSync, renameSync } from 'fs';
+import { nativeFileWriter, redactSecrets } from '../bridges/native_turn_files.mjs';
+import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
+import { createInterface } from 'node:readline';
 
 const cfg = JSON.parse(readFileSync(process.argv[2], 'utf-8'));
+const CANCEL = Symbol('cancel');
+let signalCancel;
+const cancelSignal = new Promise(resolve => { signalCancel = resolve; });
+let cancelRequested = false;
+const control = createInterface({ input: process.stdin, crlfDelay: Infinity });
+control.on('line', line => {
+  if (line === 'cancel') {
+    cancelRequested = true;
+    signalCancel(CANCEL);
+  } else console.error('ZCode driver received an unknown control message');
+});
 // 凭据编解码在驱动进程内也会发生（startPlanHost 读原生 token）：本进程同样注入独立 secret。
 if (typeof cfg.credentialSecret === 'string' && cfg.credentialSecret) {
   process.env.ZCODE_CREDENTIAL_SECRET = cfg.credentialSecret;
@@ -15,6 +28,15 @@ const t0 = Date.now();
 // 完成驱动：turnTimeoutMs 为 null/缺省 → 无任务级截止，等原生完成事件；
 // 仅显式传入时才作局部等待预算，且超时只报 unknown，绝不主动取消原生任务。
 const TURN_TIMEOUT_MS = cfg.turnTimeoutMs ?? null;
+const NATIVE_STOP_GRACE_MS = 15000;
+
+async function waitForTurn(signals, limitMs) {
+  if (limitMs == null) return await Promise.race(signals);
+  let timer;
+  const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(null), limitMs); });
+  try { return await Promise.race([...signals, deadline]); }
+  finally { clearTimeout(timer); }
+}
 
 // ── 权限预检（fail-closed：拒发即结构化错误，不静默继续）──
 const PERMISSION_MODE = cfg.permissionMode || 'yolo'; // yolo=owned 隔离实例，非用户实例
@@ -63,14 +85,11 @@ if (!pf.ok) {
   process.exit(1);
 }
 let a = null;
+const writeAtomic = nativeFileWriter();
 function observe(message = null, state = 'running') {
-  if (!cfg.nativeProgressPath) return;
-  try {
-    const temp = cfg.nativeProgressPath + '.tmp';
-    writeFileSync(temp, JSON.stringify({state, nativeSessionId: a?.sessionId || null,
-      lastNativeUpdate: message?.method || null, observedAt: new Date().toISOString()}));
-    renameSync(temp, cfg.nativeProgressPath);
-  } catch {}
+  writeAtomic(cfg.nativeProgressPath, JSON.stringify({state, nativeSessionId: a?.sessionId || null,
+    lastNativeUpdate: message?.method || null, lastNativeEvent: message?.params?.kind || null,
+    observedAt: new Date().toISOString()}));
 }
 try {
   a = new ZCodeAppServerAdapter({
@@ -95,11 +114,6 @@ try {
   out.nativeSessionId = a.sessionId || null;
   out.native_session_id = a.sessionId || null;
   out.projectPath = a.nativeProjectPath || null;
-  if (cfg.cancelRequestFile && existsSync(cfg.cancelRequestFile)) {
-    out.dispatchState = 'cancelled';
-    out.error_code = 'E_CANCELLED_BEFORE_SEND';
-    throw new Error('E_CANCELLED_BEFORE_SEND');
-  }
   if (a.actualPermissionMode !== PERMISSION_MODE) {
     out.error_code = 'E_NATIVE_PERMISSION_MISMATCH';
     if (!await a.setPermissionMode()) throw new Error('无法确认 ZCode 已应用本轮权限档');
@@ -126,41 +140,35 @@ try {
   }
 
   // 单次发送，不重发；停止/超时只走原生 stopTurn（session/stop RPC），不 kill 进程。
-  // 停止请求文件（托管停止契约）：出现即转发原生 stop，并记录转发/确认证据。
+  if (cancelRequested) {
+    out.dispatchState = 'cancelled';
+    out.error_code = 'E_CANCELLED_BEFORE_SEND';
+    throw new Error('E_CANCELLED_BEFORE_SEND');
+  }
   out.dispatchState = 'unknown';
+  observe(null, 'sending');
   const pending = a.sendTurn(cfg.prompt).then(
     (t) => ({ resolved: t }), (e) => ({
       rejected: String((e && e.message) || e), requestAccepted: e?.requestAccepted,
       nativeError: e?.nativeError,
     }));
-  const cancelFile = cfg.cancelRequestFile || null;
-  let cancelForwarded = false;
-  async function awaitTurn(limitMs) {
-    const deadline = limitMs == null ? Infinity : Date.now() + limitMs;
-    for (;;) {
-      if (cancelFile && !cancelForwarded && existsSync(cancelFile)) {
-        out.cancelForwarded = cancelForwarded = true;
-        try { out.nativeStop = await a.stopTurn(); }
-        catch (e) { out.nativeStop = { stopped: false, error: String((e && e.message) || e) }; }
-      }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return null;
-      const slice = await Promise.race([
-        pending.then((t) => ({ turn: t })),
-        new Promise((r) => setTimeout(() => r(null), Math.min(500, remaining))),
-      ]);
-      if (slice) return slice.turn;
-    }
-  }
-  let t = await awaitTurn(TURN_TIMEOUT_MS);
-  if (t === null) {
+  let turn = await waitForTurn([pending, cancelSignal], TURN_TIMEOUT_MS);
+  const cancelForwarded = turn === CANCEL;
+  out.cancelForwarded = cancelForwarded;
+  if (cancelForwarded) {
+    observe(null, 'cancel_requested');
+    try { out.nativeStop = await a.stopTurn(); }
+    catch (error) { out.nativeStop = { stopped: false, error: redactSecrets(error?.stack || error) }; }
+    turn = await waitForTurn([pending], NATIVE_STOP_GRACE_MS);
+    if (turn === null) out.error_code = 'E_NATIVE_CANCEL_UNVERIFIED';
+  } else if (turn === null) {
     // 局部等待预算耗尽（仅显式 turnTimeoutMs 时可能发生）：只报告本次观察未确认，
     // 不主动 stopTurn 取消原生任务；终态保持 unknown，
     // 已交付产物由 accept_order 独立核验，用户仍可继续查询同一 run。
     out.timedOut = true;
     out.error_code = out.error_code || 'E_LOCAL_WAIT_UNCONFIRMED';
   }
-  const winner = t || { stillPending: true };
+  const winner = turn || {};
   out.accepted = Boolean(winner.resolved && winner.resolved.accepted);
   if (out.accepted) out.dispatchState = 'completed';
   out.reply = winner.resolved ? (winner.resolved.reply || '') : null;
@@ -178,7 +186,6 @@ try {
   out.nativeError = winner.resolved?.nativeError || winner.nativeError || null;
   if (winner.requestAccepted === false) out.requestAccepted = false;
   out.rejected = winner.rejected || null;
-  out.cancelForwarded = Boolean(cancelForwarded);
   // 原生停止确认 = session/stop stopped 证据 + 本轮确已结束且未产出已接受回复。
   // 两者缺一（如停止已确认但轮仍 pending）不判 cancelled——终态留 unknown。
   const turnEnded = Boolean(winner.resolved || winner.rejected);
@@ -194,12 +201,12 @@ try {
   }
   out.stoppedByStop = Boolean(cancelForwarded && out.nativeStop && out.nativeStop.stopped === true
     && turnEnded && !out.accepted);
-  out.usageAfter = await readUsage();
+  if (!cancelForwarded) out.usageAfter = await readUsage();
   out.cost_usd = 'unknown_not_exposed_by_app_server';
 } catch (e) {
   out.accepted = false;
   const message = typeof e?.message === 'string' ? e.message : 'ZCode 原生请求失败';
-  out.error = message.replace(/eyJ[A-Za-z0-9_.=-]+/g, '[redacted]');
+  out.error = redactSecrets(message);
   if (typeof e?.code === 'number') out.nativeError = {code: e.code};
   if (out.dispatchState === 'not_sent' && /Provider Registry.*不存在.*(?:Model|Provider)/i.test(message)) {
     out.error_code = 'E_ACCOUNT_MODEL_UNAVAILABLE';

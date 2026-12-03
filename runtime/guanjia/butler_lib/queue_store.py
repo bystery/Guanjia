@@ -27,10 +27,6 @@ def as_float(value) -> float:
     return float(value) if type(value) in (int, float) else 0.0
 
 
-def as_int(value) -> int:
-    return int(value) if type(value) is int and value >= 0 else 0
-
-
 def fresh_account_row() -> dict:
     return {
         "busyUntil": 0.0,
@@ -240,6 +236,10 @@ def register_waiter(conn, run_id: str, pid: int, created: float | None) -> None:
            WHERE run_id = ? AND (runner_pid IS NULL OR runner_pid <= 0)""",
         (pid, created, run_id),
     )
+
+
+def set_ready_at(conn, run_id: str, ready_at: float) -> None:
+    conn.execute("UPDATE pending_queue SET ready_at=? WHERE run_id=?", (ready_at, run_id))
 
 
 def remove_pending(conn, run_id: str) -> bool:

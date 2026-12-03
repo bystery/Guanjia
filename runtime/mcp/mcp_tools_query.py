@@ -11,7 +11,6 @@ from butler_lib.backends import REGISTRY
 from butler_lib import readiness as executor_readiness
 from butler_lib import (
     dispatch_queue,
-    observation,
     orchestrator,
     recovery,
     runs_store,
@@ -21,7 +20,7 @@ from butler_lib import (
 )
 from butler_lib.storage import STATE_FILENAME
 from butler_lib.tool_errors import ToolError as _ToolError
-from .mcp_context import McpContext, RUN_ID_RE, require, resolve_run_id
+from .mcp_context import McpContext, RUN_ID_RE, require, resolve_run_id, wait_budget
 from .result_presenter import result_for_run, result_payload as _result_payload
 from .result_presenter import slim_result as _slim_result
 
@@ -86,7 +85,7 @@ def _inflight_view(runs_root: Path) -> dict:
             "items": [
                 {"runId": row["run_id"], "backend": row["backend"], "account": row["account"],
                  "ageMinutes": max(0, int((now - row["created_at"]) // 60)),
-                 "stalled": observation.snapshot(row, now=now)["stalled"], "inFlight": True,
+                 "stalled": runs_store.observation(row, now=now)["stalled"], "inFlight": True,
                  "evidenceGrade": "slot" if row["state"] == "running" else "pending"}
                 for row in rows[:_INFLIGHT_ITEM_LIMIT]
             ]}
@@ -218,6 +217,12 @@ def _tool_result(ctx: McpContext, args: dict) -> dict:
             payload = result_for_run(ctx, args, ctx.runs_root(), raw, runs_store.order_of(row), auto_ack=True)
         elif (task := workflow_task_result(ctx, args, raw)) is not None:
             return task
+    if payload.get("status") == "cancelled":
+        from .mcp_tools_workflow import workflow_task_result
+
+        task = workflow_task_result(ctx, args, payload["runId"])
+        if task is not None:
+            return task
     return _slim_result(payload)
 
 
@@ -228,7 +233,7 @@ def _tool_wait(ctx: McpContext, args: dict) -> dict:
     raw = raw.strip()
     if not RUN_ID_RE.fullmatch(raw):
         raise _ToolError("E_BAD_RUN_ID", "runId 含非法字符")
-    wait_seconds = args.get("waitSeconds", 15)
+    wait_seconds = args.get("waitSeconds", 0)
     if type(wait_seconds) is not int or not 0 <= wait_seconds <= 25:
         raise _ToolError("E_BAD_WAIT_SECONDS", "waitSeconds 必须为 0 到 25 的整数（查询等待，不是任务执行期限）")
     from .mcp_tools_workflow import workflow_task_result
@@ -238,23 +243,27 @@ def _tool_wait(ctx: McpContext, args: dict) -> dict:
     if bad is not None and bad["error"] != "E_RUN_NOT_FOUND":
         return bad
     run_id = run_id or raw
-    deadline = time.monotonic() + wait_seconds
-    while True:
-        row = runs_store.get(run_id)
-        remaining = deadline - time.monotonic()
-        if row is None:
-            task = workflow_task_result(ctx, args, run_id)
-            if task is None:
-                # The workflow may have registered its run since the first read.
-                row = runs_store.get(run_id)
-                if row is None:
-                    return bad or {"runId": run_id, "error": "E_RUN_NOT_FOUND", "isError": True}
-            elif task["terminal"] or remaining <= 0:
-                return task
-        if row is not None and (row["finished_at"] is not None or remaining <= 0):
-            break
-        time.sleep(min(0.25, max(0, remaining)))
+    with wait_budget(wait_seconds) as budget:
+        deadline = time.monotonic() + budget
+        while True:
+            row = runs_store.get(run_id)
+            remaining = deadline - time.monotonic()
+            if row is None:
+                task = workflow_task_result(ctx, args, run_id)
+                if task is None:
+                    # The workflow may have registered its run since the first read.
+                    row = runs_store.get(run_id)
+                    if row is None:
+                        return bad or {"runId": run_id, "error": "E_RUN_NOT_FOUND", "isError": True}
+                elif task["terminal"] or remaining <= 0:
+                    return task
+            if row is not None and (row["finished_at"] is not None or remaining <= 0):
+                break
+            time.sleep(min(0.25, max(0, remaining)))
     payload = result_for_run(ctx, args, root, run_id, order)
+    if payload.get("status") == "cancelled":
+        if (task := workflow_task_result(ctx, args, run_id)) is not None:
+            return task
     slim = _slim_result(payload)
     if payload.get("found") is not True:
         return {**slim, "terminal": False}
@@ -263,6 +272,7 @@ def _tool_wait(ctx: McpContext, args: dict) -> dict:
     if payload.get("status") in ("ok", "failed", "cancelled") or "error" in slim:
         return {**slim, "terminal": True}
     out = {"runId": run_id, "status": slim.get("status"), "terminal": False}
-    if slim.get("headline"):
-        out["headline"] = slim["headline"]
+    for key in ("headline", "partialReplyReadError", "queuePosition"):
+        if key in slim:
+            out[key] = slim[key]
     return out

@@ -23,19 +23,29 @@ from butler_lib.storage import STATE_FILENAME
 
 POLL_SECONDS = 1.0
 STARTUP_SECONDS = 30.0
+_SNAPSHOT_RETRY_SECONDS = 2.0
+
+
+class SnapshotError(Exception):
+    pass
 
 
 def read_snapshot(path: Path) -> dict | None:
-    for retry in range(3):
+    deadline = time.monotonic() + _SNAPSHOT_RETRY_SECONDS
+    while True:
         try:
-            return json.loads(path.read_text(encoding="utf-8-sig"))
+            value = json.loads(path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
             return None
-        except (PermissionError, json.JSONDecodeError):
-            if retry == 2:
-                raise
-            time.sleep(0.05)
-    raise AssertionError("unreachable")
+        except (PermissionError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SnapshotError(f"{path}: {exc}") from exc
+            time.sleep(min(0.1, remaining))
+            continue
+        if not isinstance(value, dict):
+            raise SnapshotError(f"{path}: JSON 顶层须为对象")
+        return value
 
 
 class WorkflowWatch:
@@ -75,6 +85,16 @@ def main(state_dir: str, previous_summary: str = "0", runner_pid: str = "0",
          runner_created: str = "0") -> int:
     watch = WorkflowWatch(state_dir, previous_summary, runner_pid, runner_created)
     ident = {"workflowId": watch.directory.name, "stateDir": str(watch.directory)}
+    try:
+        return _watch_summary(watch, ident)
+    except SnapshotError as exc:
+        print(json.dumps({"type": "guanjia.workflow.error", **ident,
+                          "error": "E_WORKFLOW_SNAPSHOT_UNREADABLE", "detail": str(exc)},
+                         ensure_ascii=False), flush=True)
+        return 1
+
+
+def _watch_summary(watch: WorkflowWatch, ident: dict) -> int:
     while True:
         summary = watch.summary()
         if summary is not None:

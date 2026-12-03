@@ -11,21 +11,19 @@ import os
 import random
 import time
 from dataclasses import dataclass
-from pathlib import Path
 
 from . import db, executor_policy, session_access
 from .accounts import credential_ok
 from .backends import REGISTRY, account_pool, backend_name, get_backend
 from . import dispatch_contract as contract
 from . import queue_store as store
-from . import runs_store
 from .executor_contract import ALL_CATEGORIES, valid_reset_epoch
 from .runtime_config import panel_url
-from .process_identity import create_time, is_alive
+from .process_identity import create_time, is_alive, matches_creation, system_pids
 
 DIRECT_WEB_BACKENDS = frozenset({"deepseek_web", "gemini_web"})
-POLL_INTERVAL_S = 2.0
 ORPHAN_PENDING_S = 600.0
+ADMISSION_REFRESH_S = 20.0
 
 DEFAULT_MAX_CONCURRENCY = store.DEFAULT_MAX_CONCURRENCY
 DEFAULT_MAX_ACCOUNT_IN_FLIGHT = store.DEFAULT_MAX_ACCOUNT_IN_FLIGHT
@@ -117,6 +115,12 @@ class AdmissionSnapshot:
     stale_waiters: tuple
 
 
+@dataclass
+class AdmissionPoll:
+    snapshot: AdmissionSnapshot | None = None
+    refresh_at: float = 0
+
+
 def capture_admission() -> AdmissionSnapshot:
     """Read policy, external availability, credentials and process identity before the write transaction."""
     accounts, models, disabled = {}, {}, set()
@@ -132,11 +136,29 @@ def capture_admission() -> AdmissionSnapshot:
             entry["account"]: (entry.get("enabled") is not False, _admission(backend, entry, denial))
             for entry in entries
         }
+    return AdmissionSnapshot(accounts, models, frozenset(disabled), _stale_waiters())
+
+
+def _stale_waiters() -> tuple:
     with db.connect() as conn:
         waiting = store.waiter_identities(conn, time.time() - ORPHAN_PENDING_S)
-    stale = tuple((table, *identity) for table, *identity in waiting
-                  if identity[1] is None or identity[1] <= 0 or not is_alive(identity[1], identity[2]))
-    return AdmissionSnapshot(accounts, models, frozenset(disabled), stale)
+    pids = system_pids() if any(row[2] and row[2] > 0 for row in waiting) else None
+    alive = {}
+    stale = []
+    for row in waiting:
+        _, _, pid, created, _ = row
+        if not pid or pid <= 0:
+            stale.append(tuple(row))
+            continue
+        identity = (pid, created)
+        if identity not in alive:
+            if pids is None and os.name != "nt":
+                alive[identity] = is_alive(pid, created)
+            else:
+                alive[identity] = (pids is None or pid in pids) and matches_creation(pid, created)
+        if not alive[identity]:
+            stale.append(tuple(row))
+    return tuple(stale)
 
 
 def _cooldown_refusal(astate: dict, ordered: tuple, now: float) -> str | None:
@@ -271,15 +293,12 @@ def _launch_decision(backend, account, planned) -> dict:
     return {"state": "launch", "backend": backend, "account": account, "plannedLaunchAt": planned}
 
 
-def _poll_pending(conn, admission: AdmissionSnapshot, entry, pid, created, now, excluded: set,
-                  excluded_backends: frozenset[str] = frozenset()) -> dict:
-    run_id = entry["run_id"]
-    store.register_waiter(conn, run_id, pid, created)
+def _pending_decision(conn, admission: AdmissionSnapshot, entry, now, excluded: set,
+                      excluded_backends: frozenset[str]) -> dict:
     backend, account = entry["pinned_backend"], entry["pinned_account"]
     if backend and account:
         issue = _pinned_continue_issue(conn, admission, backend, account, now)
         if issue is not None:
-            store.remove_pending(conn, run_id)
             return {"state": "evicted", "error_code": "E_CONTINUE_ACCOUNT_UNAVAILABLE", "error": issue}
     earlier = store.pending_before(conn, entry, now)
     counts = store.slot_counts(conn)
@@ -308,27 +327,20 @@ def _poll_pending(conn, admission: AdmissionSnapshot, entry, pid, created, now, 
             if ready_at > now:
                 wait_until = max(ready_at, wait_until or ready_at)
             return {"state": "queued", "position": len(earlier), "waitUntil": wait_until}
-        store.remove_pending(conn, run_id)
         return _repick_evicted()
-    backend, account = hit[0]
-    store.reserve_launch(conn, backend, account, now)
-    store.remove_pending(conn, run_id)
-    store.add_slot(conn, run_id, backend, account, pid, created, now, now)
-    return _launch_decision(backend, account, now)
+    return _launch_decision(*hit[0], now)
 
 
-def _poll_once(run_id: str, pid: int, created: float | None) -> dict:
-    admission = capture_admission()
-    with db.transaction() as conn:
-        now = time.time()
-        store.reap_dead(conn, admission.stale_waiters)
-        slot = store.active_slot(conn, run_id)
-        if slot is not None:
-            return _launch_decision(slot["backend"], slot["account"], slot["planned_launch_at"])
+def poll_slot(run_id: str, snapshot: AdmissionSnapshot, excluded: set,
+              excluded_backends: frozenset[str]) -> dict | None:
+    """Return a blocked pending decision using SQLite and the last external observation."""
+    with db.connect() as conn:
+        conn.execute("BEGIN")
         entry = store.pending_entry(conn, run_id)
-        if entry is None:
-            return {"state": "absent"}
-        return _poll_pending(conn, admission, entry, pid, created, now, set())
+        if entry is None or entry["runner_pid"] != os.getpid():
+            return None
+        decision = _pending_decision(conn, snapshot, entry, time.time(), excluded, excluded_backends)
+    return decision if decision["state"] == "queued" else None
 
 
 def _repick_evicted() -> dict:
@@ -347,6 +359,11 @@ def defer_slot(run_id: str, delay: float, *, pinned_backend=None, pinned_account
                       ready_at=now + delay)
 
 
+def resume_prepared(run_id: str) -> None:
+    with db.transaction() as conn:
+        store.set_ready_at(conn, run_id, 0)
+
+
 def repick_slot(
     run_id: str,
     *,
@@ -355,15 +372,23 @@ def repick_slot(
     acquire_if_absent: bool = False,
     pinned_backend: str | None = None,
     pinned_account: str | None = None,
+    poll: AdmissionPoll | None = None,
+    prepared_backends: set[str] | None = None,
 ) -> dict:
-    """Transfer the active slot or queue for another eligible account atomically."""
+    """Revalidate environment before claiming capacity or refreshing orphan evidence."""
     pid = os.getpid()
-    created = create_time(pid)
     excluded = {(_require_backend(backend), store.require_str(account, "account"))
                 for backend, account in excluded_accounts or ()}
     blocked_backends = frozenset(_require_backend(backend) for backend in excluded_backends)
     backend_only = _require_backend(pinned_backend) if pinned_backend else None
+    if poll is not None and poll.snapshot is not None and time.monotonic() < poll.refresh_at:
+        if decision := poll_slot(run_id, poll.snapshot, excluded, blocked_backends):
+            return decision
+    created = create_time(pid)
     admission = capture_admission()
+    if poll is not None:
+        poll.snapshot = admission
+        poll.refresh_at = time.monotonic() + ADMISSION_REFRESH_S
     with db.transaction() as conn:
         now = time.time()
         store.reap_dead(conn, admission.stale_waiters)
@@ -376,6 +401,11 @@ def repick_slot(
             if candidates:
                 hit = candidates[0]
                 backend, account = hit[0]
+                if prepared_backends is not None and backend not in prepared_backends:
+                    store.remove_slot(conn, run_id)
+                    store.enqueue(conn, run_id, now, backend_only, pinned_account,
+                                  pid=pid, created=created, ready_at=math.inf)
+                    return {"state": "prepare", "backend": backend}
                 store.reserve_launch(conn, backend, account, now)
                 store.transfer_slot(conn, run_id, backend, account, now)
                 return _launch_decision(backend, account, now)
@@ -392,7 +422,21 @@ def repick_slot(
                 return {"state": "absent"}
             store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created)
             entry = store.pending_entry(conn, run_id)
-        return _poll_pending(conn, admission, entry, pid, created, now, excluded, blocked_backends)
+        store.register_waiter(conn, run_id, pid, created)
+        decision = _pending_decision(conn, admission, entry, now, excluded, blocked_backends)
+        if decision["state"] == "launch" and prepared_backends is not None:
+            backend = decision["backend"]
+            if backend not in prepared_backends:
+                # An ineligible waiter retains its sequence, and cannot reserve a candidate for another run.
+                store.set_ready_at(conn, run_id, math.inf)
+                return {"state": "prepare", "backend": backend}
+        if decision["state"] != "queued":
+            store.remove_pending(conn, run_id)
+        if decision["state"] == "launch":
+            backend, account = decision["backend"], decision["account"]
+            store.reserve_launch(conn, backend, account, now)
+            store.add_slot(conn, run_id, backend, account, pid, created, now, now)
+        return decision
 
 
 def set_config(patch: dict) -> dict:
@@ -568,8 +612,8 @@ def reset_account(backend, account) -> dict:
 
 def snapshot() -> dict:
     admission = capture_admission()
-    with db.connect() as conn:
-        conn.execute("BEGIN")
+    with db.transaction() as conn:
+        store.reap_dead(conn, admission.stale_waiters)
         return _snapshot(conn, admission)
 
 
@@ -719,85 +763,6 @@ def cancel(run_id: str) -> dict:
 def release_slot(run_id: str) -> bool:
     with db.transaction() as conn:
         return store.remove_slot(conn, run_id)
-
-
-def run_queued(
-    order: dict,
-    run_dir,
-    execute,
-    *,
-    cancel_requested=None,
-    on_launch=None,
-    on_wait=None,
-) -> dict:
-    run_id = str(order.get("runId") or "")
-    if not run_id:
-        raise ValueError("E_QUEUE_MISSING_RUN_ID: order 缺少 runId，无法排队")
-    if cancel_requested is None:
-        cancel_requested = lambda: False
-    run_dir = Path(run_dir)
-    runner_pid = os.getpid()
-    runner_created = create_time(runner_pid)
-    try:
-        while True:
-            if cancel_requested():
-                release_run(run_id)
-                return {"state": "cancelled", "runId": run_id}
-            decision = _poll_once(run_id, runner_pid, runner_created)
-            if decision["state"] == "launch":
-                break
-            if decision["state"] == "evicted":
-                return {
-                    "state": "refused",
-                    "runId": run_id,
-                    "error_code": decision.get("error_code"),
-                    "error": decision.get("error"),
-                }
-            if decision["state"] == "absent":
-                verdict = admit(
-                    run_id,
-                    pinned_backend=order.get("pinnedBackend"),
-                    pinned_account=order.get("pinnedAccount") or order.get("managedAccount"),
-                )
-                if not verdict.get("accepted"):
-                    return {
-                        "state": "refused",
-                        "runId": run_id,
-                        "error_code": verdict.get("error_code"),
-                        "error": verdict.get("error"),
-                    }
-                continue
-            if decision["state"] != "queued":
-                raise ValueError(f"E_BAD_QUEUE_STATE: {decision['state']!r}")
-            runs_store.set_queue_state(run_id, "queued", position=decision["position"])
-            if on_wait is not None:
-                on_wait(int(decision.get("position") or 0))
-            wait_until = decision.get("waitUntil")
-            delay = POLL_INTERVAL_S
-            if wait_until is not None:
-                delay = max(0.05, min(POLL_INTERVAL_S, float(wait_until) - time.time() + 0.05))
-            time.sleep(delay)
-    except Exception:
-        release_run(run_id)
-        raise
-
-    backend, account = decision["backend"], decision["account"]
-    try:
-        if cancel_requested():
-            return {"state": "cancelled", "runId": run_id}
-        _prepare_order(order, backend, account, run_dir)
-        runs_store.set_queue_state(run_id, "running", backend=backend, account=account)
-        if on_launch is not None:
-            on_launch()
-        return execute(order)
-    finally:
-        release_slot(run_id)
-
-
-def _prepare_order(order: dict, backend: str, account: str, run_dir: Path) -> None:
-    from .runner_common import sync_runtime_order
-
-    sync_runtime_order(order, run_dir, backend, account)
 
 
 def _format_epoch(moment: float) -> str | None:

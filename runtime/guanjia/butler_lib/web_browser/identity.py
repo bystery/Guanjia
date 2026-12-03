@@ -58,13 +58,10 @@ class MessageIdentity:
         return cls(chat_id=chat_id or "", assistant_key=str(key), text_sha256=str(sha))
 
 def chat_id_from_url(url: str, extractor: Optional[Callable[[str], Optional[str]]]) -> Optional[str]:
-    """Extract chatId via the adapter's extractor; returns None when absent or failing."""
+    """Extract chatId via the adapter's extractor; returns None when absent."""
     if extractor is None or not url:
         return None
-    try:
-        value = extractor(url)
-    except Exception:
-        return None
+    value = extractor(url)
     if value is None:
         return None
     value = str(value).strip()
@@ -92,12 +89,6 @@ def freeze_baseline(items: List[Dict[str, Any]], chat_id: Optional[str], *,
         "itemCount": len(items or []),  # diagnostic only — NOT identity
         "capturedAt": captured_at,
     }
-
-def baseline_identities(baseline: Dict[str, Any]) -> List[MessageIdentity]:
-    chat_id = str(baseline.get("chatId") or "")
-    return [MessageIdentity(chat_id=chat_id, assistant_key=str(a.get("key") or ""),
-                            text_sha256=str(a.get("sha256") or ""))
-            for a in baseline.get("assistant", [])]
 
 def user_message_matches(text: str, prompt_norm: str, *, min_prefix: int = MIN_PREFIX_LEN) -> bool:
     """Match a user echo against prompt_norm via full text, stripped standalone run, or >=min_prefix prefix."""
@@ -136,30 +127,8 @@ def attribute_user_message(items: List[Dict[str, Any]], prompt: str, *,
                 match["userIndex"] = it["userIndex"]
     return match
 
-def pick_assistant(items: List[Dict[str, Any]], baseline: Dict[str, Any],
-                   user_ref: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Pick the last assistant item after user_ref not present in the pre-send baseline."""
-    base = {str(a.get("key")): a.get("sha256") for a in baseline.get("assistant", [])}
-    user_index = user_ref.get("index")
-    user_index = int(user_index) if user_index is not None else -1
-    candidates = []
-    for it in items or []:
-        if not it.get("assistant"):
-            continue
-        idx = it.get("index")
-        if idx is None or int(idx) <= user_index:
-            continue
-        key = str(it.get("key") or "")
-        text = it.get("blockText")
-        if text is None:
-            text = it.get("text") or ""
-        text_sha = sha256_text(text)
-        if key not in base or base.get(key) != text_sha:
-            candidates.append(it)
-    return candidates[-1] if candidates else None
-
 __all__ = [
     "MIN_PREFIX_LEN", "sha256_text", "normalize_text", "MessageIdentity",
-    "chat_id_from_url", "assistant_identity", "freeze_baseline", "baseline_identities",
-    "user_message_matches", "attribute_user_message", "pick_assistant",
+    "chat_id_from_url", "assistant_identity", "freeze_baseline",
+    "user_message_matches", "attribute_user_message",
 ]

@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from . import process_identity, runs_store
+from .backend_runtime import redact
 from .storage import now_iso, write_atomic_text, write_json
 
 
@@ -20,7 +21,7 @@ def write_runner_pid(target_dir: Path) -> None:
     write_json(Path(target_dir) / "runner.pid", meta)
 
 
-def prepare_run_input(order: dict) -> Path:
+def prepare_run_input(order: dict, *, resume=False) -> Path:
     from . import dispatch_template
     from .fs_safety import rmtree_force
 
@@ -28,7 +29,7 @@ def prepare_run_input(order: dict) -> Path:
     rendered = dispatch_template.render_dispatch_prompt(order)
     if rendered is None:
         raise ValueError(f"Unable to render prompt for {order['runId']}")
-    prompt.parent.mkdir(parents=True, exist_ok=False)
+    prompt.parent.mkdir(parents=True, exist_ok=resume)
     try:
         write_atomic_text(prompt, rendered)
     except BaseException:
@@ -82,8 +83,8 @@ def exception_chain(exc: BaseException) -> dict:
     return {
         "accepted": False,
         "error": "E_RUNNER_EXCEPTION",
-        "one_line_report": f"runner 执行异常：{type(exc).__name__}: {exc}",
-        "traceback": traceback.format_exc(),
+        "one_line_report": f"runner 执行异常：{type(exc).__name__}: {redact(str(exc))}",
+        "traceback": redact(traceback.format_exc()),
     }
 
 

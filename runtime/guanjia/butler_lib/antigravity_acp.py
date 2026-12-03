@@ -1,29 +1,22 @@
 """Antigravity ACP transport for managed native turns."""
 from __future__ import annotations
 
-import json
-import logging
 import queue
 import re
 import subprocess
-import threading
 import time
-from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NO_WINDOW,
-                              native_path, redact, same_path)
+from .backend_runtime import (JsonLineSession, LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NO_WINDOW,
+                              NativeTurnFiles, native_path, redact, reply_fields, same_path, verify_project)
 from .executor_contract import model_scoped_only
-from .dispatch_contract import (COMPLETED, NOT_SENT, QUOTA_EXHAUSTED, QUOTA_PROMPT_REPLY_WARNING,
-                                RATE_LIMITED, UNKNOWN,
+from .dispatch_contract import (COMPLETED, NOT_SENT, QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN,
                                 normalize_model_id)
-from .backend_runtime import reply_fields
-from .process_identity import end_process
+from .run_control import popen
 from .runtime_config import data_dir as _data_dir
 from .session_gate import DEFAULT_GATE_TIMEOUT_S, acquire as _acquire_setup_slot
-from .storage import write_json
 
 CANCEL_GRACE_SECONDS = 5
 # 会话建立/模型/权限配置等元数据 RPC 的本地等待预算；session/prompt 仍由
@@ -34,14 +27,15 @@ READBACK_TIMEOUT_S = 30
 E_SESSION_SETUP_TIMEOUT = "E_SESSION_SETUP_TIMEOUT"
 E_ACCOUNT_AUTH_REQUIRED = "E_ACCOUNT_AUTH_REQUIRED"
 E_ACCOUNT_MODEL_UNAVAILABLE = "E_ACCOUNT_MODEL_UNAVAILABLE"
-LOGGER = logging.getLogger(__name__)
+ACP_AUTH_REQUIRED = -32000
 
 # 单模型限额/该模型未开通只认上游错误结构体的显式标记，不读自由文本、无全局正则层。
 
 class AcpError(RuntimeError):
-    def __init__(self, message: str, data=None):
+    def __init__(self, message: str, data=None, *, code=None):
         super().__init__(message)
         self.data = data if isinstance(data, dict) else {}
+        self.code = code
 
 
 class AcpWaitTimeout(AcpError):
@@ -50,11 +44,6 @@ class AcpWaitTimeout(AcpError):
     def __init__(self, message: str, method: str | None = None):
         super().__init__(message)
         self.method = method
-
-
-def _auth_refused(exc: AcpError) -> bool:
-    text = str(exc).casefold()
-    return "authentication" in text or "unauthorized" in text
 
 
 def _error_records(data: dict):
@@ -99,6 +88,8 @@ def account_restriction(data: dict) -> dict:
     if markers & {"banned", "account_banned", "tos_violation", "account_disabled"}:
         return {"credentialStatus": "banned", "error_code": E_ACCOUNT_AUTH_REQUIRED,
                 "error": "Antigravity 账号已被封禁"}
+    if markers & {"unauthenticated", "unauthorized", "auth_required", "authentication_required"}:
+        return {"credentialStatus": "authentication_required", "error_code": E_ACCOUNT_AUTH_REQUIRED}
     return {}
 
 
@@ -132,50 +123,21 @@ def quota_fields(data: dict, *, before_send: bool = False, native_active: bool =
 
 
 class Acp:
-    def __init__(self, command: list, cwd: Path, env: dict):
-        self.child = subprocess.Popen(
+    def __init__(self, command: list, cwd: Path, env: dict, io_log: Path):
+        child = popen(
             command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
             creationflags=NO_WINDOW,
         )
-        self.pending = queue.Queue()
+        self.transport = JsonLineSession(child, io_log)
         self.seq = 0
-        # accept-edits 档被自动拒绝的权限请求留痕：end_turn 空回复的根因证据，
-        # 没有它"命令被拒后 CLI 静默收轮"会被误诊成回复提取失败。
         self.denied_permissions: list = []
-        self._stderr_lines: deque[str] = deque(maxlen=64)
-        self.reader = threading.Thread(target=self._read, daemon=True)
-        self.stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
-        self.reader.start()
-        self.stderr_reader.start()
-
-    def _read_stderr(self):
-        if self.child.stderr is None:
-            return
-        try:
-            for line in self.child.stderr:
-                self._stderr_lines.append(redact(line.rstrip("\r\n")))
-        except (OSError, ValueError):
-            pass
 
     def stderr_tail(self) -> str:
-        return "\n".join(self._stderr_lines).strip()
-
-    def _read(self):
-        try:
-            for line in self.child.stdout:
-                try:
-                    msg = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(msg, dict):
-                    self.pending.put(msg)
-        finally:
-            self.pending.put(None)
+        return self.transport.stderr_preview()
 
     def _send(self, message):
-        self.child.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
-        self.child.stdin.flush()
+        self.transport.send({"jsonrpc": "2.0", **message})
 
     def call(self, method, params, *, timeout: int | None = SESSION_RPC_TIMEOUT_S,
              observe=None, request_cancel=None):
@@ -199,7 +161,7 @@ class Acp:
                     raise AcpError("ACP 取消终态未确认")
                 raise AcpWaitTimeout(f"{method} 响应超时", method)
             try:
-                msg = self.pending.get(timeout=0.25 if remaining is None else min(0.25, remaining))
+                msg = self.transport.receive(timeout=0.25 if remaining is None else min(0.25, remaining))
             except queue.Empty:
                 continue
             if msg is None:
@@ -232,7 +194,8 @@ class Acp:
             if "error" in msg:
                 error = msg["error"]
                 if isinstance(error, dict):
-                    raise AcpError(f"{method}: {redact(error.get('message'))}", error.get("data"))
+                    raise AcpError(f"{method}: {redact(error.get('message'))}",
+                                   error.get("data"), code=error.get("code"))
                 raise AcpError(f"{method}: failed")
             result = msg.get("result")
             if not isinstance(result, dict):
@@ -243,25 +206,7 @@ class Acp:
         self._send({"method": "session/cancel", "params": {"sessionId": session_id}})
 
     def close(self):
-        try:
-            if self.child.stdin is not None:
-                self.child.stdin.close()
-        except (OSError, ValueError):
-            pass
-        try:
-            self.child.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            end_process(self.child)
-        except OSError:
-            pass
-        self.reader.join(timeout=1)
-        self.stderr_reader.join(timeout=1)
-        for pipe in (self.child.stdout, self.child.stderr):
-            try:
-                if pipe is not None:
-                    pipe.close()
-            except (OSError, ValueError):
-                pass
+        self.transport.close(grace=5)
 
 
 def _project_path(client: Acp, native: str, cwd: Path) -> str | None:
@@ -286,24 +231,6 @@ def _model_id(payload) -> str | None:
     if isinstance(payload.get("currentModelId"), str):
         return payload["currentModelId"]
     return None
-
-
-def _verification(receipt: dict, requested_model: str, cwd: Path) -> dict:
-    project = receipt.get("projectPath")
-    if project is None:
-        project_status = "unverified"
-    elif same_path(project, cwd):
-        project_status = "match"
-    else:
-        project_status = "mismatch"
-    observed_model = (receipt.get("effectiveConfig") or {}).get("modelId")
-    if not isinstance(observed_model, str) or not observed_model.strip():
-        model_status = "unverified"
-    elif normalize_model_id(observed_model) == normalize_model_id(requested_model):
-        model_status = "match"
-    else:
-        model_status = "mismatch"
-    return {"project": project_status, "model": model_status}
 
 
 def _thought_level(session: dict) -> str | None:
@@ -357,25 +284,17 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     observed_update = None
     observed_mode = None
     last_heartbeat = 0.0
-    progress_write_failed = False
+    files = NativeTurnFiles(run_dir)
 
     def state(phase: str):
-        nonlocal progress_write_failed
-        try:
-            write_json(run_dir / "native-turn.json", {
-                "state": phase, "nativeSessionId": native, "cancelForwarded": sent_cancel,
-                "projectPath": receipt["projectPath"], "lastNativeUpdate": observed_update,
-                "observedAt": datetime.now(timezone.utc).isoformat(),
-            })
-        except OSError as exc:
-            if not progress_write_failed:
-                LOGGER.warning("AGY progress snapshot unavailable: %s", redact(str(exc)))
-                progress_write_failed = True
+        files.write_progress(state=phase, nativeSessionId=native, cancelForwarded=sent_cancel,
+                             projectPath=receipt["projectPath"], lastNativeUpdate=observed_update,
+                             observedAt=datetime.now(timezone.utc).isoformat())
 
     def request_cancel():
   # 只有用户停止请求才转发原生取消；本地等待预算耗尽不取消远端任务。
         nonlocal sent_cancel, cancel_reason, last_heartbeat
-        if not (run_dir / "cancel-request.json").is_file():
+        if not files.cancel_requested():
             return False
         client.cancel(native)
         sent_cancel = True
@@ -430,6 +349,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         if model is None:
             receipt["error_code"] = "E_ACCOUNT_MODEL_UNAVAILABLE"
             raise AcpError("请求模型未出现在原生目录中")
+        receipt["selectedNativeModel"] = model
         effective = {}
         observed_model = _model_id(session)
         if observed_model != model:
@@ -492,18 +412,17 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                 effective["permissionMode"] = mode_readback
             if effective:
                 receipt["effectiveConfig"] = effective
-        except (AcpError, OSError, ValueError):
+        except (AcpError, OSError, ValueError) as exc:
+            receipt["readbackError"] = {"exception": type(exc).__name__, "error": redact(str(exc))}
             if effective:
                 receipt["effectiveConfig"] = effective
-        if receipt["accepted"] and not receipt["reply"].strip():
-            receipt.update(accepted=False, error_code="E_NATIVE_REPLY_UNVERIFIED")
-            if client.denied_permissions:
-                receipt.update(error_code="E_NATIVE_PERMISSION_DENIED",
-                               deniedPermissions=list(client.denied_permissions))
-        # end_turn 仅表示执行完成（保持 completed 不卡死续聊链）；权限拒答原因由 error_code 承载
-        verification = _verification(receipt, model, cwd)
-        receipt["verification"] = verification
-        receipt["projectVerified"] = verification["project"] == "match"
+        if client.denied_permissions:
+            receipt["deniedPermissions"] = list(client.denied_permissions)
+        verify_project(receipt, cwd, receipt["projectPath"])
+        verification = receipt["verification"]
+        observed_model = normalize_model_id((receipt.get("effectiveConfig") or {}).get("modelId"))
+        verification["model"] = ("unverified" if not observed_model
+                                 else "match" if observed_model == normalize_model_id(model) else "mismatch")
         receipt["modelVerified"] = verification["model"] == "match"
         if receipt["accepted"] and (verification["project"] != "match" or verification["model"] != "match"):
             warnings = []
@@ -521,7 +440,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             gate = _acquire_setup_slot(
                 Path(_data_dir()) / "locks",
                 timeout_s=DEFAULT_GATE_TIMEOUT_S)
-        except TimeoutError as exc:
+        except TimeoutError:
             receipt.update(
                 accepted=False,
                 dispatchState=NOT_SENT,
@@ -532,10 +451,10 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             )
             state(NOT_SENT)
             return _with_stream_reply(receipt)
-        client = Acp(command, cwd, env)
+        client = Acp(command, cwd, env, run_dir / "native-io.log")
         client.permission_access = profile.get("access")
         args, model, mode, verified_effort, effective = _prepare_native_session()
-        if (run_dir / "cancel-request.json").is_file():
+        if files.cancel_requested():
             receipt.update(dispatchState="cancelled", error_code="E_CANCELLED_BEFORE_SEND")
             state("cancelled")
             return _with_stream_reply(receipt)
@@ -561,12 +480,14 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                 receipt.setdefault("error_code", LOCAL_WAIT_UNCONFIRMED)
                 receipt["error"] = f"{LOCAL_WAIT_MESSAGE}（{redact(str(exc))}）"
         elif isinstance(exc, AcpError) and not sent_cancel:
+            if exc.code is not None:
+                receipt["nativeError"] = {"code": exc.code, "message": redact(str(exc))}
             receipt.update(quota_fields(exc.data, before_send=receipt["dispatchState"] == NOT_SENT,
                                         native_active=native_active))
             restriction = account_restriction(exc.data)
             if restriction:
                 receipt.update(restriction)
-            elif receipt["dispatchState"] == NOT_SENT and _auth_refused(exc):
+            elif exc.code == ACP_AUTH_REQUIRED:
                 receipt["error_code"] = E_ACCOUNT_AUTH_REQUIRED
         if sent_cancel and receipt["dispatchState"] == UNKNOWN:
             receipt.setdefault("error_code", "E_NATIVE_CANCEL_UNCONFIRMED")

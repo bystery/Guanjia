@@ -234,7 +234,7 @@ class McpAndWorkflowTests(unittest.TestCase):
 
     def _local_executor(self, handler):
         from contextlib import ExitStack
-        from butler_lib import accounts, backend_runtime, catalog, execution
+        from butler_lib import accounts, backend_runtime, catalog, dispatch_runner
 
         config = dispatch_queue.config_read()
         self.addCleanup(dispatch_queue.set_config, config)
@@ -244,8 +244,8 @@ class McpAndWorkflowTests(unittest.TestCase):
             (self._base / "native-accounts" / "zcode" / account).mkdir(parents=True, exist_ok=True)
             accounts.save_account("zcode", [], account, {"nativeProfile": account}, add=True)
 
-        def execute(order, run_dir, prompt, **_):
-            handler(order, Path(order["cwd"]), prompt)
+        def execute(backend, prompt, cwd, run_dir, order, entry, model, timeout):
+            handler(order, cwd, prompt)
             return {"accepted": True, "dispatchState": "completed", "reply": order["goal"],
                     "backend": order["backend"], "account": order.get("account"), "projectPath": order["cwd"],
                     "nativeSessionId": order.get("nativeSessionId") or "native-" + order["runId"]}
@@ -254,7 +254,8 @@ class McpAndWorkflowTests(unittest.TestCase):
         stack.enter_context(patch.object(backend_runtime.Backend, "installed", return_value=True))
         stack.enter_context(patch.object(backend_runtime.Backend, "availability", return_value={"available": True}))
         stack.enter_context(patch.object(catalog, "account_model_offers", return_value={}))
-        stack.enter_context(patch.object(execution, "orchestrate_order", side_effect=execute))
+        stack.enter_context(patch.object(catalog, "dispatch_models", return_value=["test-model"]))
+        stack.enter_context(patch.object(dispatch_runner, "_dispatch_once", side_effect=execute))
         return stack
 
     def test_isolated_writers_preserve_conflict_and_deliver_to_original(self):
@@ -422,27 +423,6 @@ class McpAndWorkflowTests(unittest.TestCase):
                 print(f"dispatch: single and three parallel writes merged; stable HEAD={head}, staged=staged; "
                       f"worktrees=1; conflict={item['errorCode']}, accepted third={receipts[2]['runId']}")
 
-    def test_resume_reports_preexisting_workcopies_without_an_integration_baseline(self):
-        from butler_lib.orchestrator import Orchestrator
-        from butler_lib.storage import write_json
-
-        state_dir = self._base / "legacy-workflow"
-        copy = state_dir / "workcopies" / "A"
-        copy.mkdir(parents=True)
-        (copy / "verified.txt").write_text("only in the old workcopy", encoding="utf-8")
-        plan = {"cwd": str(self._base), "tasks": [
-            {"id": "A", "goal": "write", "stage": 1, "deps": []},
-            {"id": "B", "goal": "consume", "stage": 1, "deps": ["A"]},
-        ]}
-        orch = Orchestrator(plan, state_dir)
-        state = orch.initialize()
-        state["tasks"]["A"]["status"] = "verified"
-        write_json(orch.state_path, state)
-        result = workflow_runner.run_resume(state_dir)
-        self.assertEqual(result["error"], "E_WORKFLOW_LEGACY_WORKCOPIES")
-        self.assertEqual(result["legacyWorkcopies"], [str(copy)])
-        self.assertTrue((copy / "verified.txt").is_file())
-
     def test_workflow_releases_slot_and_notifies_before_slow_peer(self):
         from butler_lib import dispatch_worker, runs_store
         from runtime.mcp import mcp_tools_workflow
@@ -488,11 +468,13 @@ class McpAndWorkflowTests(unittest.TestCase):
         self.assertEqual(waited, queued)
         state_dir = Path(receipt["stateDir"])
         ack = mcp_tools_dispatch._tool_stop(mcp_server._context, {"runId": by_id["X"]["runId"]})
-        self.assertEqual(ack["status"], "cancel_requested")
+        self.assertEqual(ack["status"], "cancelled")
         self.assertIsNone(runs_store.get(by_id["X"]["runId"]))
+        stopped = mcp_tools_query._tool_result(mcp_server._context, {"runId": by_id["X"]["runId"]})
+        self.assertEqual((stopped["status"], stopped["terminal"]), ("cancelled", True))
 
-        def worker(run_id, _root, *, queued, mark):
-            returned = dispatch_worker.run(run_id, on_wait=mark)
+        def worker(run_id, _root):
+            returned = dispatch_worker.run(run_id)
             timings[f"{runs_store.order_of(runs_store.get(run_id))['taskId']}-done"] = time.monotonic()
             return returned
 
@@ -528,6 +510,7 @@ class McpAndWorkflowTests(unittest.TestCase):
         for tid, expected in (("X", "cancelled"), ("Z", "blocked")):
             rid = by_id[tid]["runId"]
             self.assertIsNone(runs_store.get(rid))
+            self.assertIsNone(runs_store.latest_attempt(rid))
             task = mcp_tools_query._tool_result(mcp_server._context, {"runId": rid})
             self.assertEqual((task["status"], task["terminal"]), (expected, True))
             self.assertEqual(mcp_tools_query._tool_wait(mcp_server._context, {"runId": rid}), task)
@@ -585,6 +568,164 @@ class McpAndWorkflowTests(unittest.TestCase):
                 check=True, timeout=8,
             )
         self.assertEqual(json.loads(proc.stdout)["status"], "blocked")
+
+        orch.state_path.write_text('{"tasks":', encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(_RUNTIME / "mcp" / "watch_hidden.py"),
+             "--workflow", str(directory), "A"], encoding="utf-8", capture_output=True, timeout=8,
+        )
+        self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+        event = json.loads(proc.stdout)
+        self.assertEqual(event["error"], "E_WORKFLOW_SNAPSHOT_UNREADABLE")
+        self.assertIn(orch.state_path.name, event["detail"])
+        print(proc.stdout.strip())
+
+    def test_resume_notifies_same_run_before_summary_after_transient_state_read(self):
+        from butler_lib import db, orders, runs_store, workflow_index
+        from butler_lib.orchestrator import Orchestrator
+        from butler_lib.storage import write_json
+        from runtime.mcp import mcp_tools_workflow
+
+        cwd = self._base / "same-run-resume"
+        directory = cwd / ".butler-workflow-resume"
+        plan = {"cwd": str(cwd), "ownerSessionId": "resume-owner", "sessionScope": "owner:resume-owner",
+                "tasks": [{"id": tid, "goal": tid, "stage": 1} for tid in ("A", "B", "C", "Done")]}
+        slow_started = threading.Event()
+        release_slow = threading.Event()
+
+        def execute(task, _ctx):
+            self.assertEqual(task["id"], "B")
+            slow_started.set()
+            self.assertTrue(release_slow.wait(10))
+            return {"submitted": True, "verified": True}
+
+        orch = Orchestrator(plan, directory, executor=execute, runs_root=self._base / "runs")
+        state = orch.initialize()
+        for tid, accepted in (("A", True), ("C", False)):
+            rid = state["tasks"][tid]["run_id"]
+            state["tasks"][tid]["status"] = "dispatched"
+            order = orders.build_order("zcode", tid, cwd, run_id=rid)
+            order["taskId"] = tid
+            with db.transaction() as conn:
+                runs_store.insert_run(conn, self._base / "runs", order)
+                runs_store.finish(conn, rid, {"accepted": accepted,
+                    "receipt": {"dispatchState": "completed", "accepted": accepted},
+                    "error": None if accepted else "E_ACCEPTANCE_FAILED"})
+        state["tasks"]["Done"]["status"] = "verified"
+        write_json(orch.state_path, state)
+        summary = directory / "workflow-summary.json"
+        write_json(summary, {"status": "previous"})
+        workflow_index.add(cwd, {"workflowId": directory.name, "stateDir": str(directory)}, state["tasks"])
+
+        with patch.object(mcp_server._context, "spawn_runner_detached", return_value=(None, True)):
+            receipt = mcp_tools_workflow._tool_workflow_resume(mcp_server._context, {
+                "cwd": str(cwd), "workflowId": directory.name, "ownerSessionId": "resume-owner",
+            })
+        monitors = {row["taskId"]: row for row in receipt["taskCompletionMonitors"]}
+        self.assertEqual(set(monitors), {"A", "B", "C"})
+        self.assertEqual(monitors["A"]["completionMonitor"]["args"][-1], "dispatched")
+
+        orch.state_path.write_text('{"tasks":', encoding="utf-8")
+        with concurrent.futures.ThreadPoolExecutor(1) as pool, \
+                subprocess.Popen([sys.executable, *monitors["A"]["completionMonitor"]["args"]],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8") as watcher:
+            try:
+                time.sleep(0.65)
+                self.assertIsNone(watcher.poll())
+                write_json(orch.state_path, state)
+                job = pool.submit(orch.resume)
+                self.assertTrue(slow_started.wait(5))
+                stdout, stderr = watcher.communicate(timeout=5)
+                self.assertEqual(watcher.returncode, 0, (stdout, stderr))
+                self.assertEqual(json.loads(stdout)["runId"], monitors["A"]["runId"])
+                self.assertEqual(json.loads(stdout)["status"], "verified")
+                failed = subprocess.run([sys.executable, *monitors["C"]["completionMonitor"]["args"]],
+                                        capture_output=True, encoding="utf-8", check=True, timeout=5)
+                self.assertEqual(json.loads(failed.stdout)["runId"], monitors["C"]["runId"])
+                self.assertEqual(json.loads(failed.stdout)["status"], "failed")
+                self.assertFalse(job.done())
+                self.assertEqual(json.loads(summary.read_text(encoding="utf-8")), {"status": "previous"})
+                print(stdout.strip(), failed.stdout.strip())
+            finally:
+                release_slow.set()
+                if watcher.poll() is None:
+                    watcher.terminate()
+            self.assertEqual(job.result(timeout=5)["verified"], ["A", "B", "Done"])
+
+    def test_workflow_locator_backfills_caps_recents_and_updates_retry_history(self):
+        from butler_lib import db, orders, runs_gc, runs_store, workflow_index
+        from butler_lib.orchestrator import Orchestrator
+        from butler_lib.storage import write_json
+        from butler_lib.tool_errors import ToolError
+
+        cwd = self._base / "indexed-project"
+        storage = self._base / "indexed-db"
+        runs = storage / "runs"
+        plan = {"cwd": str(cwd), "sessionScope": "owner:index-owner", "ownerSessionId": "index-owner",
+                "tasks": [{"id": "A", "goal": "index probe", "stage": 1}]}
+
+        def initialize(number):
+            directory = cwd / f".butler-workflow-index-{number}"
+            orch = Orchestrator(plan, directory)
+            state = orch.initialize()
+            return orch, state, {"workflowId": directory.name, "stateDir": str(directory)}
+
+        with patch.dict(os.environ, {"GUANJIA_DATA_DIR": str(storage), "GUANJIA_RUNS_ROOT": str(runs)}):
+            old, old_state, first = initialize(0)
+            rid = old_state["tasks"]["A"]["run_id"]
+            _, _, unrelated = initialize(1)
+            with db.transaction() as conn:
+                db.write_kv(conn, workflow_index._key(cwd), [unrelated, first])
+                conn.execute("DROP TABLE workflow_task_locations")
+                conn.execute("UPDATE schema_meta SET value='2' WHERE key='schema_version'")
+                conn.execute("PRAGMA user_version=2")
+            args = {"runId": rid, "waitSeconds": 0}
+            ctx = mcp_server._context
+            self.assertIsNone(runs_store.get(rid))
+            self.assertEqual(mcp_tools_query._tool_wait(ctx, args)["status"], "queued")
+            for number in range(2, workflow_index.MAX_ENTRIES + 2):
+                _, state, entry = initialize(number)
+                workflow_index.add(cwd, entry, state["tasks"])
+            listing = workflow_index.read(cwd)
+            self.assertEqual(len(listing), workflow_index.MAX_ENTRIES)
+            self.assertNotIn(first, listing)
+            self.assertEqual(workflow_index.find(cwd, first["workflowId"]), first)
+            wrong_state = Path(unrelated["stateDir"]) / old.STATE_FILENAME
+            wrong_state.write_text("{", encoding="utf-8")
+            self.assertEqual(mcp_tools_query._tool_result(ctx, args)["status"], "queued")
+            self.assertEqual(mcp_tools_query._tool_wait(ctx, {**args, "runId": orders.new_run_id()})["error"], "E_RUN_NOT_FOUND")
+            with self.assertRaises(ToolError) as forbidden:
+                mcp_tools_query._tool_wait(ctx, {**args, "ownerSessionId": "other-owner"})
+            self.assertEqual(forbidden.exception.code, "E_SESSION_SCOPE_MISMATCH")
+            self.assertEqual(mcp_tools_dispatch._tool_stop(ctx, args)["status"], "cancelled")
+
+            old_state["tasks"]["A"].update(status="failed", error="old failure")
+            write_json(old.state_path, old_state)
+            old.executor = lambda task, ctx: {"verified": True, "submitted": True}
+            self.assertEqual(old.resume()["verified"], ["A"])
+            new_rid = json.loads(old.state_path.read_text(encoding="utf-8"))["tasks"]["A"]["run_id"]
+            self.assertNotEqual(new_rid, rid)
+            self.assertIsNone(runs_store.get(new_rid))
+            self.assertEqual(mcp_tools_query._tool_wait(ctx, {**args, "runId": new_rid})["status"], "verified")
+            self.assertEqual(mcp_tools_query._tool_result(ctx, args)["status"], "cancelled")
+            with db.connect() as conn:
+                steps = conn.execute("EXPLAIN QUERY PLAN SELECT task_id FROM workflow_task_locations WHERE run_id=?",
+                                     (new_rid,)).fetchall()
+            self.assertIn("USING INDEX", steps[0]["detail"])
+            print(f"workflow index: {len(listing)} recents, evicted run queryable, {steps[0]['detail']}")
+
+            write_json(old.state_dir / "workflow-summary.json", {"verified": ["A"], "finished_at": "2000-01-01T00:00:00"})
+            runner = old.state_dir / "runner.pid"
+            write_json(runner, {"pid": os.getpid()})
+            active = runs_gc.collect_garbage(runs)
+            self.assertEqual(active["workflowIndexes"]["removed"], 0)
+            self.assertIsNotNone(workflow_index.locate(new_rid))
+            runner.unlink()
+            report = runs_gc.collect_garbage(runs)
+            self.assertEqual(report["workflowIndexes"]["removed"], 1)
+            self.assertIsNone(workflow_index.locate(rid))
+            self.assertIsNone(workflow_index.locate(new_rid))
+            self.assertTrue(old.state_path.is_file())
 
     def test_plain_directory_copy_and_pending_hook_session_scope(self):
         from butler_lib import db, managed_cli, orders, runs_store, workcopy
@@ -665,8 +806,8 @@ class McpAndWorkflowTests(unittest.TestCase):
             (cwd / f"{tid}.txt").write_text(tid, encoding="utf-8")
             self.assertFalse((repo / f"{tid}.txt").exists())
 
-        def worker(run_id, _root, *, queued, mark):
-            return dispatch_worker.run(run_id, on_wait=mark)
+        def worker(run_id, _root):
+            return dispatch_worker.run(run_id)
 
         plan = {"cwd": str(repo), "maxParallel": 1, "tasks": [
             {"id": "first", "goal": "first", "stage": 1, "backend": "zcode"},

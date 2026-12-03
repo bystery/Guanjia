@@ -190,15 +190,14 @@ def _tool_models(args: dict) -> dict:
 
 def _executor_row(key: str) -> dict:
     adapter = get_backend(key)
+    available = adapter.availability()["available"]
     return {
         "id": key,
         "label": display_name(key),
         "installed": adapter.installed(),
         "installKeys": (["GUANJIA_BROWSER_EXECUTABLE"] if adapter.reply_only else [item.key for item in adapter.install_paths]),
-        "replyOnlyExecutor": adapter.reply_only,
-        "quotaLayout": adapter.quota_layout,
-        "catalogCapabilities": adapter.catalog_policy.panel_options(),
-        "dependenciesReady": adapter.availability()["available"],
+        **executor_settings.form_capabilities(adapter, available=available),
+        "dependenciesReady": available,
     }
 
 

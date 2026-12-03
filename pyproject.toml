@@ -33,7 +33,7 @@ packages = ["runtime.mcp", "runtime.guanjia.drivers", "runtime.guanjia.bridges",
 "runtime.guanjia.bridges" = "runtime/guanjia/bridges"
 
 [tool.setuptools.package-data]
-"runtime.mcp" = ["panel/*.html", "panel/*.css", "panel/*.js", "*.ps1"]
+"runtime.mcp" = ["panel/*.html", "panel/*.css", "panel/*.js"]
 "runtime.guanjia.drivers" = ["*.mjs"]
 "runtime.guanjia.bridges" = ["*.mjs"]
 

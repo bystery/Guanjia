@@ -1,6 +1,7 @@
 // adapters/zcode_app_server.mjs — ZCode app-server protocol adapter
 // One app-server process per worker session. Supports multi-turn send on same connection.
 
+import { redactSecrets } from './native_turn_files.mjs';
 import { spawn } from 'child_process';
 import { existsSync, readFileSync, realpathSync, appendFileSync, mkdirSync } from 'fs';
 import { dirname, join, resolve, relative, isAbsolute, basename } from 'path';
@@ -29,20 +30,6 @@ function resolveStderrLogPath(config) {
   }
   if (config.dataBaseDir) return join(config.dataBaseDir, STDERR_LOG_BASENAME);
   return null; // 无任何落点配置：诊断如实报告缺口，不假装已落盘
-}
-
-// 脱敏：JWT/base64 token（与 drivers 错误脱敏同口径）、Bearer 值、
-// Authorization/Cookie 等凭据头整行值、key=value / key:value 形式的密钥字段。
-// 完整日志与内存预览都只存脱敏后文本——不记录未脱敏凭据/Cookie/Token。
-function redactStderrSecrets(text) {
-  let s = String(text);
-  s = s.replace(/eyJ[A-Za-z0-9_.=-]+/g, '[redacted]');
-  s = s.replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[redacted]');
-  s = s.replace(/((?:set-)?cookie|authorization|x-api-key|api-key)(\s*[:=]\s*)[^\r\n]+/gi,
-    '$1$2[redacted]');
-  s = s.replace(/(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|passwd|credential)["']?\s*[:=]\s*)(["']?)[^\s"',;}\]]+/gi,
-    '$1$2[redacted]');
-  return s;
 }
 
 function projectEdit(params, cwd) {
@@ -260,7 +247,7 @@ export class ZCodeAppServerAdapter {
     this.child.stdout.on('data', (data) => this._onData(data));
     this.child.stderr.on('data', (data) => {
       // 先脱敏，再分别进入有限预览与完整落盘日志（两者都不存原始凭据）。
-      const text = redactStderrSecrets(data.toString());
+      const text = redactSecrets(data.toString());
       this._stderr += text;
       if (this._stderr.length > STDERR_PREVIEW_LIMIT) this._stderr = this._stderr.slice(-STDERR_PREVIEW_LIMIT);
       this._appendStderrLog(text);
@@ -769,11 +756,12 @@ export class ZCodeAppServerAdapter {
     const aliveBeforeStop = child ? !child.killed : false;
     let rpcResult = null;
     let rpcFailed = false;
+    let rpcError = null;
     if (this.sessionId) {
       try {
         rpcResult = await this._request('session/stop', { sessionId: this.sessionId }, 5000);
-      } catch {
-        rpcResult = null;
+      } catch (error) {
+        rpcError = { code: error?.code, detail: redactSecrets(error?.message || error) };
         rpcFailed = true;
       }
     } else {
@@ -799,6 +787,7 @@ export class ZCodeAppServerAdapter {
         writes_stopped: stopped,
         rpc_result: rpcResult,
         rpc_failed: rpcFailed,
+        ...(rpcError ? { rpc_error: rpcError } : {}),
       },
     };
   }

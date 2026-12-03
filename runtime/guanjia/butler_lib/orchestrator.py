@@ -14,10 +14,11 @@ import time
 import traceback
 from pathlib import Path
 
-from . import orders, runs_store
+from . import db, orders, recovery, runs_store, workflow_index
+from .backend_runtime import redact
 from .run_outcome import project_result
 from .runtime_config import runs_root
-from .storage import STATE_FILENAME as ORCHESTRATOR_STATE_FILENAME, file_lock, write_json
+from .storage import STATE_FILENAME as ORCHESTRATOR_STATE_FILENAME, write_json
 
 try:
     from .dag import Dag
@@ -26,10 +27,6 @@ except ImportError:  # 以 `python butler_lib/orchestrator.py` 直接运行时
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
-
-def cancel_path(state_dir: Path, run_id: str) -> Path:
-    return state_dir / f"cancel-{run_id}.json"
-
 
 def task_buckets(tasks: dict) -> dict:
     """任务状态分桶的单一权威（编排器 summary 与 MCP guanjia_status 共用，
@@ -58,7 +55,7 @@ class Orchestrator:
     STATE_FILENAME = ORCHESTRATOR_STATE_FILENAME
 
     def __init__(self, plan: dict, state_dir: Path, executor=None, max_parallel: int = 2,
-                 runs_root: Path | None = None):
+                 runs_root: Path | None = None, *, prepare=None):
   # executor: callable(task: dict, ctx: dict) -> dict，
   # 返回 {"submitted":bool,"verified":bool,"artifacts":[...],"checks":[...],"error":str?}
   # parallel=True 时 executor 会被多线程并发调用：必须线程安全
@@ -69,6 +66,7 @@ class Orchestrator:
         self.plan = plan
         self.dag = Dag(plan)
         self.executor = executor
+        self.prepare = prepare
         self.max_parallel = max(1, int(max_parallel))
         self.state_dir = Path(state_dir)
         self.state_path = self.state_dir / self.STATE_FILENAME
@@ -111,27 +109,19 @@ class Orchestrator:
         }
 
     def _load(self) -> dict | None:
-        if not self.state_path.exists():
+        try:
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return None
-        with file_lock(self.state_path.with_suffix(".queue-wait.lock")):
-            if not self.state_path.exists():
-                return None
-            with open(self.state_path, "r", encoding="utf-8") as fh:
-                return json.load(fh)
+        for task in state["tasks"].values():
+            if "queueWait" in task:
+                task["run_id"] = workflow_index.task_run_id(task)
+                del task["queueWait"]
+        return state
 
     def _save(self, state: dict) -> None:
-        """原子写（与 workflow_runner._mark_task_queue_state 共用 .queue-wait.lock，消除并发覆盖）。"""
-        with file_lock(self.state_path.with_suffix(".queue-wait.lock")):
-            if self.state_path.is_file():
-                disk = json.loads(self.state_path.read_text(encoding="utf-8"))
-                for tid, task in state["tasks"].items():
-                    saved = disk["tasks"].get(tid, {})
-                    if task["status"] == "dispatched" and task.get("run_id") == saved.get("run_id"):
-                        task.pop("queueWait", None)
-                        if "queueWait" in saved:
-                            task["queueWait"] = saved["queueWait"]
-            state["updated_at"] = _now()
-            write_json(self.state_path, state)
+        state["updated_at"] = _now()
+        write_json(self.state_path, state)
 
     def initialize(self) -> dict:
         state = self._load()
@@ -234,7 +224,7 @@ class Orchestrator:
 
     @staticmethod
     def _executor_failure(task_state: dict, exc: Exception) -> tuple[str, str, list, str]:
-        trace = traceback.format_exc()
+        trace = redact(traceback.format_exc())
         run_id = task_state["run_id"]
         row = runs_store.get(run_id)
         code = "E_WORKFLOW_TASK_EXCEPTION"
@@ -244,7 +234,7 @@ class Orchestrator:
                 chain.get("receipt"), chain, runs_store.order_of(row)
             )["status"] == "unknown":
                 code = "E_EXECUTION_UNKNOWN"
-        error = f"{code}: {type(exc).__name__}: {exc}"
+        error = f"{code}: {type(exc).__name__}: {redact(str(exc))}"
         Orchestrator._trace(task_state, "executor_exception", run_id=run_id,
                             detail=error, traceback=trace)
         return "failed", error, [], run_id
@@ -253,7 +243,6 @@ class Orchestrator:
                       run_id: str, done: set, failed: set) -> None:
         """将单次 executor 结果落入任务状态与 history（仅主线程调用，不含 blocked 传播）。"""
         st["run_id"] = run_id
-        st.pop("queueWait", None)
         st.update(status=status, artifacts=artifacts, error=err, updated_at=_now())
         if status == "verified":
             done.add(tid)
@@ -310,7 +299,9 @@ class Orchestrator:
             )
             t["attempts"] = t.get("attempts", 0) + 1
             t["status"] = "pending"
-            t["run_id"] = orders.new_run_id()
+            run_id = orders.new_run_id()
+            workflow_index.register_retry(t.get("run_id"), run_id)
+            t["run_id"] = run_id
             t["error"] = ""
             t["updated_at"] = _now()
             recovered.add(tid)
@@ -330,10 +321,22 @@ class Orchestrator:
         out = {"reset": 0, "settled": 0, "in_flight": [], "needs_escalation": [],
                "needs_review": [], "settled_failed": []}
         tasks = state["tasks"]
+        run_ids = {task["run_id"] for task in tasks.values()
+                   if task["status"] in ("pending", "ready", "dispatched") and task.get("run_id")}
+        if run_ids:
+            recovery.settle_runs(self._resolve_runs_root(), run_ids=run_ids)
         changed = False
         for tid in sorted(tasks):
             t = tasks[tid]
-            if t.get("status") != "dispatched":
+            status = t["status"]
+            if status in ("pending", "ready"):
+                rid = t.get("run_id")
+                row = runs_store.get(rid) if rid else None
+                if row is None or row["task_id"] != tid:
+                    continue
+                t["status"] = "dispatched"
+                changed = True
+            elif status != "dispatched":
                 continue
   # 合并 plan task（补 cwd/backend 等 plan 字段）与状态记录（status/history 等）
             merged = dict(self.dag.task(tid) or {"id": tid})
@@ -344,7 +347,6 @@ class Orchestrator:
                 accepted = action == "settle_done"
                 t["status"] = "verified" if accepted else d["status"]
                 t["error"] = "" if accepted else str(d.get("error") or "receipt accepted=False")
-                t.pop("queueWait", None)
                 if accepted:
                     t["artifacts"] = d["artifacts"]
                 if d.get("run_id"):
@@ -353,11 +355,11 @@ class Orchestrator:
                             else "resume_settle_receipt_failed",
                             run_id=d.get("run_id", ""))
                 out["settled"] += 1
-                if not accepted:
+                if not accepted and not d.get("safe_to_retry"):
                     out["settled_failed"].append(tid)
                 changed = True
-            elif action == "reset":
-                self._trace(t, "resume_reset_from_dispatched")
+            elif action == "start_queued":
+                self._trace(t, "resume_start_unclaimed_run", run_id=d["run_id"])
                 t["status"] = "pending"
                 t["error"] = ""
                 changed = True
@@ -383,12 +385,18 @@ class Orchestrator:
         return out
 
     def _dispatched_disposition(self, task: dict) -> dict:
-        run_id = task.get("run_id") or (task.get("queueWait") or {}).get("runId")
-        row = runs_store.get(run_id) if run_id else None
+        run_id = task.get("run_id")
+        with db.connect() as conn:
+            row = runs_store.get(run_id, conn=conn) if run_id else None
+            if row is None and run_id and workflow_index.cancelled_before_start(conn, run_id):
+                return {"action": "settle_failed", "run_id": run_id, "status": "cancelled",
+                        "error": workflow_index.CANCELLED_BEFORE_START}
         if row is None or row["task_id"] != task["id"]:
             return {"action": "needs_escalation", "run_id": run_id,
                     "detail": "缺少与当前任务关联的 SQLite 派工记录，保持原任务等待核对。"}
         if row["finished_at"] is None:
+            if self.prepare is not None and row["runner_pid"] is None and runs_store.latest_attempt(run_id) is None:
+                return {"action": "start_queued", "run_id": run_id}
             return {"action": "keep", "run_id": run_id, "detail": "派工仍在途，等待同一 runId。"}
         chain = runs_store.result_of(row)
         result = project_result(chain.get("receipt"), chain, chain["order"])
@@ -396,7 +404,8 @@ class Orchestrator:
             return {"action": "needs_review", "run_id": run_id, "detail": "投递终态未知，保持原任务等待核对。"}
         return {"action": "settle_done" if result["accepted"] else "settle_failed", "run_id": run_id,
                 "status": "cancelled" if result["status"] == "cancelled" else "failed",
-                "error": chain.get("error"), "artifacts": result["artifacts"]}
+                "error": chain.get("error"), "artifacts": result["artifacts"],
+                "safe_to_retry": row["state"] == "not_sent" and row["error_code"] == "E_RUNNER_EXIT_BEFORE_SEND"}
 
     def _run_loop(self, state: dict, max_stages: int | None, recover: bool = False,
                   parallel: bool = False, no_recover: set | None = None) -> dict:
@@ -411,11 +420,14 @@ class Orchestrator:
             for stage in stages:
                 while True:
                     cancelled = set()
-                    for tid, task in tasks.items():
-                        rid = task.get("run_id")
-                        if task["status"] in ("pending", "ready") and rid and cancel_path(self.state_dir, rid).is_file():
-                            task.update(status="cancelled", error="E_CANCELLED_BEFORE_SEND", updated_at=_now())
-                            cancelled.add(tid)
+                    with db.connect() as conn:
+                        for tid, task in tasks.items():
+                            if task["status"] not in ("pending", "ready") or not task.get("run_id"):
+                                continue
+                            error = workflow_index.task_cancellation(conn, task["run_id"], tid)
+                            if error is not None:
+                                task.update(status="cancelled", error=error, updated_at=_now())
+                                cancelled.add(tid)
                     if cancelled:
                         failed.update(cancelled)
                         self._propagate_blocked(tasks, cancelled)
@@ -429,9 +441,23 @@ class Orchestrator:
                     ]
                     available = workers - len(in_flight)
                     for tid in ready[:available]:
-                        self._begin_dispatch(tasks[tid])
-                        self._save(state)
+                        task_state = tasks[tid]
+                        if not task_state.get("run_id"):
+                            task_state["run_id"] = orders.new_run_id()
+                            self._save(state)
                         task, ctx = self._task_ctx(tid, state)
+                        task_state["attempts"] += 1
+                        ctx["attempt"] = task_state["attempts"]
+                        if self.prepare is not None:
+                            try:
+                                self.prepare(task, ctx)
+                            except Exception as exc:
+                                self._apply_result(task_state, tid, *self._executor_failure(task_state, exc), done, failed)
+                                self._propagate_blocked(tasks, {tid})
+                                self._save(state)
+                                continue
+                        task_state.update(status="dispatched", updated_at=_now())
+                        self._save(state)
                         future = pool.submit(self._call_executor, task, ctx, self.executor)
                         in_flight[future] = tid, time.monotonic()
                     if not in_flight:
@@ -461,14 +487,6 @@ class Orchestrator:
                        for tid, task in tasks.items()):
                     break
         return self._summary_from_state(state)
-
-    @staticmethod
-    def _begin_dispatch(task_state: dict) -> None:
-        task_state.pop("queueWait", None)
-        task_state.update(status="dispatched", updated_at=_now())
-        if not task_state.get("run_id"):
-            task_state["run_id"] = orders.new_run_id()
-        task_state["attempts"] += 1
 
     def _summary_from_state(self, state: dict) -> dict:
         tasks = state.get("tasks", {})

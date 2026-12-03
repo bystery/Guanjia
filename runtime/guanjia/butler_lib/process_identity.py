@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import csv
 import ctypes
+import locale
+import logging
 import os
 import signal
 import subprocess
@@ -68,8 +70,11 @@ def create_time(pid: int) -> int | None:
         return _windows_create_time(pid)
     try:
         import psutil  # optional; not shipped with the Windows runtime
+    except ImportError:
+        return None
+    try:
         return int(psutil.Process(pid).create_time() * 1_000_000_000)
-    except Exception:
+    except (psutil.Error, OSError):
         return None
 
 
@@ -102,13 +107,13 @@ def system_pids() -> set[int] | None:
 
 def _os_alive(pid: int) -> bool:
     try:
-        import psutil  # noqa: WPS433
-    except Exception:
+        import psutil
+    except ImportError:
         psutil = None
     if psutil is not None:
         try:
             return bool(psutil.pid_exists(int(pid)))
-        except Exception:
+        except (psutil.Error, OSError):
             pass
     if os.name != "nt":
         try:
@@ -116,7 +121,7 @@ def _os_alive(pid: int) -> bool:
             return True
         except ProcessLookupError:
             return False
-        except OSError:
+        except PermissionError:
             return True
     pids = system_pids()
     return pids is None or pid in pids
@@ -131,6 +136,11 @@ def is_alive(pid: int, expected_create_time: int | None = None) -> bool:
     """
     if not _os_alive(int(pid)):
         return False
+    return matches_creation(pid, expected_create_time)
+
+
+def matches_creation(pid: int, expected_create_time: int | None) -> bool:
+    """Check for PID reuse when the caller has already checked PID presence."""
     if expected_create_time is None:
         return True
     actual = create_time(int(pid))
@@ -159,11 +169,17 @@ def end_process(child) -> str:
     if os.name == "nt":
         try:
             outcome = subprocess.run(["taskkill.exe", "/PID", str(child.pid), "/T", "/F"],
-                                     capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
+                                     capture_output=True, encoding=locale.getencoding(), errors="replace",
+                                     creationflags=subprocess.CREATE_NO_WINDOW, timeout=4)
             if outcome.returncode == 0:
                 method = "process_tree"
+            else:
+                logging.getLogger(__name__).warning(
+                    "Process tree termination unconfirmed for PID %s (exit %s)\nstdout: %s\nstderr: %s",
+                    child.pid, outcome.returncode, outcome.stdout, outcome.stderr,
+                )
         except (OSError, subprocess.TimeoutExpired):
-            pass
+            logging.getLogger(__name__).exception("Process tree termination failed for PID %s", child.pid)
     else:
         try:
             os.killpg(child.pid, signal.SIGKILL)

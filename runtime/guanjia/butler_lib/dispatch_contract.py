@@ -70,11 +70,8 @@ class DispatchReceipt(TypedDict):
     modelVerified: NotRequired[bool]
     verification: NotRequired[dict]
     warnings: NotRequired[list[str]]
-  # 网页假完成检出（backend_browser._receipt 的 completed 分支标注）。
-  # completed 回执上的 deliveryUncertain 语义="回复疑似配额/订阅提示而非任务
-  # 产出"：送达与站点终态事实成立，不改 dispatchState，交主控核对后处置。
+  # 已发送但本地未能证实终态，由调用方继续查询同一 runId。
     deliveryUncertain: NotRequired[bool]
-    deliveryUncertainty: NotRequired[dict]
     usage: NotRequired[dict]
     quotaObserved: NotRequired[bool]
     quotaKind: NotRequired[Literal["exhausted", "rate_limit"]]
@@ -174,121 +171,6 @@ def delivery_uncertain(receipt) -> bool:
     """Receipt explicitly marks "sent but not locally confirmed"."""
     return (isinstance(receipt, dict)
             and receipt.get("deliveryUncertain") is True)
-
-
-# ---------------------------------------------------------------------------
-# 网页假完成检出（纯函数）
-# ---------------------------------------------------------------------------
-
-# 弱信号（警告/升级引导/订阅词）在正常产出里很常见，仅受占比门约束；强信号受短回复/末行门兜底。
-_QUOTA_PROMPT_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
-    ("quota_reached",
-     re.compile(r"quota\s*(?:has\s+been\s+)?(?:reached|exhausted|exceeded|used\s*up)"
-                r"|quota\s+(?:is\s+)?(?:over|exhausted|used\s+up|has\s+run\s+out|run\s+out)", re.I)),
-    ("individual_quota", re.compile(r"individual\s+quota", re.I)),
-    ("out_of_quota", re.compile(r"out\s+of\s+(?:quota|credits?|tokens?|requests?|messages?)", re.I)),
-    ("limit_reached",
-     re.compile(r"(?:reached|hit|exceeded)\s+(?:your|the|a|an)\s+(?:free\s+|daily\s+|monthly\s+)?"
-                r"(?:usage|quota|message|token|rate|request)\s*(?:limit|cap)?", re.I)),
-    ("usage_limit", re.compile(r"\b(?:usage|quota|rate)\s+limit\b", re.I)),
-    ("upgrade_prompt",
-     re.compile(r"upgrade\s+to\s+(?:a\s+|the\s+)?(?:paid|pro|plus|premium|super|business|team|enterprise)\b"
-                r"|upgrade\s+to\s+continue", re.I)),
-    ("subscription_prompt", re.compile(r"\bsubscri(?:ption|be|bed)\b", re.I)),
-    ("cn_quota_exhausted",
-     re.compile(r"(?:额度|配额|用量|使用量|使用次数|次数)(?:已经?)?"
-                r"(?:耗尽|用完|用尽|用光|超限|超标|不足|告罄|已?达到?上?限|已满|满了)")),
-    # 前置语序要求带用量/额度等名词，避免误伤"并发已达到上限"等正常叙述
-    ("cn_limit_reached",
-     re.compile(r"(?:您|你)?(?:已经?)?达到?"
-                r"(?:今日|今天|本月|当月|本日|当日|每[日天月]|免费)?"
-                r"(?:用量|使用量|使用次数|使用|额度|配额|次数)的?上?限")),
-    ("cn_rate_limit", re.compile(r"限流|请求过于频繁|频率限制|速率限制|触发限速|访问过于频繁")),
-    ("cn_upgrade_prompt",
-     re.compile(r"(?:升级|开通|订阅)(?:到|至)?[^。！？!?\n]{0,16}"
-                r"(?:会员|套餐|计划|专业版|高级版|高级功能|付费|pro|plus|premium|订阅|继续使用|解锁)", re.I)),
-    ("warning_notice", re.compile(r"⚠")),
-)
-
-_QUOTA_PROMPT_WEAK_PATTERNS = frozenset(
-    {"upgrade_prompt", "subscription_prompt", "cn_upgrade_prompt", "warning_notice"})
-
-QUOTA_PROMPT_MIN_SHARE = 0.4
-QUOTA_PROMPT_SHORT_REPLY_CHARS = 400
-QUOTA_PROMPT_SNIPPET_CHARS = 200
-_SEGMENT_SPLIT_RE = re.compile(r"[。！？!?\n\r]+")
-QUOTA_PROMPT_TRAILING_CANNED_MAX_CHARS = QUOTA_PROMPT_SHORT_REPLY_CHARS
-
-QUOTA_PROMPT_REPLY_WARNING = (
-    "回复疑似配额/订阅提示而非任务产出：核对回复全文，确属配额问题请换账号/执行者重派，不要当成功验收")
-
-
-def _quota_trailing_canned(last_seg):
-    """末行同时包含强配额信号与另一类提示词且为短文本时，返回 (模式名, 末行)。"""
-    if len(last_seg) > QUOTA_PROMPT_TRAILING_CANNED_MAX_CHARS:
-        return None
-    names = [name for name, pattern in _QUOTA_PROMPT_PATTERNS if pattern.search(last_seg)]
-    strong = [name for name in names if name not in _QUOTA_PROMPT_WEAK_PATTERNS]
-    if strong and len(names) >= 2:
-        return strong[0], last_seg
-    return None
-
-
-def detect_quota_prompt_reply(text) -> dict | None:
-    """检测网页回复是否疑似配额/订阅提示（占比门 / 短文本强信号门 / 末行罐头门）。"""
-    if not isinstance(text, str):
-        return None
-    segments = [seg.strip() for seg in _SEGMENT_SPLIT_RE.split(text) if seg.strip()]
-    if not segments:
-        return None
-    total = sum(len(seg) for seg in segments)
-    if total <= 0:
-        return None
-    matched_len = 0
-    first = None
-    first_strong = None
-    for seg in segments:
-        for name, pattern in _QUOTA_PROMPT_PATTERNS:
-            if pattern.search(seg):
-                matched_len += len(seg)
-                if first is None:
-                    first = (name, seg)
-                if first_strong is None and name not in _QUOTA_PROMPT_WEAK_PATTERNS:
-                    first_strong = (name, seg)
-                break
-    if first is None:
-        return None
-  # 双门：长回复走占比门（防误伤长报告里偶发的配额提及）；短回复兜底只认
-  # 强信号命中（低占比短混排是占比门的结构性漏报；弱信号不触发兜底，见
-  # _QUOTA_PROMPT_WEAK_PATTERNS 注）。
-    short_reply = total < QUOTA_PROMPT_SHORT_REPLY_CHARS and first_strong is not None
-    dominant = matched_len / total > QUOTA_PROMPT_MIN_SHARE
-  # 弱信号独占命中且文本 <400 字符 → 占比不可信：一句 ⚠/升级引导就能占满短
-  # 回复（"构建完成。⚠ 有 2 个 warning"、"建议升级到最新版本以继续
-  # 使用"），不判疑似；弱信号的占比门只在长文本上有意义（≥400 字符的报告里
-  # 配额文案占主体才是真信号）。强信号独占/共现不受此限。
-    if dominant and first_strong is None and total < QUOTA_PROMPT_SHORT_REPLY_CHARS:
-        return None
-  # 结尾罐头门：末行罐头（组合盲区）不受占比门/短回复门限制，见
-  # _quota_trailing_canned。
-    trailing = _quota_trailing_canned(segments[-1])
-    if not (dominant or short_reply or trailing):
-        return None
-    if trailing is not None and not (dominant or short_reply):
-      # 结尾罐头是唯一触发门：证据指向末行罐头本身，而非叙述里的首个命中。
-        name, snippet = trailing
-        reason = ("回复以罐头配额/订阅提示行收尾（额度终态陈述与升级/订阅等引导并存）："
-                  "疑似站点在任务叙述后追加的受限提示而非任务产出")
-    else:
-        name, snippet = first_strong or first
-        if dominant:
-            reason = "回复主体（>40%）为配额/订阅类提示文本，疑似站点配额/订阅受限提示而非任务产出"
-        else:
-            reason = ("短回复（可见文本 <400 字符）命中配额/限流类强信号：派工语境下短文本"
-                      "几乎不可能是恰好提到配额的正常产出，疑似站点罐头提示而非任务产出")
-    return {"matchedPattern": name,
-            "snippet": snippet[:QUOTA_PROMPT_SNIPPET_CHARS],
-            "reason": reason}
 
 
 def verification_status(chain: dict) -> bool | None:

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 from .storage import site_lock
@@ -75,19 +74,3 @@ def acquire(data_dir, *, timeout_s: float = DEFAULT_GATE_TIMEOUT_S,
                 "session gate: all %d slots busy for %.0fs: %s"
                 % (max_slots, float(timeout_s), slot_dir(data_dir)))
         time.sleep(poll_s)
-
-
-@contextmanager
-def setup_slot(data_dir, *, timeout_s: float = DEFAULT_GATE_TIMEOUT_S,
-               max_slots: int = MAX_CONCURRENT_SESSION_SETUPS,
-               poll_s: float = POLL_S):
-    """acquire/release 的上下文管理器形态：退出（含异常）必释放。
-
-    with session_gate.setup_slot(data_dir):
-        ...会话建立临界区...
-    """
-    slot = acquire(data_dir, timeout_s=timeout_s, max_slots=max_slots, poll_s=poll_s)
-    try:
-        yield slot
-    finally:
-        slot.release()

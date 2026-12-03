@@ -7,19 +7,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import queue
 import re
 import subprocess
-import threading
+import tempfile
 import time
-from collections import deque
 from pathlib import Path
 
-from .backend_runtime import NO_WINDOW, redact, same_path
+from .backend_runtime import (JsonLineSession, NO_WINDOW, NativeTurnFiles, attach_facts,
+                              redact, reply_fields, same_path, verify_project)
 from .executor_contract import model_scoped_only
-from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED, model_config_fact
-from .process_identity import end_process
+from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED
+from .run_control import popen
 from .storage import write_atomic_text, write_json
 from .workbuddy_account import identity, token_from_config
 from . import db, queue_store
@@ -47,6 +48,12 @@ def terminal_business_fields(result: dict, *, work_started: bool) -> dict:
         if not isinstance(source, dict):
             continue
         code = str(source.get("error_code") or source.get("code") or "")
+        if (code in (QUOTA_EXHAUSTED, "quota_exhausted", "insufficient_quota")
+                and not work_started and source.get("requestAccepted") is False):
+            return {"accepted": False, "dispatchState": "not_sent", "requestAccepted": False,
+                    "error_code": QUOTA_EXHAUSTED,
+                    "error": redact(str(source.get("message") or "WorkBuddy 拒绝请求（额度不足）")),
+                    **{key: source[key] for key in ("retryAt", "retryAfterSeconds") if key in source}}
         if code not in ("6000", "6004", "12153"):
             continue
         fields = {"accepted": False, "providerCode": code,
@@ -95,19 +102,6 @@ def _cancel_terminal(subtype) -> bool:
     return isinstance(subtype, str) and subtype.strip().lower() in CANCEL_SUBTYPES
 
 
-def _read_frames(stream, frames) -> None:
-    try:
-        for line in stream:
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(event, dict):
-                frames.put(event)
-    finally:
-        frames.put(None)
-
-
 def _message_text(message: dict) -> str:
   # thinking/tool_use 块不是用户可见回复，只累计 text 块。
     content = message.get("content")
@@ -116,7 +110,7 @@ def _message_text(message: dict) -> str:
     if not isinstance(content, list):
         return ""
     return "".join(block["text"] for block in content
-                   if isinstance(block, dict) and block.get("type") == "text"
+                   if isinstance(block, dict) and block.get("type") in ("text", "output_text")
                    and isinstance(block.get("text"), str))
 
 
@@ -128,14 +122,15 @@ class _StreamReply:
         self._texts: dict[str, str] = {}
         self._anonymous = 0
         self._generation = 0
-        self._authoritative_generations: set[int] = set()
+        self._superseded: set[str] = set()
+        self._after_tool: dict[str, bool] = {}
 
     def add(self, key: str | None, text: str, *, append: bool,
             authoritative: bool = False) -> bool:
         if not text:
             return False
         if authoritative:
-            self._authoritative_generations.add(self._generation)
+            self._superseded.add(f"__stream__-{self._generation}")
             if not key or key == "__stream__":
                 self._anonymous += 1
                 key = f"authoritative-{self._anonymous}"
@@ -144,17 +139,26 @@ class _StreamReply:
             # 匿名增量独立成段：新权威正文到达后开启新 generation，互不覆盖。
             key = f"__stream__-{self._generation}"
         self._texts[key] = self._texts.get(key, "") + text if append else text
+        self._after_tool.pop(key, None)
+        self._after_tool[key] = authoritative
         if key not in self._order:
             self._order.append(key)
         if authoritative:
             self._generation += 1
         return True
 
+    def tool_boundary(self) -> None:
+        self._after_tool.clear()
+        self._generation += 1
+
     def text(self) -> str:
-        # 仅有权威正文落定的段落才丢弃其匿名流式槽；其余匿名增量一律保留。
-        suppressed = {f"__stream__-{generation}" for generation in self._authoritative_generations}
-        return "\n".join(self._texts[key] for key in self._order
-                         if self._texts.get(key) and key not in suppressed)
+        return "\n".join(self._texts[key] for key in self._order if key not in self._superseded)
+
+    def final_message(self) -> tuple[str, bool]:
+        for key in reversed(self._after_tool):
+            if key not in self._superseded:
+                return self._texts[key], self._after_tool[key]
+        return "", False
 
 
 def permission_arguments(access: str) -> tuple[str, list[str]]:
@@ -164,8 +168,6 @@ def permission_arguments(access: str) -> tuple[str, list[str]]:
 
 def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         profile: dict, timeout_s: int | None) -> dict:
-    resume = profile.get("nativeSessionId")
-    account = profile["account"]
     source = profile["accountEntry"].get("configSrc")
     if not source:
         return {"accepted": False, "dispatchState": "not_sent",
@@ -175,17 +177,30 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     if not token:
         return {"accepted": False, "dispatchState": "not_sent",
                 "error_code": "E_MANAGED_ACCOUNT_CONFIG_REQUIRED"}
+    if not profile.get("managedSession"):
+        with tempfile.TemporaryDirectory(prefix="wb-attempt-", dir=run_dir) as directory:
+            return _run_turn(command, env, prompt, cwd, run_dir, profile, timeout_s,
+                             Path(directory), raw, token, None, None)
+
+    resume = profile.get("nativeSessionId")
     fingerprint = identity(token)
     if resume and profile.get("managedCredentialFingerprint") != fingerprint:
         return {"accepted": False, "dispatchState": "not_sent",
                 "error_code": "E_MANAGED_ACCOUNT_CHANGED"}
-    namespace = hashlib.sha256(account.encode()).hexdigest()[:16]
+    namespace = hashlib.sha256(profile["account"].encode()).hexdigest()[:16]
     home = run_dir.parent / "managed-sessions" / profile["managedSessionId"] / namespace
     if resume and (not re.fullmatch(r"[0-9a-fA-F-]{36}", resume)
                    or not any((home / "projects").glob(f"*/{resume}.jsonl"))):
         return {"accepted": False, "dispatchState": "not_sent",
                 "error_code": "E_NATIVE_SESSION_NOT_FOUND"}
     home.mkdir(parents=True, exist_ok=True)
+    return _run_turn(command, env, prompt, cwd, run_dir, profile, timeout_s,
+                     home, raw, token, resume, fingerprint)
+
+
+def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, profile: dict,
+              timeout_s: int | None, home: Path, raw: bytes, token: str,
+              resume: str | None, fingerprint: str | None) -> dict:
     config = run_dir / "workbuddy-session-config.json"
     mode, permission_args = permission_arguments(profile["access"])
     model = profile["model"]
@@ -196,9 +211,8 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     if profile["effort"] != "product_default":
         args.extend(("--effort", profile["effort"]))
     args.extend(context_arguments(profile.get("contextWindow")))
-    child = None
-    frames = queue.SimpleQueue()
-    stderr_lines: deque[str] = deque(maxlen=64)
+    transport = None
+    files = NativeTurnFiles(run_dir)
     init, result, native, active = {}, None, resume, False
     cancel_at = None
     cancel_ack = False
@@ -214,32 +228,25 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     tool_used = False
 
     def report():
-        write_json(run_dir / "native-turn.json", {
-            "state": ("cancel_requested" if cancel_at and state not in ("completed", "cancelled", "unknown")
-                      else state), "nativeSessionId": native,
-            "cancelForwarded": cancel_at is not None, "cancelAcknowledged": bool(cancel_ack),
-            "cancelResultSubtype": cancel_result_subtype,
-            "projectPath": init.get("cwd"),
-            "updatedAt": time.time()})
+        phase = ("cancel_requested" if cancel_at and state not in ("completed", "cancelled", "unknown") else state)
+        files.write_progress(state=phase, nativeSessionId=native, cancelForwarded=cancel_at is not None,
+                             cancelAcknowledged=cancel_ack, cancelResultSubtype=cancel_result_subtype,
+                             projectPath=init.get("cwd"))
 
-    def send(message):
-        child.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
-        child.stdin.flush()
+    reported_write_errors = set()
 
-    def persist_frame(kind):
-      # 判活证据：WorkBuddy 的 native-turn.json 是 2 秒心跳，不能证明轮次有产出。
+    def persist_evidence(name, write, value):
+        path = run_dir / name
         try:
-            write_json(run_dir / "native-frame.json",
-                       {"at": time.time(), "eventType": str(kind or "")})
-        except OSError:
-            pass
+            write(path, value)
+        except OSError as exc:
+            if path not in reported_write_errors:
+                reported_write_errors.add(path)
+                logging.getLogger(__name__).warning("WorkBuddy evidence unavailable at %s: %s: %s",
+                                                    path, type(exc).__name__, redact(str(exc)))
 
     def persist_reply():
-      # 过程中文本先落盘，终态缺失/进程被截断时仍可回读，写失败不打断轮次。
-        try:
-            write_atomic_text(run_dir / "native-reply.txt", redact(stream.text()))
-        except OSError:
-            pass
+        persist_evidence("native-reply.txt", write_atomic_text, redact(stream.text()))
 
     def _drive_messages() -> None:
         nonlocal init, result, native, active, seen_model, last_report, error
@@ -247,9 +254,9 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
   # None=完成驱动：只由 result 终态事件/进程退出/用户停止收尾，不设任务截止。
         while timeout_s is None or time.monotonic() - started < timeout_s:
             now = time.monotonic()
-            if active and not cancel_at and (run_dir / "cancel-request.json").is_file():
+            if active and not cancel_at and files.cancel_requested():
                 cancel_at = now
-                send({"type": "control_request", "request_id": INTERRUPT_REQUEST_ID,
+                transport.send({"type": "control_request", "request_id": INTERRUPT_REQUEST_ID,
                       "request": {"subtype": "interrupt"}})
             if cancel_at and now - cancel_at > CANCEL_RESULT_TIMEOUT_S:
                 error = "E_NATIVE_CANCEL_UNVERIFIED"
@@ -258,14 +265,16 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                 report()
                 last_report = now
             try:
-                event = frames.get(timeout=0.25)
+                event = transport.receive(timeout=0.25)
             except queue.Empty:
                 continue
             if event is None:
                 break
             kind = event.get("type")
-            tool_used = tool_used or tool_event(event)
-            persist_frame(kind)
+            used_tool = tool_event(event)
+            tool_used = tool_used or used_tool
+            # The heartbeat alone does not establish that the turn produced a frame.
+            persist_evidence("native-frame.json", write_json, {"at": time.time(), "eventType": str(kind or "")})
             if kind == "system" and event.get("subtype") == "init":
                 init, native = event, event.get("session_id")
                 active = bool(native)
@@ -304,13 +313,15 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                 response = {"allowed": False, "reason": "此权限需由主会话另行授权"}
                 if request.get("tool_name") == "ExitPlanMode":
                     response["interrupt"] = True
-                send({"type": "control_response", "response": {
+                transport.send({"type": "control_response", "response": {
                     "subtype": "success", "request_id": event.get("request_id"), "response": response}})
             elif kind == "result":
                 result = event
                 if cancel_at:
                     cancel_result_subtype = event.get("subtype")
                 break
+            if used_tool:
+                stream.tool_boundary()
 
     def _archive_turn() -> dict:
         nonlocal result, state, error
@@ -319,34 +330,21 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         result_reply = result.get("result")
         result_reply = result_reply if isinstance(result_reply, str) and result_reply.strip() else ""
         stream_text = stream.text()
+        final_text, final_authoritative = stream.final_message()
         has_result = bool(result)
         same_project = isinstance(project, str) and same_path(project, cwd)
         verified = bool(native and (not resume or resume == native)
                         and native == result.get("session_id") and same_project)
       # 三事实分离：执行完成只认原生终态证据；模型/权限符合性单独报 config，
       # 不用 seen_model == model 原始字符串相等否定已完成（hy4free≡hy4-free 归一比对）。
-      # success 终态自带空正文但过程有文本时仍算完成：回复由流式累计兜底。
-        accepted = bool(verified and result.get("subtype") == "success" and result.get("is_error") is not True
-                        and (result_reply or stream_text))
-        config_fact = model_config_fact(model, seen_model)
-        observed_mode = init.get("permissionMode")
-        if observed_mode is None:
-            perm_note, perm_status = "权限档未回读（init 缺失）", "unverified"
-        elif observed_mode != mode:
-            perm_note, perm_status = f"权限档不符合要求：请求 {mode}，回读 {observed_mode}", "mismatch"
-        else:
-            perm_note = None
-        if perm_note:
-            statuses = (config_fact["status"], perm_status)
-            merged = "mismatch" if "mismatch" in statuses else "unverified" if "unverified" in statuses else "match"
-            config_fact = {"status": merged, "detail": config_fact["detail"] + "；" + perm_note}
+        accepted = verified and result.get("subtype") == "success" and result.get("is_error") is not True
         # 取消终态仅认明确取消类 subtype，或 interrupt 被受理后返回的非 success 终态
         result_session = result.get("session_id")
         session_ok = bool(native and same_project and result_session in (None, native))
         stop_receipt = bool(cancel_at and cancel_ack and result.get("subtype")
                             and result.get("subtype") != "success")
         cancelled = bool(session_ok and (_cancel_terminal(result.get("subtype")) or stop_receipt))
-        state = "completed" if accepted else "cancelled" if cancelled else "unknown" if child else "not_sent"
+        state = "completed" if accepted else "cancelled" if cancelled else "unknown" if transport else "not_sent"
         if not accepted and not cancelled and error is None:
             if not has_result and stream_text:
       # 无原生终态但过程中已有产出：保留文本并明确"勿整单重派"，不许回执成空回复。
@@ -358,32 +356,31 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                     missing.append("原生会话身份或项目路径未核实")
                 if result.get("subtype") != "success" or result.get("is_error") is True:
                     missing.append(f"原生终态非 success（subtype={result.get('subtype') or '缺失'}）")
-                elif not result_reply:
-                    missing.append("原生 success 终态但回复文本为空")
+                    if detail := result.get("error") or result.get("message"):
+                        missing.append(redact(str(detail)))
+                    errors = result.get("errors")
+                    if isinstance(errors, list):
+                        missing.extend(redact(detail) for detail in errors if isinstance(detail, str) and detail.strip())
                 error = "；".join(missing) or None
         if result_reply:
-            reply, reply_source, reply_complete, partial_reply = result_reply, "result", True, False
-        elif stream_text:
-            reply, reply_source, reply_complete, partial_reply = stream_text, "stream", False, True
+            reply, source, complete = result_reply, "result", True
+        elif accepted and final_text.strip():
+            reply, source, complete = final_text, "assistant" if final_authoritative else "stream", final_authoritative
         else:
-            reply, reply_source, reply_complete, partial_reply = "", "none", False, False
+            reply, source, complete = "" if accepted else stream_text, "stream", False
+        usage = dict(result.get("usage") or {})
+        for field, key in (("total_cost_usd", "cost_usd"), ("credits", "credits")):
+            if field in result:
+                usage[key] = result[field]
         receipt = {"accepted": accepted, "dispatchState": state, "native_session_id": native,
                 "projectPath": str(cwd.resolve()) if same_project else None,
-                "projectVerified": same_project,
-                "verification": {"project": "match" if same_project else
-                                 ("unverified" if not project else "mismatch")},
-                "reply": redact(reply),
-                "replySource": reply_source,
-                "replyComplete": reply_complete,
-                "partialReply": partial_reply,
-                "streamChars": len(stream_text),
+                **reply_fields(redact(reply), source, complete, stream_chars=len(stream_text)),
                 "effectiveConfig": {"modelId": seen_model, "permissionMode": init.get("permissionMode")},
-                "usage": result.get("usage") or {}, "cancelForwarded": bool(cancel_at),
+                "usage": usage, "cancelForwarded": bool(cancel_at),
                 "cancelAcknowledged": bool(cancel_ack),
                 "cancelAckSubtype": cancel_ack_subtype,
                 "cancelResultSubtype": cancel_result_subtype,
                 "localStopEvidence": local_stop if cancel_at else None,
-                "managedCredentialFingerprint": fingerprint,
                 "error_code": (None if accepted else "E_CANCELLED" if cancelled else
                                "E_NATIVE_CANCEL_UNVERIFIED" if cancel_at else "E_NATIVE_RESULT_UNVERIFIED"),
                 "error": error}
@@ -411,10 +408,8 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
       # Only the provider's explicit refusal can establish that no work was accepted.
             if result.get("requestAccepted") is False:
                 receipt["dispatchState"] = "not_sent"
-        if not accepted and not cancelled:
-            tail = "\n".join(stderr_lines).strip()
-            if tail:
-                receipt["stderrTail"] = tail[-600:]
+        if not accepted and not cancelled and transport and (tail := transport.stderr_preview()):
+            receipt["stderrTail"] = tail[-600:]
         if not cancelled:
             business = terminal_business_fields(result, work_started=tool_used or bool(stream_text))
             if business:
@@ -428,42 +423,38 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                              and not _cancel_terminal(result.get("subtype")))
         execution_status = ("completed" if accepted else "not_sent" if state == "not_sent"
                             else "failed" if (cancelled or native_failed or state == "failed") else "unknown")
-        execution_detail = ("原生 result.subtype=success，完整回复已接收" if accepted and reply_complete
-                            else "原生 result.subtype=success，回复以流式累计文本兜底" if accepted
-                            else "原生取消终态已确认（用户停止），任务未完成" if cancelled
-                            else str(receipt.get("error") or receipt.get("error_code") or "执行终态未确认"))
-        receipt["facts"] = {"execution": {"status": execution_status, "detail": execution_detail},
-                            "config": config_fact}
+        if accepted:
+            execution_detail = "原生 result.subtype=success"
+            if receipt["replyComplete"]:
+                execution_detail += "，完整回复已接收"
+            elif receipt["partialReply"]:
+                execution_detail += "，回复来自流式增量"
+        elif cancelled:
+            execution_detail = "原生取消终态已确认（用户停止），任务未完成"
+        else:
+            execution_detail = str(receipt.get("error") or receipt.get("error_code") or "执行终态未确认")
+        verify_project(receipt, cwd, project)
         report()
-        return receipt
+        return attach_facts(receipt, requested_model=model, requested_permission=mode, require_permission=True,
+                            execution={"status": execution_status, "detail": execution_detail},
+                            credential_fingerprint=fingerprint)
 
     try:
         config.write_bytes(raw)
-        if (run_dir / "cancel-request.json").is_file():
+        if files.cancel_requested():
             return {"accepted": False, "dispatchState": "cancelled",
                     "error_code": "E_CANCELLED_BEFORE_SEND"}
-        # CLI 会话鉴权优先读 CODEBUDDY_AUTH_TOKEN；不注入会回退到全局登录态，
-        # 可能串成最近登录的别的账号（d51f 恢复 3159 旧会话即此因）。
-        child = subprocess.Popen(args, cwd=cwd, env={**env, "CODEBUDDY_CONFIG_DIR": str(home),
-                                                   "ACC_PRODUCT_CONFIG_PATH": str(config),
-                                                   "CODEBUDDY_AUTH_TOKEN": token},
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 text=True, encoding="utf-8", errors="replace",
-                                 creationflags=NO_WINDOW, start_new_session=os.name != "nt")
+        # 注入所选账号的 CODEBUDDY_AUTH_TOKEN，防止 CLI 回退到全局登录态并串号。
+        child = popen(args, cwd=cwd, env={**env, "CODEBUDDY_CONFIG_DIR": str(home),
+                                        "ACC_PRODUCT_CONFIG_PATH": str(config),
+                                        "CODEBUDDY_AUTH_TOKEN": token},
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                      text=True, encoding="utf-8", errors="replace",
+                      creationflags=NO_WINDOW, start_new_session=os.name != "nt")
 
-        def _read_stderr():
-            if child.stderr is None:
-                return
-            try:
-                for line in child.stderr:
-                    stderr_lines.append(redact(line.rstrip("\r\n")))
-            except (OSError, ValueError):
-                pass
-
-        threading.Thread(target=_read_frames, args=(child.stdout, frames), daemon=True).start()
-        threading.Thread(target=_read_stderr, daemon=True).start()
+        transport = JsonLineSession(child, run_dir / "native-io.log")
         state = "unknown"
-        send({"type": "user", "message": {"role": "user", "content": prompt},
+        transport.send({"type": "user", "message": {"role": "user", "content": prompt},
               "parent_tool_use_id": None, "session_id": resume or ""})
         state = "running"
         _drive_messages()
@@ -471,18 +462,8 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         error = redact(str(exc))
     finally:
         try:
-            if child is not None:
-                try:
-                    if child.stdin is not None:
-                        child.stdin.close()
-                except (OSError, ValueError):
-                    pass
-                if result is not None:
-                    try:
-                        child.wait(timeout=4)
-                    except subprocess.TimeoutExpired:
-                        pass
-                local_stop = end_process(child)
+            if transport is not None:
+                local_stop = transport.close(grace=4 if result is not None else 0)
         finally:
             config.unlink(missing_ok=True)
 

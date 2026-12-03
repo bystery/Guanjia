@@ -1,17 +1,5 @@
-import { renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { nativeFileWriter, redactSecrets } from './native_turn_files.mjs';
 import { dirname, join } from 'node:path';
-
-function writeAtomic(file, data) {
-  const temporary = file + '.' + process.pid + '.tmp';
-  try {
-    writeFileSync(temporary, data);
-    renameSync(temporary, file);
-  } catch {
-    // Losing the observer (state or reply file) does not establish a failed native task.
-  } finally {
-    try { unlinkSync(temporary); } catch {}
-  }
-}
 
 function assistantText(message) {
   const content = message?.content;
@@ -24,6 +12,7 @@ function assistantText(message) {
 }
 
 export function observeQoder(file) {
+  const writeAtomic = nativeFileWriter();
   let native = null;
   let project = null;
   // 同一 message.id 的 thinking/tool_use/text 分帧到达、文本块整段给出：按 id
@@ -42,7 +31,7 @@ export function observeQoder(file) {
         const key = event.message.id || `assistant-${++anonymous}`;
         if (!texts.has(key)) order.push(key);
         texts.set(key, text);
-        if (replyFile) writeAtomic(replyFile, order.map(id => texts.get(id)).filter(Boolean).join('\n'));
+        if (replyFile) writeAtomic(replyFile, redactSecrets(order.map(id => texts.get(id)).filter(Boolean).join('\n')));
       }
     }
     const state = event.type === 'result'
@@ -90,6 +79,9 @@ function errorFields(result) {
   return {};
 }
 
+// The CLI accepts snake_case flags; its native init reports camelCase permission modes.
+const PERMISSION_READBACK = new Map([['acceptEdits', 'accept_edits'], ['bypassPermissions', 'bypass_permissions']]);
+
 export function qoderReceipt(adapter) {
   const init = adapter.nativeInit;
   const result = adapter.nativeResult;
@@ -102,7 +94,7 @@ export function qoderReceipt(adapter) {
   const fields = {
     nativeInit: init ? Object.fromEntries(['cwd', 'model', 'session_id', 'permissionMode']
       .map(key => [key, init[key]])) : null,
-    effectiveConfig: { modelId: adapter.effectiveModel || init?.model || null, permissionMode: init?.permissionMode || null,
+    effectiveConfig: { modelId: adapter.effectiveModel || init?.model || null, permissionMode: PERMISSION_READBACK.get(init?.permissionMode) ?? init?.permissionMode ?? null,
       reasoningRequested: adapter.effortLevel || 'product_default',
       reasoningInjected: adapter.effortLevel || null,
       contextWindowRequested: adapter.contextWindow || null,

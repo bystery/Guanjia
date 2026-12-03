@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from pathlib import Path
@@ -45,6 +46,29 @@ def result_of(row) -> dict | None:
 
 def directory(row) -> Path:
     return Path(row["run_root"]) / row["run_id"]
+
+
+def stall_seconds(backend: str | None) -> float:
+    raw = os.environ.get("GUANJIA_STALL_SECONDS", "").strip()
+    if raw:
+        override = float(raw)
+        if override <= 0:
+            raise ValueError("GUANJIA_STALL_SECONDS must be positive")
+        return override
+    from .backends import REGISTRY
+
+    return getattr(REGISTRY.get(backend), "stall_seconds", None) or 180
+
+
+def observation(row, *, now=None) -> dict:
+    now = time.time() if now is None else now
+    last = row["heartbeat_at"] or row["started_at"] or row["created_at"]
+    age = max(0, int(now - last))
+    return {
+        "state": row["state"], "runnerPid": row["runner_pid"], "heartbeatAt": row["heartbeat_at"],
+        "quietSeconds": age, "stalled": row["state"] == "running" and age >= stall_seconds(row["backend"]),
+        "detail": decode(row["progress_json"]) or {},
+    }
 
 
 def get(run_id: str, *, conn=None):
@@ -108,13 +132,16 @@ def events(run_id: str, *, after=0, kind=None, pending=False):
         ).fetchall()
 
 
-def ack_event(conn, event_id: int) -> None:
-    conn.execute("UPDATE run_events SET acked_at=coalesce(acked_at, ?) WHERE event_id=?",
-                 (time.time(), event_id))
-
-
 def session(conn, key: str):
     return conn.execute("SELECT * FROM sessions WHERE session_key=?", (key,)).fetchone()
+
+
+def workspace_runs(conn, workspace_id: str):
+    return conn.execute(
+        """SELECT run_id, session_key, finished_at, runner_pid, runner_create_time
+           FROM runs WHERE session_key=? OR (run_id=? AND session_key IS NULL)""",
+        (workspace_id, workspace_id),
+    ).fetchall()
 
 
 def insert_session(conn, order: dict, *, at: float, status="active") -> None:
@@ -207,8 +234,10 @@ def touch_heartbeat(run_id: str, *, at: float | None = None) -> None:
 
 
 def cancel_requested(run_id: str) -> bool:
-    row = get(run_id)
-    return row is not None and row["cancel_state"] != ""
+    with db.connect() as conn:
+        return conn.execute(
+            "SELECT 1 FROM runs WHERE run_id=? AND cancel_state != ''", (run_id,),
+        ).fetchone() is not None
 
 
 def request_cancel(conn, run_id: str) -> float | None:
@@ -286,11 +315,6 @@ def _confirm(conn, row, receipt: dict, at: float) -> None:
         """UPDATE attempts SET delivery='confirmed', native_session_id=coalesce(native_session_id, ?),
                    turn_id=coalesce(turn_id, ?) WHERE attempt_id=?""", (native, turn, row["attempt_id"]),
     )
-
-
-def confirm_attempt(attempt_id: str, receipt: dict) -> None:
-    with db.transaction() as conn:
-        _confirm(conn, _attempt(conn, attempt_id), receipt, time.time())
 
 
 def record_attempt_return(attempt_id: str, receipt: dict, *, proved_unsent: bool) -> bool:

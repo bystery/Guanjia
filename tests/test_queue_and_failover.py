@@ -262,7 +262,7 @@ class QueueAndRotationTests(unittest.TestCase):
         self.assertTrue(result["accepted"])
         self.assertEqual(dispatch.call_count, 2)
         self.assertEqual([attempt["model"] for attempt in result["attempts"]], [m1, m2])
-        self.assertEqual(repick.call_count, 1)
+        self.assertEqual(repick.call_count, 2)
         self.assertEqual(dispatch_queue.skipped_models(backend, account), {})
 
     def test_executor_refusal_skips_other_accounts_on_the_same_backend(self):
@@ -307,6 +307,7 @@ class QueueAndRotationTests(unittest.TestCase):
         completed = {"accepted": True, "dispatchState": contract.COMPLETED, "reply": "done"}
         clock = mock.Mock()
         clock.time.return_value = NOW
+        clock.monotonic.side_effect = lambda: clock.time.return_value
         delays = []
 
         def advance(_run_dir, delay):
@@ -331,7 +332,6 @@ class QueueAndRotationTests(unittest.TestCase):
             dispatch_queue.set_config({"maxConcurrency": 1})
             self.assertTrue(dispatch_queue.admit(order["runId"], pinned_backend=backend,
                                                  pinned_account=account)["accepted"])
-            self.assertEqual(dispatch_queue.repick_slot(order["runId"])["state"], "launch")
             result = dispatch_runner.orchestrate_order(order, run_dir, "continue")
             self.assertEqual(dispatch_queue.snapshot()["queuedTasks"], 0)
             self.assertEqual(dispatch_queue.snapshot()["activeSlots"], 0)
@@ -415,19 +415,12 @@ class QueueAndRotationTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 用例 7：X=1 + 单账号的真实链路（不 mock rotation.pick）——出槽后首轮不得重选号
     # ------------------------------------------------------------------
-    def test_run_queued_x1_real_pick_no_deadlock(self):
-        """队列出槽后首轮直接复用账号，真实链路下 rotation.pick 不得被重调。
-
-        X=1 + 单账号时，若 orchestrate_order 再走 rotation.pick，会把当前 run
-        自己算成在飞 → E_ACCOUNT_CONCURRENCY 死等（自锁）。把 pick 打桩为抛
-        AssertionError，证明首轮不再重选号，整链仍能完成；只打桩最外层外部调用
-        （dispatch_runner.run_order / Backend.availability / catalog.account_model_offers）
-        与本地环境依赖，其余全部走真实实现。
-        """
+    def test_worker_x1_real_pick_no_deadlock(self):
+        """The production worker acquires and releases its only SQLite slot."""
         import threading
         import uuid
 
-        from butler_lib import db, execution, runs_store
+        from butler_lib import db, dispatch_worker, runs_store
         from butler_lib import accounts, backend_runtime, catalog, executor_policy
         from butler_lib.backends import REGISTRY, get_backend
 
@@ -476,15 +469,11 @@ class QueueAndRotationTests(unittest.TestCase):
         with db.transaction() as conn:
             runs_store.insert_run(conn, runs_root, order)
 
-        def _no_repick(*args, **kwargs):
-            raise AssertionError("首轮不得调用 dispatch_queue.repick_slot（X=1 自锁回归）")
-
         chain_box, thread_errors = {}, []
 
         def _drive():
             try:
-                chain_box["chain"] = dispatch_queue.run_queued(
-                    order, run_dir, execution.execute)
+                chain_box["chain"] = dispatch_worker.run(run_id)
             except BaseException as exc:  # 子线程异常带回主线程 Fail-Fast
                 thread_errors.append(exc)
 
@@ -493,8 +482,6 @@ class QueueAndRotationTests(unittest.TestCase):
                 if not installed:
                     stack.enter_context(mock.patch.object(
                         backend_runtime.Backend, "installed", return_value=True))
-                stack.enter_context(mock.patch.object(
-                    dispatch_queue, "repick_slot", side_effect=_no_repick))
                 dispatch_mock = stack.enter_context(mock.patch.object(
                     dispatch_runner, "run_order",
                     return_value={"accepted": True, "dispatchState": "completed",
@@ -509,7 +496,7 @@ class QueueAndRotationTests(unittest.TestCase):
                 worker.join(timeout=10)
 
                 self.assertFalse(
-                    worker.is_alive(), "run_queued 未在 10s 内结束（自锁）")
+                    worker.is_alive(), "dispatch_worker 未在 10s 内结束（自锁）")
                 if thread_errors:
                     raise thread_errors[0]
 
@@ -523,23 +510,19 @@ class QueueAndRotationTests(unittest.TestCase):
     # 用例 8：真实 create_time 下保活不误删 + pinned_backend 不被其它后端拖入死循环
     # ------------------------------------------------------------------
     def test_pinned_backend_repick_stops_when_only_other_backends_idle(self):
-        from butler_lib import process_identity
-
         entries = {
             "zcode": [{"account": "z1", "enabled": True}, {"account": "z2", "enabled": True}],
             "codex": [{"account": "c1", "enabled": True}],
         }
-        pid = os.getpid()
-        ctime = process_identity.create_time(pid)
         with self._isolated_pool(entries):
             dispatch_queue.set_config({
                 "maxConcurrency": 10,
                 "scaffolds": {"zcode": {"maxAccountInFlight": 1}, "codex": {"maxAccountInFlight": 1}},
             })
             dispatch_queue.admit("r-hold", pinned_backend="zcode")
-            hold = dispatch_queue._poll_once("r-hold", pid, ctime)
+            hold = dispatch_queue.repick_slot("r-hold")
             dispatch_queue.admit("r-pin", pinned_backend="zcode")
-            pin = dispatch_queue._poll_once("r-pin", pid, ctime)
+            pin = dispatch_queue.repick_slot("r-pin")
             self.assertEqual(hold["state"], "launch")
             self.assertEqual(pin["state"], "launch")
 

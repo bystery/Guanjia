@@ -1,67 +1,15 @@
 """Evidence store for run_dir/browser artifacts with secret/token redaction on metadata."""
 from __future__ import annotations
 
-import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
+from ..backend_runtime import redact, sanitize_obj
 from .journal import atomic_write_json, atomic_write_text
 
 SCHEMA_EVIDENCE = "guanjia-web-evidence/1"
-
-_REDACTED = "[REDACTED]"
-
-# Sensitive key names for structured (dict) redaction. Generic "key"/"id" are
-# NOT sensitive: assistantKey / targetId / chatId are identity evidence.
-_SENSITIVE_KEY_PARTS = ("token", "cookie", "password", "passwd", "secret",
-                        "credential", "authorization", "api_key", "apikey",
-                        "access_key", "private_key")
-
-# key=value / key: value inline redaction (logs, free text, URLs). The value
-# alternative consumes an optional "Bearer/Basic <token>" scheme so the token
-# itself never survives as a trailing word.
-_KV_RE = re.compile(
-    r"(?i)(\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|set[_-]?cookie|cookie|"
-    r"authorization|auth|password|passwd|pwd|client[_-]?secret|secret|api[_-]?key|apikey|"
-    r"access[_-]?key|private[_-]?key|credentials?|bearer)\b[\"']?\s*[:=]\s*)"
-    r"((?:bearer|basic)\s+[^\s,;&}\]]+|\"[^\"]*\"|'[^']*'|[^\s,;&}\]]+)")
-_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]+")
-_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}")
-_URL_SECRET_RE = re.compile(
-    r"(?i)([?&](?:access[_-]?token|token|auth|api[_-]?key|apikey|key|cookie|password|secret|credential)=)"
-    r"([^&#\s\"']+)")
-
-
-def sanitize_text(text: str) -> str:
-    """Redact tokens/cookies/credentials from free text (logs, metadata)."""
-    if not text:
-        return text
-    from ..backend_runtime import redact
-
-    out = _KV_RE.sub(lambda m: m.group(1) + _REDACTED, redact(text))
-    out = _BEARER_RE.sub("Bearer " + _REDACTED, out)
-    out = _SK_KEY_RE.sub(_REDACTED, out)
-    out = _URL_SECRET_RE.sub(lambda m: m.group(1) + _REDACTED, out)
-    return out
-
-
-def _sensitive_key(key: str) -> bool:
-    k = str(key).lower().replace("-", "_")
-    return any(part in k for part in _SENSITIVE_KEY_PARTS)
-
-
-def sanitize_obj(obj: Any) -> Any:
-    """Recursively redact sensitive fields in JSON-able structures."""
-    if isinstance(obj, dict):
-        return {k: (_REDACTED if _sensitive_key(k) else sanitize_obj(v)) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [sanitize_obj(v) for v in obj]
-    if isinstance(obj, str):
-        return sanitize_text(obj)
-    return obj
-
 
 def build_evidence_payload(journal_data: Dict[str, Any], *, status: str,
                            reply_sha256: str = "", reply_length: int = 0,
@@ -162,13 +110,13 @@ class EvidenceStore:
     def log(self, message: str) -> None:
         """Append one sanitized diagnostics line (Token/Cookie/credentials never land)."""
         stamp = datetime.fromtimestamp(self._clock(), tz=timezone.utc).isoformat(timespec="milliseconds")
-        line = "[%s] %s\n" % (stamp, sanitize_text(str(message)))
+        line = "[%s] %s\n" % (stamp, redact(str(message)))
         p = self.path("diagnostics.log")
         with open(p, "a", encoding="utf-8", newline="") as f:
             f.write(line)
 
 
 __all__ = [
-    "SCHEMA_EVIDENCE", "sanitize_text", "sanitize_obj",
+    "SCHEMA_EVIDENCE",
     "build_evidence_payload", "EvidenceStore",
 ]

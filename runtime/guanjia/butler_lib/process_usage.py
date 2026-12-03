@@ -63,12 +63,6 @@ _PROFILE_ENV_KEYS = ("HOME", "USERPROFILE", "CODEX_HOME", "CODEBUDDY_CONFIG_DIR"
 _PROCESS_BASIC_INFORMATION = 0
 
 
-class _UNICODE_STRING(ctypes.Structure):
-    _fields_ = [("Length", wintypes.USHORT),
-                ("MaximumLength", wintypes.USHORT),
-                ("Buffer", ctypes.c_void_p)]
-
-
 class _PROCESSENTRY32W(ctypes.Structure):
     _fields_ = [("dwSize", wintypes.DWORD),
                 ("cntUsage", wintypes.DWORD),
@@ -305,11 +299,6 @@ def runner_tree_cpu_times(root_pid: int) -> dict[tuple[int, int], float] | None:
         finally:
             _kernel32.CloseHandle(handle)
     return times or None
-
-
-def runner_tree_cpu_time(root_pid: int) -> float | None:
-    times = runner_tree_cpu_times(root_pid)
-    return sum(times.values()) if times is not None else None
 
 
 def usage_snapshot() -> list[dict] | None:

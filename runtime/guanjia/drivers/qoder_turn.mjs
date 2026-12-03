@@ -1,3 +1,5 @@
+import { redactSecrets } from '../bridges/native_turn_files.mjs';
+import { authorizeProfile } from '../bridges/qoder_native_auth.mjs';
 import { QoderSDKCore } from '../bridges/qoder_sdk_core.mjs';
 import { observeQoder, qoderReceipt } from '../bridges/qoder_observer.mjs';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
@@ -19,14 +21,11 @@ export function capturePartial(adapter, out) {
 }
 
 export function classifyTurnError(err, out) {
-  const message = String((err && err.message) || err || '');
-  if (['E_ACCOUNT_AUTH_REQUIRED', 'E_ACCOUNT_MODEL_UNAVAILABLE',
+  if (['E_ACCOUNT_AUTH_REQUIRED', 'E_ACCOUNT_MODEL_UNAVAILABLE', 'E_MANAGED_ACCOUNT_CHANGED',
+       'E_BACKEND_UNAVAILABLE', 'E_QODER_CREDENTIAL_CODEC',
        'E_BACKEND_TRANSIENT'].includes(err?.code)) {
     out.error_code = err.code;
-    if (err.beforeSend !== false) out.dispatchState = 'not_sent';
-  } else if (/has no model|set_model error/i.test(message)) {
-    out.error_code = 'E_ACCOUNT_MODEL_UNAVAILABLE';
-    out.dispatchState = 'not_sent';
+    if (err.beforeSend === true) out.dispatchState = 'not_sent';
   } else if (err?.status === 429 || err?.statusCode === 429 || err?.code === 429 || err?.code === '429') {
     out.error_code = 'E_RATE_LIMITED';
   }
@@ -85,6 +84,7 @@ async function runQoderTurn(order) {
   let adapter = null;
   let exitCode = 1;
   try {
+    authorizeProfile(order);
     const rawLogPath = order.rawLogPath || join(runDir, 'native-io.log');
     mkdirSync(dirname(rawLogPath), { recursive: true });
     adapter = new QoderSDKCore({
@@ -114,34 +114,30 @@ async function runQoderTurn(order) {
     Object.assign(out, qoderReceipt(adapter));
     out.turn = { isError: turn.isError, usage: turn.usage, replyFull: turn.reply };
     if (turn.usage != null) out.usage = turn.usage;
-    out.diagnostics = adapter.getDiagnostics();
-    out.diag = out.diagnostics;
-    out.ok = !out.error_code && !turn.isError
-      && (standaloneCli ? turn.accepted === true : !!(turn.reply || '').trim());
+    out.ok = !out.error_code && !turn.isError && turn.accepted === true;
     out.accepted = out.ok;
     if (out.accepted) out.dispatchState = 'completed';
-    if (!out.ok && !out.error) out.error = '原生结果失败或未返回正文';
+    if (!out.ok && !out.error) out.error = '原生结果未确认成功';
     out.status = out.ok ? 'PASS' : 'FAILED';
     exitCode = out.ok ? 0 : 1;
   } catch (err) {
     out.status = 'FAILED';
-    out.error = String((err && err.stack) || (err && err.message) || err).replace(/eyJ[A-Za-z0-9_.=-]+/g, '[redacted]');
+    const errorDetail = err?.stack || err?.message || String(err);
+    const cause = err?.cause;
+    out.error = redactSecrets(cause ? [errorDetail, 'Caused by: ' + (cause.stack || cause)].join('\n') : errorDetail);
     classifyTurnError(err, out);
+    out.ok = false;
+    out.accepted = false;
+  } finally {
     if (adapter) {
       try {
         out.diagnostics = adapter.getDiagnostics();
         out.diag = out.diagnostics;
-      } catch {}
-    }
-    out.ok = false;
-    out.accepted = false;
-    if (adapter) {
-      try { out.stop = await adapter.stopTurn(); } catch (stopErr) { out.stopError = String((stopErr && stopErr.message) || stopErr); }
-    }
-    capturePartial(adapter, out);
-  } finally {
-    if (adapter) {
-      try { out.stop = out.stop || await adapter.stopTurn(); } catch (stopErr) { out.stopError = String((stopErr && stopErr.message) || stopErr); }
+      } catch (error) {
+        out.diagnosticsError = redactSecrets(error?.stack || error);
+      }
+      try { out.stop = await adapter.stopTurn(); }
+      catch (error) { out.stopError = redactSecrets(error?.stack || error); }
     }
     capturePartial(adapter, out);
     if (adapter) Object.assign(out, qoderReceipt(adapter));

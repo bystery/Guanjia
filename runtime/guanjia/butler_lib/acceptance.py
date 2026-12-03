@@ -3,13 +3,116 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import dispatch_contract as contract
 from .backend_runtime import NO_WINDOW
-from .orders import norm_expected_artifacts, path_within_scoped, script_argv
+from .orders import _SCRIPT_FORMS, norm_expected_artifacts, path_within_scoped, script_argv
 from .path_security import scoped_file
 from .storage import now_iso, write_json
+
+
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _file_contains(check: dict, cwd: str, allowed: list, _reply) -> tuple[bool, str]:
+    raw, value = check["path"], check["value"]
+    path = scoped_file(raw, cwd)
+    passed = path_within_scoped(raw, cwd, allowed) and path.is_file() and value in _read_text(path)
+    return passed, f"path={raw} value={value!r}"
+
+
+def _file_not_empty(check: dict, cwd: str, allowed: list, _reply) -> tuple[bool, str]:
+    raw = check["path"]
+    path = scoped_file(raw, cwd)
+    passed = path_within_scoped(raw, cwd, allowed) and path.is_file() and path.stat().st_size > 0
+    return passed, f"path={raw}"
+
+
+def _reply_non_empty(_check: dict, _cwd: str, _allowed: list, reply) -> tuple[bool, str]:
+    return isinstance(reply, str) and bool(reply.strip()), "对照本轮原生文字回执"
+
+
+def _reply_contains(check: dict, _cwd: str, _allowed: list, reply) -> tuple[bool, str]:
+    value = check["value"]
+    return isinstance(reply, str) and value in reply, f"contains={value!r}"
+
+
+def _script(check: dict, cwd: str, allowed: list, _reply) -> tuple[bool, str]:
+    cmd = check["cmd"]
+    argv, reason = script_argv(cmd, cwd, allowed)
+    if argv is None:
+        return False, reason
+    try:
+        proc = subprocess.run(argv, shell=False, cwd=cwd, capture_output=True,
+                              timeout=120, creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"cmd={cmd!r} {type(exc).__name__}: {exc}"
+    detail = f"cmd={cmd!r} exit={proc.returncode}"
+    if proc.returncode:
+        detail += f" stderr={proc.stderr.decode('utf-8', errors='replace')}"
+    return proc.returncode == 0, detail
+
+
+@dataclass(frozen=True)
+class AcceptanceRule:
+    describe: Callable[[dict], str]
+    evaluate: Callable
+    requires_path: bool = False
+    value_type: str | None = None
+    script: bool = False
+    web: bool = False
+
+
+RULES = {
+    "file_contains": AcceptanceRule(
+        lambda c: f"{c['path']} 须包含 {c['value']!r}", _file_contains, requires_path=True, value_type="text",
+    ),
+    "file_not_empty": AcceptanceRule(
+        lambda c: f"{c['path']} 须存在且非空", _file_not_empty, requires_path=True,
+    ),
+    "reply_non_empty": AcceptanceRule(lambda c: "完整原生回复须非空", _reply_non_empty, web=True),
+    "reply_contains": AcceptanceRule(
+        lambda c: f"完整原生回复须包含 {c['value']!r}", _reply_contains, value_type="nonempty_text", web=True,
+    ),
+    "script": AcceptanceRule(lambda c: f"脚本须通过：{c['cmd']}", _script, script=True),
+}
+
+
+def validate_checks(checks: list, cwd: str, allowed: list, *, web: bool) -> list[dict]:
+    errors = []
+
+    for i, check in enumerate(checks):
+        label = f"acceptance[{i}]"
+        if not isinstance(check, dict):
+            errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"{label} 必须是对象"})
+            continue
+        kind = check.get("type")
+        rule = RULES.get(kind) if isinstance(kind, str) else None
+        if rule is None or (web and not rule.web):
+            errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"{label}.type={kind!r} 不受支持"})
+            continue
+        path = check.get("path")
+        if rule.requires_path or (rule.script and path is not None):
+            if not isinstance(path, str) or not path.strip():
+                errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"{label}.path 必须是非空路径"})
+            elif not path_within_scoped(path, cwd, allowed):
+                errors.append({"code": "E_PATH_ESCAPES",
+                               "detail": f"{label}.path 越界（不在 cwd/allowedPaths 内）: {path}"})
+        value = check.get("value")
+        if rule.value_type == "text" and not isinstance(value, str):
+            errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"{label}.value 必须是文本"})
+        if rule.value_type == "nonempty_text" and (not isinstance(value, str) or not value):
+            errors.append({"code": "E_BAD_ACCEPTANCE", "detail": f"{label}.value 必须是非空文本"})
+        if rule.script:
+            argv, reason = script_argv(check.get("cmd"), cwd, allowed)
+            if argv is None:
+                errors.append({"code": "E_UNSAFE_SCRIPT",
+                               "detail": f"{label}.cmd 非法：{reason}。允许形式：{_SCRIPT_FORMS}"})
+    return errors
 
 
 def has_declared_acceptance(order: dict) -> bool:
@@ -82,9 +185,6 @@ def accept_order(
     def _file(p_raw: str) -> Path:
         return scoped_file(p_raw, cwd)
 
-    def _text(fp: Path) -> str:
-        return fp.read_text(encoding="utf-8", errors="replace")
-
     if order.get("expectedReply") is not None:
         actual = receipt.get("reply") if receipt else None
         add(
@@ -108,7 +208,7 @@ def accept_order(
         fresh = before is None or before.get(raw) != (st.st_mtime_ns, st.st_size)
         min_bytes = int(ea.get("minBytes") or 1)
         cond_size = st.st_size >= min_bytes
-        content = _text(fp) if ea.get("contains") is not None else None
+        content = _read_text(fp) if ea.get("contains") is not None else None
         cond_contains = True if content is None else str(ea["contains"]) in content
         raw_min = ea.get("minBytes")
         content_gate = ea.get("contains") is not None or (
@@ -129,60 +229,10 @@ def accept_order(
             add(f"{label}:contains", cond_contains, f"contains={ea['contains']!r}")
         artifacts.append({"path": str(fp), "mtime_ns": st.st_mtime_ns})
 
-    for i, ac in enumerate(order.get("acceptance") or []):
-        ac = ac or {}
-        t = ac.get("type")
-        label = f"acceptance[{i}]"
-        if t == "file_contains":
-            fp = _file(str(ac.get("path") or ""))
-            value = str(ac.get("value") or "")
-            add(
-                f"{label}:file_contains",
-                path_within_scoped(ac.get("path"), cwd, allowed) and fp.is_file() and value in _text(fp),
-                f"path={ac.get('path')} value={value!r}",
-            )
-        elif t == "file_not_empty":
-            fp = _file(str(ac.get("path") or ""))
-            add(
-                f"{label}:file_not_empty",
-                path_within_scoped(ac.get("path"), cwd, allowed) and fp.is_file() and fp.stat().st_size > 0,
-                f"path={ac.get('path')}",
-            )
-        elif t == "reply_non_empty":
-            actual = receipt.get("reply") if receipt else None
-            add(f"{label}:reply_non_empty", isinstance(actual, str) and bool(actual.strip()), "对照本轮原生文字回执")
-        elif t == "reply_contains":
-            actual = receipt.get("reply") if receipt else None
-            value = str(ac.get("value") or "")
-            add(
-                f"{label}:reply_contains",
-                isinstance(actual, str) and bool(value) and value in actual,
-                f"contains={value!r}",
-            )
-        elif t == "script":
-            cmd = str(ac.get("cmd") or "")
-            argv, why = script_argv(cmd, cwd, allowed)
-            if argv is None:
-                add(f"{label}:script", False, why or "脚本路径超出范围")
-                continue
-            try:
-                proc = subprocess.run(
-                    argv,
-                    shell=False,
-                    cwd=cwd,
-                    capture_output=True,
-                    timeout=120,
-                    creationflags=NO_WINDOW,
-                )
-                okc = proc.returncode == 0
-                detail = f"exit={proc.returncode}"
-                if not okc:
-                    detail += f" stderr={proc.stderr.decode('utf-8', errors='replace')}"
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                okc, detail = False, f"{type(exc).__name__}: {exc}"
-            add(f"{label}:script", okc, f"cmd={cmd!r} {detail}")
-        else:
-            add(f"{label}:type", False, f"unknown acceptance type: {t}")
+    for i, check in enumerate(order.get("acceptance") or []):
+        kind = check["type"]
+        passed, detail = RULES[kind].evaluate(check, cwd, allowed, reply)
+        add(f"acceptance[{i}]:{kind}", passed, detail)
 
     verified = all(check["pass"] for check in checks)
     diagnostics_path = run_dir / "acceptance-diagnostics.json"

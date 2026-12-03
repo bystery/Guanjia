@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import subprocess
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
@@ -12,8 +11,9 @@ from . import dispatch_contract as contract
 from . import qoder_login, qoder_session
 from .account_login import BrowserLogin, profile_directory
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, not_sent_refusal
-from .backend_runtime import (Backend, BRIDGES_DIR, CatalogPolicy, DRIVERS_DIR, ModelDiscovery, NODE,
-                              NO_WINDOW, ProfileSpec, merge_attachments, redact, run_driver)
+from .backend_runtime import (Backend, BRIDGES_DIR, CatalogPolicy, DRIVERS_DIR, NODE,
+                              NO_WINDOW, ProfileSpec, attach_facts, discover_models,
+                              redact, run_driver)
 
 from .install_paths import InstallPath, windows_product_path
 
@@ -66,7 +66,7 @@ def _process_failure(exc: Exception, *, stage: str) -> dict:
     if isinstance(stderr, bytes):
         stderr = stderr.decode("utf-8", errors="replace")
     return {"stage": stage, "error": redact(str(exc)), "exception": type(exc).__name__,
-            "exit_code": getattr(exc, "returncode", None), "stderr_tail": redact(stderr[-8192:]) if stderr else None}
+            "exit_code": getattr(exc, "returncode", None), "stderr_tail": redact(stderr)[-8192:] if stderr else None}
 
 
 def _profile_error(command: tuple[InstallPath, ...], directory: Path, entry: dict,
@@ -75,9 +75,9 @@ def _profile_error(command: tuple[InstallPath, ...], directory: Path, entry: dic
         return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED")
     try:
         status = _login_identity(command, directory, product)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         return not_sent_refusal("E_BACKEND_UNAVAILABLE", **_process_failure(exc, stage="status"))
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         return not_sent_refusal("E_BACKEND_TRANSIENT", **_process_failure(exc, stage="status"))
     if status is None:
         return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED")
@@ -93,32 +93,35 @@ def _effort_allowed(profile: dict) -> dict | None:
     return None
 
 
-def _bound_profile(product: str, entry: dict, command: tuple[InstallPath, ...]) -> tuple:
-    """_run/_managed_run 共用的原生档案解析与预检：返回 (native_profile, error)。"""
-    native_profile = _native_profile(product, entry)
-    if native_profile:
-        return native_profile, _profile_error(command, native_profile, entry, product)
-    return None, not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED")
+def _bound_profile(product: str, entry: dict) -> Path | None:
+    directory = _native_profile(product, entry)
+    return directory if directory is not None and qoder_login.has_profile(directory) else None
+
+
+def _auth_config(product: str, runtime: str) -> dict:
+    if product == "qoderwork_cn":
+        wasm = Path(runtime).parents[1] / "qoder-auth-wasm" / "qoder_auth_wasm_bg.wasm"
+        return {"wasmPath": str(wasm)}
+    return {"cliRuntime": runtime}
 
 
 def _turn_cfg(cwd: Path, run_dir: Path, profile: dict, effort: str, timeout_s: int | None,
               command: tuple[InstallPath, ...], product: str, native_profile: Path) -> dict:
+    cli_command = [part.require() for part in command]
     return {"cwd": str(cwd), "runDir": str(run_dir), "model": profile["model"],
            "product": product, "nativeConfigDir": str(native_profile),
            "contextWindow": profile.get("contextWindow"),
            "rawLogPath": str(run_dir / "native-io.log"),
            "turnTimeoutMs": None if timeout_s is None else timeout_s * 1000,
-           "cliCommand": [part.require() for part in command],
+           "cliCommand": cli_command, **_auth_config(product, cli_command[-1]),
+           "identityDigest": profile["accountEntry"].get("identityDigest"),
            "permissionMode": _PERMISSION if profile.get("access") == "full" else "accept_edits",
            "effortLevel": None if effort == "product_default" else effort}
 
 
-def _qoder_receipt(result: dict, requested_model: str) -> dict:
-    """_run/_managed_run 共用的回执收尾：结构化额度证据归一 + 三事实重推。
-    额度归一可能改终态：按最终回执重推三事实（Qoder 驱动未回读模型 → config 如实 unverified）。"""
-    result = contract.normalize_quota_denial(result)
-    result["facts"] = contract.derive_facts({**result, "requestedModel": requested_model})
-    return result
+def _qoder_receipt(result: dict, cfg: dict) -> dict:
+    return attach_facts(contract.normalize_quota_denial(result), requested_model=cfg["model"],
+                        requested_permission=cfg["permissionMode"])
 
 
 def _browser_login(command: tuple[InstallPath, ...], product: str) -> BrowserLogin:
@@ -141,18 +144,14 @@ def _browser_login(command: tuple[InstallPath, ...], product: str) -> BrowserLog
 
 
 def _run(command: tuple[InstallPath, ...], product: str,
-         prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeout_s: int | None,
-         *, attachments=None) -> DispatchReceipt:
-    prompt, attachment_error = merge_attachments(prompt, attachments)
-    if attachment_error:
-        return attachment_error
+         prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeout_s: int | None) -> DispatchReceipt:
     run_dir.mkdir(parents=True, exist_ok=True)
     if error := _effort_allowed(profile):
         return error
     model = profile["model"]
-    native_profile, error = _bound_profile(product, profile["accountEntry"], command)
-    if error:
-        return error
+    native_profile = _bound_profile(product, profile["accountEntry"])
+    if native_profile is None:
+        return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED")
     cfg = _turn_cfg(cwd, run_dir, profile, profile.get("effort", "product_default"),
                     timeout_s, command, product, native_profile)
     cfg["prompt"] = prompt
@@ -160,29 +159,26 @@ def _run(command: tuple[InstallPath, ...], product: str,
   # 显式预算仅作为本地观察窗口，保留收尾宽限。
     result = run_driver(_TURN_DRIVER, run_dir / _TURN_CONFIG, cfg,
                         None if timeout_s is None else timeout_s + 60)
-    result = _qoder_receipt(result, model)
+    result = _qoder_receipt(result, cfg)
     result["argv_flags"] = {"permissionMode": cfg["permissionMode"], "model": model,
                             "reusedConversation": False, "adapter": product}
     return result
 
 
 def _managed_run(command: tuple[InstallPath, ...], product: str, prompt: str, cwd: Path, run_dir: Path,
-                 profile: ExecutionProfile, timeout_s: int | None, *, attachments=None) -> DispatchReceipt:
+                 profile: ExecutionProfile, timeout_s: int | None) -> DispatchReceipt:
     """原生会话恢复；每会话使用隔离存储，凭据保持所选账号绑定。"""
-    prompt, attachment_error = merge_attachments(prompt, attachments)
-    if attachment_error:
-        return attachment_error
     if error := _effort_allowed(profile):
         return error
     entry = profile["accountEntry"]
-    native_profile, error = _bound_profile(product, entry, command)
-    if error:
-        return error
+    native_profile = _bound_profile(product, entry)
+    if native_profile is None:
+        return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED")
     cfg = _turn_cfg(cwd, run_dir, profile, profile.get("effort", "product_default"),
                     timeout_s, command, product, native_profile)
     result = qoder_session.run(_TURN_DRIVER, _TURN_CONFIG, cfg, native_profile,
                                prompt, Path(cwd), run_dir, profile, timeout_s)
-    return _qoder_receipt(result, profile["model"])
+    return _qoder_receipt(result, cfg)
 
 
 def _sdk_catalog(product: str, command: tuple[InstallPath, ...], directory: Path):
@@ -205,32 +201,20 @@ def _models(product: str, command: tuple[InstallPath, ...], pool: list) -> tuple
     def discover(entry):
         directory = _native_profile(product, entry)
         if directory is None:
-            return [], {"reason": "E_ACCOUNT_AUTH_REQUIRED"}
+            return [], True, {"reason": "E_ACCOUNT_AUTH_REQUIRED"}
         if error := _profile_error(command, directory, entry, product):
-            return [], {**error, "reason": error["error_code"]}
-        return _sdk_catalog(product, command, directory)
+            return [], True, {**error, "reason": error["error_code"]}
+        models, diagnostic = _sdk_catalog(product, command, directory)
+        offers = [(model["id"], model["name"],
+                   {"account": entry["account"], "creditMultiplier": model["creditMultiplier"],
+                    "nativeId": model["nativeId"], "selectable": model.get("selectable", True),
+                    "enabled": model.get("enabled", True), "efforts": model.get("efforts", []),
+                    "contextWindows": model.get("contextWindows", []),
+                    **({"contextWindow": model["contextWindow"]} if "contextWindow" in model else {}),
+                    "evidence": "native_sdk_catalog"}) for model in models]
+        return offers, not models, diagnostic
 
-    rows, diagnostics = {}, []
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        native = list(executor.map(discover, pool))
-    for entry, (models, error) in zip(pool, native):
-        if error:
-            diagnostics.append(error)
-        # 目录聚合口径：上游真实模型全部入选（含 isEnabled=false 的 0 额度模型），
-        # selectable 恒 True 保证下拉完整、校验放行；enabled 仅作展示层微弱状态提示。
-        for model in models:
-            row = rows.setdefault(model["id"], {"id": model["id"], "name": model["name"], "offers": []})
-            row["offers"].append({"account": entry["account"], "creditMultiplier": model["creditMultiplier"],
-                                  "nativeId": model["nativeId"], "selectable": model.get("selectable", True),
-                                  "enabled": model.get("enabled", True),
-                                  "efforts": model.get("efforts", []), "contextWindows": model.get("contextWindows", []),
-                                  **({"contextWindow": model["contextWindow"]} if "contextWindow" in model else {}),
-                                  "evidence": "native_sdk_catalog"})
-    for row in rows.values():
-        row["selectable"] = any(offer["selectable"] for offer in row["offers"])
-        row["enabled"] = any(offer["enabled"] for offer in row["offers"])
-    return ModelDiscovery(list(rows.values()), sum(not models for models, _ in native),
-                          "Qoder 原生 SDK 账号目录", diagnostics)
+    return discover_models(pool, discover, "Qoder 原生 SDK 账号目录", offer_flags=("selectable", "enabled"))
 
 
 def _quota(product: str, command: tuple[InstallPath, ...], entry: dict) -> dict:
@@ -243,11 +227,7 @@ def _quota(product: str, command: tuple[InstallPath, ...], entry: dict) -> dict:
                       "E_MANAGED_ACCOUNT_CHANGED": "identity_unknown"}.get(code, "unknown")
             return {**error, "status": status, "reason": code}
         request["nativeProfile"] = str(directory)
-        if product in ("qoder_cn", "qoder"):
-            request["cliRuntime"] = command[-1].value()
-        else:
-            request["wasmPath"] = str(Path(command[-1].value()).parents[1]
-                                      / "qoder-auth-wasm" / "qoder_auth_wasm_bg.wasm")
+        request.update(_auth_config(product, command[-1].require()))
         return _quota_driver(request)
     return {"status": "authentication_required", "reason": "credential_missing"}
 
@@ -276,8 +256,7 @@ def _backend(product: str, command: tuple[InstallPath, ...], model: str | None) 
                    managed_run=partial(_managed_run, command, product),
                    managed_account_selection=True, managed_efforts=_EFFORTS,
                    can_set_context=True, stall_seconds=120, native_accounts_only=True,
-                   # sdk-v3：qoder_models.mjs 改为全量收目录、selectable 恒 true，
-                   # selectable:false 在派工前置门把已配模型全部误杀。
+                   # SDK 目录保留全部模型，避免展示用的 enabled 状态拦截已配置模型。
                    catalog_policy=CatalogPolicy(cache_tag="sdk-v3", offer_evidence="native_sdk_catalog",
                                                 cache_first=True),
                    quota=partial(_quota, product, command),

@@ -5,6 +5,9 @@ import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 
 
+WORKER_COUNT = 8
+
+
 def response(rid, result=None, error=None) -> dict:
     r = {"jsonrpc": "2.0", "id": rid}
     if error is not None:
@@ -38,7 +41,7 @@ def serve(handle, log) -> int:
 
     max_outstanding = 64
     pending = set()
-    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="guanjia-mcp") as pool:
+    with ThreadPoolExecutor(max_workers=WORKER_COUNT, thread_name_prefix="guanjia-mcp") as pool:
         for raw in sys.stdin:
             line = raw.strip()
             if not line:

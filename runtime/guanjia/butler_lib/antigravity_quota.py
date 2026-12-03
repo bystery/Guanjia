@@ -106,7 +106,10 @@ def _payload(url: str, token: str, proxy: str | None, limit: int) -> dict:
                       headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
                                "User-Agent": "antigravity/1.0 windows/amd64"})
     with build_opener(*handlers).open(request, timeout=6) as response:
-        return json.loads(response.read(limit))
+        payload = json.loads(response.read(limit))
+    if not isinstance(payload, dict):
+        raise ValueError(f"{url} quota response must be an object")
+    return payload
 
 
 def _summary_limits(payload: dict) -> list:
@@ -240,6 +243,10 @@ def quota(entry: dict) -> dict:
                     "observedAt": datetime.now(timezone.utc).isoformat()}
         return {"status": "unknown", "reason": "timeout",
                 "error": "未找到同一隔离账号的本机 language_server 额度接口", "proxy": bool(proxy)}
-    except (OSError, ValueError, TypeError, AttributeError):
-        return {"status": "unknown", "reason": "response_format", "proxy": bool(proxy)}
-    return {"status": "unknown", "reason": "response_format", "proxy": bool(proxy)}
+    except ValueError as exc:
+        return {"status": "unknown", "reason": "response_format", "exception": type(exc).__name__,
+                "error": redact(str(exc)), "proxy": bool(proxy)}
+    except OSError as exc:
+        return {"status": "unknown", "reason": "network", "exception": type(exc).__name__,
+                "error": redact(str(exc)), "proxy": bool(proxy)}
+    return {"status": "unknown", "reason": "no_supported_quota_windows", "proxy": bool(proxy)}

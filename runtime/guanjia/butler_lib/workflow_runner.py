@@ -9,19 +9,19 @@ import subprocess
 import sys
 import threading
 import time
-import uuid
 from pathlib import Path
+from functools import partial
 
-from . import db, dispatch_queue, recovery, runs_store
+from . import db, dispatch_queue, recovery, runs_store, workflow_index
 
 from butler_lib.backend_runtime import NO_WINDOW
 from butler_lib.runtime_config import data_dir, runs_root
-from butler_lib.storage import file_lock, site_lock, write_json
+from butler_lib.storage import STATE_FILENAME, site_lock, write_json
+from butler_lib.tool_errors import ToolError
 from butler_lib import orders
 from butler_lib.backends import backend_name
 from butler_lib.workcopy import workflow_parallelism
 from butler_lib.runner_common import (
-    cancelled_chain,
     exception_chain,
     prepare_run_input,
     write_runner_pid,
@@ -113,86 +113,48 @@ def build_task_order(
     *,
     run_id: str | None = None,
 ) -> dict:
-    from butler_lib import project_rules
-
     backend = backend_name(task.get("backend"))
     if backend is None and task.get("backend"):
-        raise ValueError(f"E_UNKNOWN_BACKEND: {task.get('backend')}")
-    goal = str(task.get("goal") or "")
-    if extra_context:
-        goal = goal + "\n\n" + extra_context
-    cwd = _task_cwd(task, plan, default_cwd)
-
-    order = orders.build_order(
-        backend, goal, cwd, nl=goal, tag="workflow",
-        mode="default_auto", include_none_backend=backend is None, run_id=run_id,
-    )
-    order["requestId"] = "req-mcpwf-" + uuid.uuid4().hex[:8]
-    order["goal"] = goal
-    order["taskId"] = task.get("id")
-    order["readOnly"] = task.get("readOnly", False)
-    if task.get("pinnedBackend"):
-        pinned = backend_name(task.get("pinnedBackend"))
-        if pinned is None:
-            raise ValueError(f"E_UNKNOWN_BACKEND: {task.get('pinnedBackend')}")
-        order["pinnedBackend"] = pinned
-    if plan.get("sessionScope"):
-        order["sessionScope"] = plan["sessionScope"]
-    if plan.get("ownerSessionId"):
-        order["ownerSessionId"] = plan["ownerSessionId"]
-    allowed_paths = [str(x) for x in (task.get("allowedPaths") or [])]
-    if allowed_paths:
-        order["allowedPaths"] = allowed_paths
-
-    expected = task.get("expectedArtifacts")
-    if expected is None:
-        expected = _norm_outputs_to_expected(task.get("outputs"))
-    expected = [e if isinstance(e, dict) else {"path": str(e)} for e in (expected or [])]
-    order["expectedArtifacts"] = list(expected)
-    art_paths = [str(e.get("path")) for e in expected if isinstance(e, dict) and e.get("path")]
-    order["artifacts"] = art_paths if art_paths else list(task.get("artifacts") or [])
-
+        raise ValueError(f"E_UNKNOWN_BACKEND: {task['backend']}")
+    pinned_backend = backend_name(task.get("pinnedBackend"))
+    if pinned_backend is None and task.get("pinnedBackend"):
+        raise ValueError(f"E_UNKNOWN_BACKEND: {task['pinnedBackend']}")
     if orders.has_model_settings(task):
         raise ValueError(f"{orders.PANEL_MODEL_SETTINGS_CODE}: task[{task.get('id')}] {orders.PANEL_MODEL_SETTINGS_DETAIL}")
     if backend is None and task.get("account") is not None:
         raise ValueError(f"E_QUEUE_ACCOUNT_FORBIDDEN: task[{task.get('id')}] 队列任务不支持指定 account")
+    goal = task.get("goal")
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError(f"E_BAD_GOAL: task[{task.get('id')}] 任务目标必须是非空文字")
+    if extra_context:
+        goal = f"{goal}\n\n{extra_context}"
 
-    order_keys = ("acceptance", "expectedReply", "projectContext", "contextWindow", "access")
-    if backend is not None:
-        order_keys += ("account",)
-    for key in order_keys:
-        if task.get(key) is not None:
-            order[key] = task[key]
-
-    attachments = task.get("attachments")
-    if attachments is None:
-        attachments = plan.get("attachments")
-    if attachments:
-        if not isinstance(attachments, list) or not all(
-            isinstance(a, str) and a.strip() and os.path.isabs(a) for a in attachments
-        ):
-            raise ValueError("E_BAD_ATTACHMENTS: attachments 必须是已授权材料的绝对路径字符串数组")
-        order["attachments"] = list(attachments)
-    if order.get("projectContext") is None and plan.get("projectContext"):
-        order["projectContext"] = plan["projectContext"]
-    if backend is not None:
-        rules = project_rules.path_for(Path(cwd), backend)
-        if rules.is_file() and rules.resolve().is_relative_to(Path(cwd)):
-            order["projectInstructionsFile"] = rules.name
-    if task.get("reportChildren") is True:
-        order["reportChildren"] = True
-    if task.get("managedSession") or order.get("expectedReply") is not None:
-        scope = plan.get("sessionScope") or ""
-        owner = scope.removeprefix("owner:") if scope.startswith("owner:") else None
-        order["managedSession"] = True
-        if owner:
-            order["ownerSessionId"] = owner
-
-    valid, errors = orders.validate_order_contract(order)
-    if not valid:
-        raise ValueError(errors[0]["code"])
-    return order
-
+    input_fields = ("readOnly", "allowedPaths", "artifacts", "acceptance", "expectedReply", "projectContext",
+                    "contextWindow", "access", "account", "attachments", "reportChildren", "managedSession",
+                    "expectedArtifacts")
+    raw = {key: task[key] for key in input_fields if key in task}
+    raw.update(goal=goal, taskId=task.get("id"), sessionScope=plan.get("sessionScope"),
+               ownerSessionId=plan.get("ownerSessionId"))
+    for key in ("attachments", "projectContext"):
+        if raw.get(key) is None:
+            raw[key] = plan.get(key)
+    expected = raw.get("expectedArtifacts")
+    if expected is None:
+        expected = _norm_outputs_to_expected(task.get("outputs"))
+    if isinstance(expected, list):
+        expected = [{"path": item} if isinstance(item, str) else item for item in expected]
+    raw["expectedArtifacts"] = expected
+    if isinstance(expected, list):
+        paths = [item["path"] for item in expected if isinstance(item, dict) and item.get("path")]
+        if paths:
+            raw["artifacts"] = paths
+    raw["managedSession"] = orders.managed_session(raw, backend or pinned_backend)
+    scope = raw.get("sessionScope") or ""
+    if raw["managedSession"] and scope.startswith("owner:"):
+        raw["ownerSessionId"] = scope.removeprefix("owner:")
+    return orders.build_and_validate_order(raw, _task_cwd(task, plan, default_cwd), backend=backend,
+                                           pinned_backend=pinned_backend, mode="default_auto",
+                                           run_id=run_id, tag="workflow")
 
 def _chain_to_task_result(chain, order: dict) -> dict:
     run_id = str(order.get("runId") or "")
@@ -209,76 +171,59 @@ def _chain_to_task_result(chain, order: dict) -> dict:
     return result
 
 
-def _mark_task_queue_state(state_dir, task_id: str, run_id: str, position) -> None:
-    path = Path(state_dir) / "orchestrator-state.json"
-    try:
-        with file_lock(path.with_suffix(".queue-wait.lock")):
-            state = json.loads(path.read_text(encoding="utf-8"))
-            row = (state.get("tasks") or {}).get(task_id) if isinstance(state, dict) and isinstance(state.get("tasks"), dict) else None
-            if not isinstance(row, dict) or row.get("run_id") != run_id or row["status"] != "dispatched":
-                return
-            if position is None:
-                row.pop("queueWait", None)
-            else:
-                row["queueWait"] = {
-                    "state": "queued",
-                    "position": int(position),
-                    "runId": run_id,
-                    "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
-                }
-            write_json(path, state)
-    except (OSError, ValueError) as exc:
-        sys.stderr.write(f"E_WORKFLOW_QUEUE_MARK_FAILED: {type(exc).__name__}: {exc}\n")
+def _prepare_task(task: dict, ctx: dict, plan: dict, ledger: dict) -> None:
+    from . import managed_cli
+    from .runner_common import refused_chain
 
-
-def _execute_task(task: dict, ctx: dict, plan: dict, default_cwd, ledger: dict, *,
-                  queued: bool) -> dict:
-    from . import managed_cli, orchestrator
-    from .fs_safety import rmtree_force
-
+    run_id = ctx["run_id"]
+    row = runs_store.get(run_id)
+    if row is not None:
+        if row["task_id"] != task["id"]:
+            raise ValueError(f"E_WORKFLOW_RUN_ID_MISMATCH: {run_id} / {task['id']}")
+        return
     handoff = _handoff_text(task, ctx, ledger)
     try:
-        order = build_task_order(task, plan, default_cwd, extra_context=handoff, run_id=ctx["run_id"])
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"E_ORDER_BUILD_FAILED: {exc}") from exc
-    run_id = order["runId"]
-    state_dir = Path(ctx["state_dir"])
-    if orchestrator.cancel_path(state_dir, run_id).is_file():
-        return _chain_to_task_result(cancelled_chain(order), order)
+        order = build_task_order(task, plan, plan.get("cwd"), extra_context=handoff, run_id=run_id)
+    except ToolError as exc:
+        raise ValueError(f"{exc.code}: {exc.detail}") from exc
     root = runs_root()
+    queued = order.get("backend") is None
     admission = dispatch_queue.capture_admission() if queued else None
-    directory = prepare_run_input(order)
-    try:
-        with db.transaction() as conn:
-            if order.get("managedSession"):
-                managed_cli.reserve(conn, root, order)
-            runs_store.insert_run(conn, root, order)
-            if admission is not None:
-                verdict = dispatch_queue.admit_in_transaction(
-                    conn, admission, run_id, pinned_backend=order.get("pinnedBackend"))
-                if not verdict["accepted"]:
-                    from .runner_common import refused_chain
-                    chain = refused_chain(order, verdict["error_code"], verdict["error"])
-                    runs_store.finish(conn, run_id, chain)
-                    return _chain_to_task_result(chain, order)
-    except BaseException:
-        rmtree_force(directory)
-        raise
+    with db.transaction() as conn:
+        # A stop may settle the task before this admission transaction wins.
+        if (runs_store.get(run_id, conn=conn) is not None
+                or workflow_index.cancelled_before_start(conn, run_id)):
+            return
+        if order.get("managedSession"):
+            managed_cli.reserve(conn, root, order)
+        runs_store.insert_run(conn, root, order)
+        if admission is not None:
+            verdict = dispatch_queue.admit_in_transaction(
+                conn, admission, run_id, pinned_backend=order.get("pinnedBackend"),
+                pinned_account=order.get("pinnedAccount"),
+            )
+            if not verdict["accepted"]:
+                runs_store.finish(conn, run_id, refused_chain(order, verdict["error_code"], verdict["error"]))
 
-    if orchestrator.cancel_path(state_dir, run_id).is_file():
-        from . import queue_store
 
-        with db.transaction() as conn:
-            queue_store.remove_pending(conn, run_id)
-            runs_store.request_cancel(conn, run_id)
-            chain = cancelled_chain(order)
-            runs_store.finish(conn, run_id, chain)
+def _execute_task(task: dict, ctx: dict, ledger: dict) -> dict:
+    run_id = ctx["run_id"]
+    with db.connect() as conn:
+        row = runs_store.get(run_id, conn=conn)
+        if row is None and workflow_index.cancelled_before_start(conn, run_id):
+            return {"submitted": False, "verified": False, "cancelled": True,
+                    "run_id": run_id, "error": workflow_index.CANCELLED_BEFORE_START}
+        if row is None or row["task_id"] != task["id"]:
+            raise RuntimeError(f"E_WORKFLOW_RUN_NOT_DURABLE: {task['id']} / {run_id}")
+    order = runs_store.order_of(row)
+    chain = runs_store.result_of(row)
+    if chain is not None:
         return _chain_to_task_result(chain, order)
+    root = Path(row["run_root"])
+    if not Path(order["promptFile"]).is_file():
+        prepare_run_input(order, resume=True)
 
-    def mark(position) -> None:
-        _mark_task_queue_state(state_dir, str(task.get("id")), run_id, position)
-
-    chain = _run_worker_subprocess(run_id, root, queued=queued, mark=mark)
+    chain = _run_worker_subprocess(run_id, root)
     result = _chain_to_task_result(chain, order)
     if result.get("verified"):
         payload = _chain_result_payload(chain, run_id)
@@ -300,7 +245,7 @@ def _worker_env(root: Path) -> dict[str, str]:
     return env
 
 
-def _run_worker_subprocess(run_id: str, root: Path, *, queued: bool, mark) -> dict:
+def _run_worker_subprocess(run_id: str, root: Path) -> dict:
     log_path = root / run_id / "dispatch-runner.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-X", "utf8", "-m", "butler_lib.dispatch_worker", run_id]
@@ -314,27 +259,7 @@ def _run_worker_subprocess(run_id: str, root: Path, *, queued: bool, mark) -> di
             stderr=subprocess.STDOUT,
             creationflags=NO_WINDOW,
         )
-    last_pos: object = None
-    try:
-        while proc.poll() is None:
-            if queued:
-                row = runs_store.get(run_id)
-                if row is not None and row["state"] == "queued":
-                    progress = runs_store.decode(row["progress_json"]) or {}
-                    pos = progress.get("queuePosition")
-                    if pos != last_pos:
-                        mark(pos)
-                        last_pos = pos
-                elif last_pos is not None:
-                    mark(None)
-                    last_pos = None
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                continue
-    finally:
-        if queued:
-            mark(None)
+    proc.wait()
     chain = runs_store.result_of(runs_store.get(run_id))
     if chain is None:
         recovery.settle_runs(root, run_ids=[run_id])
@@ -346,20 +271,6 @@ def _run_worker_subprocess(run_id: str, root: Path, *, queued: bool, mark) -> di
             "one_line_report": f"派工子进程异常退出（exit={proc.returncode}），未写终态回执",
         }
     return chain
-
-
-def make_workflow_executor(plan: dict, default_cwd: str | None = None, ledger: dict | None = None):
-
-    if ledger is None:
-        ledger = _new_ledger()
-
-    def executor(task: dict, ctx: dict) -> dict:
-        backend = task.get("backend") or ctx.get("backend")
-        if backend and backend_name(backend) is None:
-            return {"submitted": False, "verified": False, "artifacts": [], "error": f"E_UNKNOWN_BACKEND: {backend}"}
-        return _execute_task(task, ctx, plan, default_cwd, ledger, queued=not backend)
-
-    return executor
 
 
 def write_summary(out_path, summary: dict) -> None:
@@ -414,7 +325,8 @@ def _execute_orchestrator(plan: dict, state_dir: Path, *, mode: str, summary_pat
                 orch = Orchestrator(
                     plan,
                     state_dir,
-                    executor=make_workflow_executor(plan, plan.get("cwd"), ledger),
+                    executor=partial(_execute_task, ledger=ledger),
+                    prepare=partial(_prepare_task, plan=plan, ledger=ledger),
                     max_parallel=workers,
                     runs_root=runs_root(),
                 )
@@ -445,45 +357,16 @@ def run_workflow(plan: dict, state_dir, summary_path=None) -> dict:
     return _execute_orchestrator(plan, Path(state_dir), mode="run", summary_path=summary_path)
 
 
-def _legacy_handoffs(state_dir: Path, tasks: dict) -> list[str]:
-    if not any(row["status"] not in ("verified", "cancelled") for row in tasks.values()):
-        return []
-    legacy_root = state_dir.resolve() / "workcopies"
-    paths = []
-    for task_id, task in tasks.items():
-        if task["status"] != "verified":
-            continue
-        copy = legacy_root / task_id
-        if copy.parent != legacy_root:
-            raise ValueError(f"E_BAD_TASK_ID: {task_id!r}")
-        rid = task.get("run_id")
-        row = runs_store.get(rid) if rid else None
-        if copy.is_dir() or row is not None and Path(row["cwd"]) == copy:
-            paths.append(str(copy))
-    return paths
-
-
 def run_resume(state_dir, summary_path=None) -> dict:
     state_dir = Path(state_dir)
     try:
-        state_path = state_dir / "orchestrator-state.json"
-        with file_lock(state_path.with_suffix(".queue-wait.lock")):
-            state = json.loads(state_path.read_text(encoding="utf-8"))
+        state = json.loads((state_dir / STATE_FILENAME).read_text(encoding="utf-8"))
         plan = state.get("plan") if isinstance(state, dict) else None
         if not isinstance(plan, dict) or not isinstance(plan.get("tasks"), list) or not isinstance(state.get("tasks"), dict):
             raise ValueError("orchestrator-state.json 需要 plan、plan.tasks 与任务状态")
-        legacy = _legacy_handoffs(state_dir, state["tasks"])
     except (ValueError, FileNotFoundError) as exc:
         summary = _summary_base({}, state_dir, mode="resume")
         summary.update({"error": "E_BAD_PLAN", "detail": f"{type(exc).__name__}: {exc}"})
-        if summary_path:
-            write_summary(summary_path, summary)
-        return summary
-    if legacy:
-        summary = _summary_base(plan, state_dir, mode="resume")
-        summary.update(error="E_WORKFLOW_LEGACY_WORKCOPIES",
-                       detail="旧版工作副本缺少可验证的集成基线。请先核对并整合旧副本中的交付，再为剩余任务提交工作流。",
-                       legacyWorkcopies=legacy)
         if summary_path:
             write_summary(summary_path, summary)
         return summary

@@ -28,7 +28,6 @@ TEMP_WORKDIR_MAX_AGE_SECONDS = 2 * 3600
 UNKNOWN_ORPHAN_MAX_AGE_SECONDS = 24 * 3600
 _ORPHAN_SWEEP_MIN_AGE_S = 3600  # 避开 reserve 先落会话记录再入库 run 的窄窗口
 GC_DELETE_CAP_PER_TRIGGER = 100
-CANCEL_REQUEST_FILENAME = "cancel-request.json"
 _RUN_TEMP_LOG_SUFFIXES = (".stdout.log", ".stderr.log")
 
 
@@ -45,7 +44,6 @@ def _temp_prefixes() -> tuple[tuple[str, ...], tuple[str, ...]]:
 _RUN_EVIDENCE_NAMES = frozenset({
     "native-turn.json", "native-reply.txt", "native-io.log",
     "selected-account.json", "acceptance-diagnostics.json",
-    CANCEL_REQUEST_FILENAME,
 })
 _BROWSER_KEEP_NAMES = frozenset({"evidence.json", "journal.json", "reply.md", "reply.html"})
 _WORKFLOW_DIR_PREFIX = ".butler-workflow-"
@@ -71,27 +69,17 @@ def _runner_alive(row, pid_source) -> bool:
         if pids is not None and pid not in pids:
             return False
         return process_identity.is_alive(pid, row["runner_create_time"]) is not False
-    except Exception:
+    except OSError as exc:
+        print(f"run GC retained {row['run_id']} after PID {pid} inspection failed: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return True
 
 
-def _cancel_pending(row, run_dir: Path, now: float) -> bool:
-    """未决取消保护：刚请求停止且未过宽限、或临时取消信号文件尚未到期时留给 recovery 定案。"""
-    if row is not None and row["cancel_state"] and row["cancel_state"] != "confirmed":
-        req_at = row["cancel_requested_at"]
-        if req_at is None or now - req_at < CANCEL_GRACE_SECONDS:
-            return True
-    request_path = run_dir / CANCEL_REQUEST_FILENAME
-    if not request_path.is_file():
+def _cancel_pending(row, now: float) -> bool:
+    if row["cancel_state"] != "requested":
         return False
-    request = read_json_dict(request_path)
-    requested = iso_epoch(request.get("requestedAt"))
-    if requested is None:
-        try:
-            requested = request_path.stat().st_mtime
-        except OSError:
-            return True
-    return now - requested < CANCEL_GRACE_SECONDS
+    requested = row["cancel_requested_at"]
+    return requested is None or now - requested < CANCEL_GRACE_SECONDS
 
 
 def _failure_evidence(conn, row) -> str | None:
@@ -112,14 +100,31 @@ def _failure_evidence(conn, row) -> str | None:
     return None
 
 
-def _row_candidate(conn, row, run_dir: Path, cutoff: float, orphan_cutoff: float,
+def _workflow_cancellation_pending(row) -> bool:
+    if row["task_id"] is None or row["started_at"] is not None:
+        return False
+    location = workflow_index.locate(row["run_id"])
+    if location is None:
+        return False
+    cwd, directory, task_id = location
+    path = workflow_index.state_path(cwd, directory)
+    if path is None or not path.is_file():
+        return False
+    state = read_json_dict(path, strict=True)
+    task = state["tasks"].get(task_id)
+    return task is not None and task.get("run_id") == row["run_id"] and task["status"] in (
+        "pending", "ready", "dispatched",
+    )
+
+
+def _row_candidate(conn, row, cutoff: float, orphan_cutoff: float,
                    now: float, pid_source) -> dict | None:
     if _runner_alive(row, pid_source):
         return None
     state = row["state"]
     finished = row["finished_at"]
     if finished is None:
-        if _cancel_pending(row, run_dir, now):
+        if _cancel_pending(row, now):
             return None
         anchor = row["heartbeat_at"] or row["updated_at"] or row["created_at"]
         if anchor > orphan_cutoff:
@@ -127,7 +132,7 @@ def _row_candidate(conn, row, run_dir: Path, cutoff: float, orphan_cutoff: float
         return {"dispatchState": state or "unknown", "ageEpoch": anchor,
                 "backend": row["backend"], "evidence": "orphan-timeout"}
     if state == "unknown":
-        if _cancel_pending(row, run_dir, now):
+        if _cancel_pending(row, now):
             return None
         evidence = _failure_evidence(conn, row)
         if evidence is None:
@@ -138,16 +143,14 @@ def _row_candidate(conn, row, run_dir: Path, cutoff: float, orphan_cutoff: float
             return None
         return {"dispatchState": "unknown", "ageEpoch": finished,
                 "backend": row["backend"], "evidence": evidence}
-    if finished > cutoff:
+    if finished > cutoff or (state == "cancelled" and _workflow_cancellation_pending(row)):
         return None
     return {"dispatchState": state or "unknown", "ageEpoch": finished,
             "backend": row["backend"], "evidence": None}
 
 
-def _untracked_dir_candidate(run_dir: Path, orphan_cutoff: float, now: float) -> dict | None:
+def _untracked_dir_candidate(run_dir: Path, orphan_cutoff: float) -> dict | None:
     """数据库无记录的游离目录（如中断写入）：按 24 小时僵尸窗兜底回收。"""
-    if _cancel_pending(None, run_dir, now):
-        return None
     try:
         mtime = run_dir.stat().st_mtime
     except OSError:
@@ -227,17 +230,15 @@ def _collect_garbage(runs_root, older_than_days: float, dry_run: bool, force_tem
             out["examined"] += 1
             row = db_rows.get(run_id)
             run_dir = disk_dirs.get(run_id) or (runs_root / run_id)
-            verdict = (_row_candidate(conn, row, run_dir, cutoff, orphan_cutoff, now, pid_source)
-                       if row is not None else _untracked_dir_candidate(run_dir, orphan_cutoff, now))
+            verdict = (_row_candidate(conn, row, cutoff, orphan_cutoff, now, pid_source)
+                       if row is not None else _untracked_dir_candidate(run_dir, orphan_cutoff))
             if verdict is None:
                 out["kept"] += 1
             else:
                 candidates.append((run_id, row, run_dir, verdict))
         cwds = _workspace_cwds(db_rows.values())
 
-    active_copies = {row["session_key"] or row["run_id"]
-                     for row in runs_store.list_runs(states=runs_store.LIVE_STATES)}
-    workspace_gc = workcopy.collect_expired(cutoff, active=active_copies, dry_run=dry_run)
+    workspace_gc = workcopy.collect_expired(cutoff, dry_run=dry_run)
     out["workspaces"] = workspace_gc
     out["errors"] += len(workspace_gc["errors"])
     _gc_events(norm_root, cutoff, out, dry_run)
@@ -487,6 +488,9 @@ def _workflow_index_drop_reason(entry: dict, cutoff: float) -> str | None:
         return None
     finished = iso_epoch(summary.get("finished_at"))
     if finished is None or finished > cutoff:
+        return None
+    pid, created = process_identity.read_runner_identity(state_dir / "runner.pid")
+    if pid and process_identity.is_alive(pid, created):
         return None
     return "summary-expired"
 

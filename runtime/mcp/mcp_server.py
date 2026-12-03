@@ -14,6 +14,7 @@ from pathlib import Path
 from threading import Event, Thread
 
 from butler_lib import db, recovery, runs_gc, runtime_config, setup_probe
+from butler_lib.backend_runtime import redact
 from butler_lib.backends import REGISTRY
 from butler_lib.jsonrpc import response as _resp, serve
 from butler_lib.panel_assets import app_version, render_panel_html
@@ -44,7 +45,7 @@ BASE_DIR = Path(runtime_config.__file__).resolve().parents[1]
 
 
 def _log(*args) -> None:
-    print("[guanjia-mcp]", *args, file=sys.stderr, flush=True)
+    print("[guanjia-mcp]", *(redact(str(arg)) for arg in args), file=sys.stderr, flush=True)
 
 
 def _detached_popen_kwargs(extra_env: dict | None = None) -> dict:
@@ -159,7 +160,7 @@ TOOLS = [
         "name": "guanjia_wait",
         "description": "限时等待派工或 DAG 子任务，包括尚未开始的子任务。terminal=false 时继续等同一 runId。",
         "inputSchema": _schema(
-            {"runId": {"type": "string"}, "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}, "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 25, "description": "等待秒数 0-25"}},
+            {"runId": {"type": "string"}, "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}, "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 25, "default": 0, "description": "等待秒数 0–25，默认立即查询"}},
             ["runId"],
         ),
     },
@@ -168,7 +169,8 @@ TOOLS = [
         "description": "停止在途任务。cancel_requested 仅表示已请求，alive 非终态；不可取消或已终态返回 stoppable=false。",
         "inputSchema": _schema(
             {"ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC},
-             "runId": {"type": "string", "description": "runId（必填）"}},
+             "runId": {"type": "string", "description": "runId（必填）"},
+             "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 25, "default": 0}},
             ["runId"],
         ),
     },
@@ -314,12 +316,13 @@ def _tools_call(params) -> dict:
         else:
             payload = handler(args)
     except _ToolError as exc:
-        payload = {"error": exc.code, "detail": exc.detail, "isError": True}
+        payload = {"error": exc.code, "detail": redact(exc.detail), "isError": True}
         if exc.extra:
             payload.update(exc.extra)
     except Exception as exc:
-        traceback.print_exc(file=sys.stderr)
-        payload = {"error": "E_TOOL_EXCEPTION", "detail": f"管家内部错误（{type(exc).__name__}），请重试一次。", "isError": True}
+        print(redact(traceback.format_exc()), file=sys.stderr, end="")
+        payload = {"error": "E_TOOL_EXCEPTION",
+                   "detail": f"{name}: {type(exc).__name__}: {redact(str(exc))}", "isError": True}
     payload = dict(payload) if isinstance(payload, dict) else {"payload": payload}
     is_error = bool(payload.pop("isError", False))
     result = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": is_error}

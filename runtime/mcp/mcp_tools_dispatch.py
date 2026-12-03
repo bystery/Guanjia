@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import time
 from pathlib import Path
 
@@ -14,11 +13,8 @@ from butler_lib import (
     dispatch_queue,
     executor_policy,
     managed_cli,
-    monitor,
-    observation,
     orders,
     parent_chain,
-    project_rules,
     queue_store,
     recovery,
     runs_store,
@@ -29,9 +25,8 @@ from butler_lib.backends import backend_name, get_backend
 from butler_lib.fs_safety import rmtree_force
 from butler_lib.path_security import anchor_path, realpath as _realpath, within as _within
 from butler_lib.runner_common import cancelled_chain, prepare_run_input, refused_chain
-from butler_lib.storage import now_iso, write_json
 from butler_lib.tool_errors import ToolError as _ToolError
-from .mcp_context import McpContext, check_session_access, require, require_run_scope, resolve_run_id
+from .mcp_context import McpContext, check_session_access, require, require_cwd, require_run_scope, resolve_run_id, wait_budget, watch_command
 
 DISPATCH_INPUT_SCHEMA = {
     "type": "object",
@@ -62,21 +57,9 @@ _CONTINUE_UNAVAILABLE_DETAIL = (
 )
 _CONTINUE_IDENTITY_DETAIL = "原生会话续聊校验未通过：须从该会话最新一轮已确认回执续接，且身份核对一致"
 
-_CANCEL_GRACE_NOTE = "请求已落盘，15 秒宽限后按进程证据收口；不强杀、不伪造终态。"
-_STOP_WAIT_DEFAULT_SECONDS = 10
+_CANCEL_GRACE_NOTE = "停止请求已写入 SQLite，当前仅确认收到请求。执行者回执和进程证据决定终态。"
 _STOP_WAIT_MAX_SECONDS = 25
 _STOP_POLL_SECONDS = 0.1
-
-
-def _validate_attachments(value) -> list:
-    if not isinstance(value, list):
-        raise _ToolError("E_BAD_ATTACHMENTS", "attachments 必须是字符串数组（用户已授权材料的绝对路径列表）")
-    for i, item in enumerate(value):
-        if not isinstance(item, str) or not item.strip():
-            raise _ToolError("E_BAD_ATTACHMENTS", f"attachments[{i}] 必须是非空字符串绝对路径，请提供已授权文件的完整路径")
-        if not os.path.isabs(item):
-            raise _ToolError("E_BAD_ATTACHMENTS", f"attachments[{i}] 必须是绝对路径，收到相对路径 {item!r}；请提供完整绝对路径")
-    return value
 
 
 def _canonical_run_id(ctx: McpContext, raw) -> tuple[str | None, dict | None]:
@@ -154,17 +137,6 @@ def _inherit_continue_from(ctx: McpContext, args: dict) -> tuple[dict, dict | No
     return {key: value for key, value in merged.items() if value is not None}, previous
 
 
-def _reply_only_arguments(goal: str, args: dict) -> tuple[str, dict]:
-    args = dict(args)
-    context = args.get("projectContext")
-    if isinstance(context, str):
-        args.pop("projectContext")
-        if context.strip():
-            goal = f"{goal.rstrip()}\n\n【项目上下文】\n{context.strip()}"
-    args.pop("access", None)
-    return goal, args
-
-
 def _availability_precheck(backend: str) -> dict | None:
     status = executor_readiness.backend_status(backend)
     readiness = executor_readiness.backend_readiness(backend, status)
@@ -211,8 +183,7 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             "detail": orders.PANEL_MODEL_SETTINGS_DETAIL, "isError": True,
         }
 
-    if type(args.get("readOnly", False)) is not bool:
-        raise _ToolError("E_BAD_READ_ONLY", "readOnly 必须为布尔值")
+    orders.validate_input_fields(args)
     args, previous = _inherit_continue_from(ctx, args)
     scope = ctx.session_scope(args)
     raw_backend = args.get("backend")
@@ -227,8 +198,7 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
     goal = require(args, "goal")
     if not isinstance(goal, str):
         raise _ToolError("E_BAD_GOAL", "任务目标必须是文字")
-    attachments = _validate_attachments(args["attachments"]) if args.get("attachments") is not None else []
-    cwd_raw = str(require(args, "cwd"))
+    cwd_raw = require_cwd(args)
 
     roots, source = ctx.allowed_roots()
     adapter = None
@@ -236,10 +206,8 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
         check_session_access(backend)
         adapter = get_backend(backend)
         if adapter.reply_only:
-            goal, args = _reply_only_arguments(goal, args)
-    managed = args.get("managedSession", True if not web_direct else adapter.managed_run is not None)
-    if not isinstance(managed, bool):
-        raise _ToolError("E_BAD_MANAGED_MODE", "managedSession 必须为布尔值")
+            args = {key: value for key, value in args.items() if key != "access"}
+    managed = orders.managed_session(args, backend)
     if web_direct and managed:
         if adapter.managed_run is None:
             raise _ToolError("E_NATIVE_SESSION_UNSUPPORTED", "当前执行者未接入原生会话管理")
@@ -252,7 +220,7 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             "detail": f"cwd 不在任何允许根内: {cwd_raw}（resolved={_realpath(cwd_raw)!r}；允许根 source={source} resolved={[ _realpath(r) for r in roots]!r}）",
             "isError": True,
         }
-    allowed_paths = [str(x) for x in (args.get("allowedPaths") or [])]
+    allowed_paths = args.get("allowedPaths") or []
     for p in allowed_paths:
         q = anchor_path(p, cwd_raw)
         if roots and not _within(q, roots):
@@ -262,39 +230,16 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
     if resolved_cwd is None:
         return {"accepted": False, "error": "E_BAD_CWD", "detail": f"工作目录无法解析（路径无效或断链）: {cwd_raw}", "isError": True}
     cwd = Path(resolved_cwd).resolve()
-    order = orders.build_order(backend, goal, cwd) if web_direct else orders.build_order(None, goal, cwd, mode="queue_auto")
     if pinned_cli_backend:
         check_session_access(pinned_cli_backend)
-        order["pinnedBackend"] = pinned_cli_backend
-    order["sessionScope"] = scope or ctx.connection_scope
-    if args.get("ownerSessionId"):
-        order["ownerSessionId"] = args["ownerSessionId"]
-    order["goal"] = goal
-    order["readOnly"] = args.get("readOnly", False)
-    if attachments:
-        order["attachments"] = attachments
-    if web_direct:
-        rules = project_rules.path_for(cwd, backend)
-        if rules.is_file() and not rules.is_symlink() and _within(rules, [cwd]):
-            order["projectInstructionsFile"] = rules.name
-    if allowed_paths:
-        order["allowedPaths"] = allowed_paths
-    for key in (
-        "taskId", "expectedArtifacts", "expectedReply", "acceptance", "projectContext",
-        "contextWindow", "access", "conversationId", "targetId",
-    ):
-        if args.get(key) is not None:
-            order[key] = args[key]
-    if "reportChildren" in args:
-        if type(args["reportChildren"]) is not bool:
-            raise _ToolError("E_BAD_CHILD_REPORT_MODE", "reportChildren 必须为布尔值")
-        if args["reportChildren"]:
-            order["reportChildren"] = True
+    order = orders.build_and_validate_order(
+        {**args, "goal": goal, "managedSession": managed, "sessionScope": scope or ctx.connection_scope},
+        cwd, backend=backend if web_direct else None, pinned_backend=pinned_cli_backend,
+    )
     if args.get("parentRunId") is not None:
         parent_id = args["parentRunId"]
         if not isinstance(parent_id, str) or not parent_chain.RUN_ID_RE.fullmatch(parent_id):
             raise _ToolError("E_BAD_PARENT_RUN_ID", "parentRunId 必须是 w-butler-<32hex> 形式的 runId")
-        order["parentRunId"] = parent_id
         try:
             parent_chain.validate_parent(ctx.runs_root(), parent_id, order)
         except ValueError as exc:
@@ -316,10 +261,6 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
         raise _ToolError("E_WORKCOPY_CWD_INTERNAL", "请使用原项目 cwd")
     if web_direct and (error := orders.validate_options(args, backend)):
         return {"accepted": False, "error": error, "isError": True}
-    valid, errors = orders.validate_order_contract(order)
-    if not valid:
-        raise _ToolError(errors[0]["code"], errors[0]["detail"])
-
     return _submit_dispatch(ctx, order, previous, managed=managed, web_direct=web_direct)
 
 
@@ -408,23 +349,20 @@ def _dispatch_response(order: dict, *, queue_verdict: dict | None = None) -> dic
 
 
 def _completion_monitor(order: dict) -> dict:
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    wrapper = Path(__file__).with_name("watch_hidden.py")
     return {
-        "program": str(pythonw if pythonw.is_file() else Path(sys.executable)),
-        "args": ["-X", "utf8", str(wrapper), str(runtime_config.data_dir()), order["runId"], order["requestId"]],
-        "watchdogSeconds": monitor.DEFAULT_WATCHDOG_SECONDS,
+        **watch_command("watch_hidden.py", runtime_config.data_dir(), order["runId"], order["requestId"]),
+        "watchdogSeconds": runtime_config.completion_watchdog_seconds(),
         "autoConfirm": True,
-        "liveness": {"checkIntervalSeconds": observation.CHECK_INTERVAL_SECONDS,
-                     "stallSeconds": observation.stall_seconds(order.get("backend")), "event": "guanjia.stalled"},
+        "liveness": {"checkIntervalSeconds": 20,
+                     "stallSeconds": runs_store.stall_seconds(order.get("backend")), "event": "guanjia.stalled"},
     }
 
 
 def _stop_wait_seconds(args: dict) -> int:
-    value = args.get("waitSeconds")
-    if type(value) is not int:
-        return _STOP_WAIT_DEFAULT_SECONDS
-    return max(0, min(_STOP_WAIT_MAX_SECONDS, value))
+    value = args.get("waitSeconds", 0)
+    if type(value) is not int or not 0 <= value <= _STOP_WAIT_MAX_SECONDS:
+        raise _ToolError("E_BAD_WAIT_SECONDS", "waitSeconds 必须为 0 到 25 的整数")
+    return value
 
 
 def _stop_terminal_response(row, *, waited=False) -> dict:
@@ -436,18 +374,18 @@ def _stop_terminal_response(row, *, waited=False) -> dict:
 
 
 def _tool_stop(ctx: McpContext, args: dict) -> dict:
-    root, run_id, bad = ctx.located_run(args, stoppable=False)
+    wait_s = _stop_wait_seconds(args)
+    _, run_id, bad = ctx.located_run(args, stoppable=False)
     if bad is not None:
         if bad.get("error") == "E_RUN_NOT_FOUND" and parent_chain.RUN_ID_RE.fullmatch(run_id):
             from .mcp_tools_workflow import stop_workflow_task
 
             pending = stop_workflow_task(ctx, args, run_id)
-            if runs_store.get(run_id) is not None:
-                return _tool_stop(ctx, args)
             if pending is not None:
                 return pending
+            if runs_store.get(run_id) is not None:
+                return _tool_stop(ctx, args)
         return bad
-    wait_s = _stop_wait_seconds(args)
     with db.transaction() as conn:
         row = runs_store.get(run_id, conn=conn)
         if row["finished_at"] is not None:
@@ -457,7 +395,8 @@ def _tool_stop(ctx: McpContext, args: dict) -> dict:
             raise _ToolError("E_SESSION_SCOPE_MISMATCH", "当前主会话不能停止该派工")
         latest = runs_store.latest_attempt(run_id, conn=conn)
         attempt_id = latest["attempt_id"] if latest is not None else None
-        if queue_store.remove_pending(conn, run_id):
+        pending = queue_store.remove_pending(conn, run_id)
+        if pending or (row["runner_pid"] is None and latest is None):
             runs_store.request_cancel(conn, run_id)
             runs_store.finish(conn, run_id, cancelled_chain(order), attempt_id=attempt_id)
             return {"runId": run_id, "cancelled": True, "fromQueue": True,
@@ -475,15 +414,14 @@ def _tool_stop(ctx: McpContext, args: dict) -> dict:
         stamp = runs_store.request_cancel(conn, run_id)
     if stamp is None:
         return _stop_terminal_response(runs_store.get(run_id))
-    write_json(runs_store.directory(row) / "cancel-request.json",
-               {"runId": run_id, "requestedAt": now_iso(), "source": "guanjia_stop"})
-    deadline = time.monotonic() + wait_s
-    while True:
-        row = runs_store.get(run_id)
-        if row["finished_at"] is not None:
-            return _stop_terminal_response(row, waited=True)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return {"runId": run_id, "stoppable": True, "status": "cancel_requested",
-                    "note": f"已请求停止，{wait_s} 秒内未见终态回执。{_CANCEL_GRACE_NOTE}"}
-        time.sleep(min(_STOP_POLL_SECONDS, remaining))
+    with wait_budget(wait_s) as budget:
+        deadline = time.monotonic() + budget
+        while True:
+            row = runs_store.get(run_id)
+            if row["finished_at"] is not None:
+                return _stop_terminal_response(row, waited=True)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"runId": run_id, "stoppable": True, "status": "cancel_requested",
+                        "note": _CANCEL_GRACE_NOTE}
+            time.sleep(min(_STOP_POLL_SECONDS, remaining))

@@ -7,9 +7,10 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import Request, build_opener
 
+from .backend_runtime import redact
 from .workbuddy_credentials import (NoRedirect as _NoRedirect, claims as _claims,
                                    authentication_required, ensure, identity, token_from_config)
 
@@ -22,75 +23,65 @@ def _catalog_key(region: str, entry: dict, token: str) -> tuple:
     return (region, str(Path(entry["configSrc"]).resolve()), identity(token))
 
 
-def model_catalog(region: str, entry: dict, *, refresh: bool = False) -> dict:
-    """账号绑定的在线模型目录。成功结果按账号缓存；单次网络波动复用上次成功
-    目录，避免 contextWindow 不可配或据此无端拒发。无隔离账号/无在线证据返回空。"""
+def _diagnostic(exc: Exception, *, stage: str) -> dict:
+    return {"stage": stage, "reason": type(exc).__name__, "error": redact(str(exc))}
+
+
+def model_catalog(region: str, entry: dict) -> tuple[dict, list[dict]]:
+    """Return the account's live or cached catalog and the reasons a live read failed."""
     config = entry.get("configSrc")
     if not config:
-        return {}
+        return {}, []
     try:
         token = token_from_config(Path(config).read_bytes())
-    except (OSError, ValueError, TypeError):
-        return {}
+    except (OSError, ValueError) as exc:
+        return {}, [_diagnostic(exc, stage="local_credentials")]
     if not token or (entry.get("identityDigest") and entry["identityDigest"] != identity(token)):
-        return {}
+        return {}, [{"stage": "local_credentials", "reason": "identity_unknown"}]
     key = _catalog_key(region, entry, token)
     now = time.monotonic()
     with _catalog_lock:
         cached = _catalog_cache.get(key)
-    if cached and not refresh and cached[0] > now:
-        return cached[1]
-    data = _fetch_catalog(region, entry, token)
+    if cached and cached[0] > now:
+        return cached[1], []
+    data, diagnostics = _fetch_catalog(region, entry, token)
     if data:
         with _catalog_lock:
             _catalog_cache[key] = (now + _CATALOG_TTL_S, data)
-        return data
-    return cached[1] if cached else {}
+        return data, diagnostics
+    return (cached[1] if cached else {}), diagnostics
 
 
-def catalog_verified(region: str, entry: dict) -> bool:
-    """最近一次 model_catalog 是否拿到了账号绑定的在线目录证据。"""
-    config = entry.get("configSrc")
-    if not config:
-        return False
-    try:
-        token = token_from_config(Path(config).read_bytes())
-    except (OSError, ValueError, TypeError):
-        return False
-    if not token:
-        return False
-    with _catalog_lock:
-        cached = _catalog_cache.get(_catalog_key(region, entry, token))
-    return bool(cached and cached[1])
-
-
-def _fetch_catalog(region: str, entry: dict, token: str) -> dict:
-    try:
-        global_region = region == "global"
-        origin = "https://www.workbuddy.ai" if global_region else "https://www.codebuddy.cn"
-        host = origin if global_region else "https://copilot.tencent.com"
-        headers = {"Authorization": "Bearer " + token, "Accept": "application/json",
-                   "User-Agent": "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0"}
-        if global_region:
-            headers.update({"X-Domain": "www.workbuddy.ai", "X-Product": "SaaS",
-                            "X-Requested-With": "XMLHttpRequest"})
-            uid = entry.get("uid") or _claims(token).get("sub")
-            if isinstance(uid, str) and uid.isascii() and uid.isprintable():
-                headers["X-User-Id"] = uid
-        else:
-            headers.update(Origin=origin, Referer=origin + "/")
-        for path in (("/v3/config",) if global_region else ("/v3/config", "/v2/enterprises/personal/models")):
-            try:
-                with build_opener(_NoRedirect()).open(Request(host + path, headers=headers), timeout=5) as response:
-                    envelope = json.loads(response.read(4_000_001))
-                data = envelope.get("data")
-                if envelope.get("code") == 0 and isinstance(data, dict) and data.get("models"):
-                    return data
-            except (OSError, ValueError, AttributeError):
-                continue
-    except (OSError, ValueError, AttributeError):
-        pass
-    return {}
+def _fetch_catalog(region: str, entry: dict, token: str) -> tuple[dict, list[dict]]:
+    global_region = region == "global"
+    origin = "https://www.workbuddy.ai" if global_region else "https://www.codebuddy.cn"
+    host = origin if global_region else "https://copilot.tencent.com"
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json",
+               "User-Agent": "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0"}
+    if global_region:
+        headers.update({"X-Domain": "www.workbuddy.ai", "X-Product": "SaaS",
+                        "X-Requested-With": "XMLHttpRequest"})
+        uid = entry.get("uid") or _claims(token).get("sub")
+        if isinstance(uid, str) and uid.isascii() and uid.isprintable():
+            headers["X-User-Id"] = uid
+    else:
+        headers.update(Origin=origin, Referer=origin + "/")
+    diagnostics = []
+    for path in (("/v3/config",) if global_region else ("/v3/config", "/v2/enterprises/personal/models")):
+        try:
+            with build_opener(_NoRedirect()).open(Request(host + path, headers=headers), timeout=5) as response:
+                envelope = json.loads(response.read(4_000_001))
+        except (OSError, ValueError) as exc:
+            diagnostics.append(_diagnostic(exc, stage=path))
+            continue
+        data = envelope.get("data") if isinstance(envelope, dict) else None
+        if isinstance(data, dict) and envelope.get("code") == 0 and data.get("models"):
+            return data, diagnostics
+        code = envelope.get("code") if isinstance(envelope, dict) else None
+        diagnostics.append({"stage": path, "reason": "response_format",
+                            "error": "Model catalog response did not contain usable models",
+                            **({"providerCode": code} if type(code) is int else {})})
+    return {}, diagnostics
 
 
 def quota(region: str, entry: dict, *, refresh_on_auth: bool = True) -> dict:
@@ -101,8 +92,8 @@ def quota(region: str, entry: dict, *, refresh_on_auth: bool = True) -> dict:
         return credential_status
     try:
         token = token_from_config(Path(entry["configSrc"]).read_bytes())
-    except (OSError, TypeError):
-        return {"status": "identity_unknown"}
+    except (OSError, ValueError) as exc:
+        return {"status": "identity_unknown", **_diagnostic(exc, stage="local_credentials")}
     if not token:
         return {"status": "identity_unknown"}
     uid = entry.get("uid") or _claims(token).get("sub")
@@ -120,7 +111,7 @@ def quota(region: str, entry: dict, *, refresh_on_auth: bool = True) -> dict:
             payload = json.loads(response.read(1_000_001))
         packages = payload["data"]["Packages"]
         if not isinstance(packages, list):
-            return {"status": "unknown"}
+            raise ValueError("WorkBuddy quota Packages must be an array")
         remaining = []
         for item in packages:
             if str(item.get("CapacityUnit")).lower() in ("credit", "credits"):
@@ -128,7 +119,7 @@ def quota(region: str, entry: dict, *, refresh_on_auth: bool = True) -> dict:
                 if math.isfinite(value) and value >= 0:
                     remaining.append(value)
         if not remaining:
-            return {"status": "unknown"}
+            return {"status": "unknown", "reason": "no_credit_balance"}
         return {"status": "observed", "remainingCredits": round(sum(remaining), 6),
                 "observedAt": datetime.now().astimezone().isoformat(timespec="seconds")}
     except HTTPError as exc:
@@ -136,6 +127,7 @@ def quota(region: str, entry: dict, *, refresh_on_auth: bool = True) -> dict:
             refreshed = ensure(entry, region, force=True)
             if refreshed.get("refreshed"):
                 return quota(region, entry, refresh_on_auth=False)
-        return authentication_required(entry) if exc.code in (401, 403) else {"status": "unknown"}
-    except (OSError, URLError, ValueError, KeyError, TypeError, AttributeError):
-        return {"status": "unknown"}
+        status = authentication_required(entry) if exc.code in (401, 403) else {"status": "unknown"}
+        return {**status, **_diagnostic(exc, stage="quota"), "httpStatus": exc.code}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"status": "unknown", **_diagnostic(exc, stage="quota")}

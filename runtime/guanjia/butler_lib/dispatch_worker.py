@@ -3,43 +3,60 @@ from __future__ import annotations
 
 import os
 import sys
-import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 
-from . import dispatch_queue, dispatch_template, execution, process_identity, runs_store, workcopy
-from .dispatch_runner import watchdog
+from . import dispatch_template, execution, process_identity, run_control, runs_store, workcopy
+from .backend_runtime import redact
+from .dispatch_runner import watchdog, write_timeout_result
 from .run_outcome import RunOutcome
-from .runner_common import cancelled_chain, exception_chain, persist_chain_result, refused_chain
+from .runner_common import exception_chain, persist_chain_result
 from .storage import write_atomic_text
 
 
-def _execute(order: dict, directory) -> dict:
-    if not workcopy.uses_workspace(order):
-        return execution.execute(order)
-    workspace = workcopy.Workspace(order)
-    local_order, base = workspace.prepare()
-    try:
-        if runs_store.cancel_requested(order["runId"]):
-            chain = cancelled_chain(order)
-            chain["workspace"] = workspace.settle(base, directory, accepted=False)
-            return chain
+def _execute(order: dict, directory, *, on_launch, on_wait) -> dict:
+    workspace = None
+    local_order = None
+    base = None
+    workspace_result = None
+
+    def prepare_workspace(selected: dict) -> dict:
+        nonlocal workspace, local_order, base
+        on_launch()
+        if not workcopy.uses_workspace(selected):
+            return selected
+        workspace = workcopy.Workspace(selected)
+        local_order, base = workspace.prepare()
+        run_control.check()
         prompt = dispatch_template.render_dispatch_prompt(local_order)
         if prompt is None:
-            raise ValueError(f"E_WORKCOPY_PROMPT: {order['runId']}")
+            raise ValueError(f"E_WORKCOPY_PROMPT: {selected['runId']}")
         path = directory / "workcopy-prompt.md"
         write_atomic_text(path, prompt)
         local_order["promptFile"] = str(path)
+        return local_order
+
+    try:
         try:
-            chain = execution.execute(local_order)
+            chain = execution.execute(order, prepare_workspace=prepare_workspace, on_wait=on_wait)
+        except run_control.RunTimedOut:
+            raise
         except Exception as exc:
+            if base is None:
+                raise
             last = runs_store.latest_attempt(order["runId"])
             chain = {**exception_chain(exc),
                      "needs_review": last is not None and last["delivery"] in ("maybe_sent", "confirmed")}
-            traceback.print_exc(file=sys.stderr)
+            print(chain["traceback"], file=sys.stderr, end="")
+        if base is None:
+            return chain
+        if control := run_control.current():
+            control.finish_dispatch()
         workspace.snapshot_artifacts(chain, directory)
-        chain["workspace"] = workspace.settle(base, directory, accepted=chain.get("accepted") is True)
-        if chain["workspace"]["state"] == "conflict":
+        workspace_result = workspace.settle(base, directory, accepted=chain.get("accepted") is True)
+        chain["workspace"] = workspace_result
+        if workspace_result["state"] == "conflict":
             chain.update(accepted=False, error="E_WORKCOPY_CONFLICT",
                          one_line_report="任务通过自动验收，合回原目录时发生冲突，双方补丁和冲突 diff 已保存。")
             receipt = chain.get("receipt") or {}
@@ -47,8 +64,16 @@ def _execute(order: dict, directory) -> dict:
         chain["order"] = order
         chain["executionCwd"] = local_order["cwd"]
         return chain
+    except run_control.RunTimedOut as exc:
+        if base is not None:
+            workspace_result = workspace.settle(base, directory, accepted=False)
+            exc.workspace = workspace_result
+        raise
     finally:
-        workspace.release()
+        if base is not None:
+            cleanup = workspace.release_after_run()
+            if cleanup is not None and workspace_result is not None:
+                workspace_result["cleanup"] = cleanup
 
 
 def run(run_id: str, *, on_launch=None, on_wait=None, use_watchdog=False) -> dict:
@@ -62,60 +87,48 @@ def run(run_id: str, *, on_launch=None, on_wait=None, use_watchdog=False) -> dic
             return previous
         raise RuntimeError(f"Run {run_id} already has a worker")
     directory = runs_store.directory(row)
-    stop_watchdog = threading.Event()
+    control = run_control.RunControl()
     watcher = None
 
     def launched():
         nonlocal watcher
         if use_watchdog:
-            watcher = threading.Thread(target=watchdog, args=(directory, order, time.time(), stop_watchdog),
-                                       name="guanjia-runner-watchdog", daemon=True)
-            watcher.start()
+            watcher = supervisor.submit(watchdog, directory, run_id, time.time(), control.stop,
+                                        on_timeout=control.expire)
         if on_launch is not None:
             on_launch()
 
-    try:
+    with run_control.bind(control), ThreadPoolExecutor(max_workers=1, thread_name_prefix="guanjia-watchdog") as supervisor:
         try:
-            if order.get("backend") in (None, ""):
-                chain = dispatch_queue.run_queued(
-                    order, directory, lambda ready_order: _execute(ready_order, directory),
-                    cancel_requested=lambda: runs_store.cancel_requested(run_id),
-                    on_launch=launched, on_wait=on_wait,
-                )
-                if chain.get("state") == "cancelled":
-                    chain = cancelled_chain(order)
-                elif chain.get("state") == "refused":
-                    chain = refused_chain(order, chain.get("error_code"), chain.get("error"))
-            elif runs_store.cancel_requested(run_id):
-                chain = cancelled_chain(order)
-            else:
-                runs_store.set_queue_state(run_id, "running", backend=order["backend"])
-                launched()
-                chain = _execute(order, directory)
+            chain = _execute(order, directory, on_launch=launched, on_wait=on_wait)
             if not isinstance(chain, dict):
                 raise TypeError("Execution did not return a result record")
+            control.finish_dispatch()
             persist_chain_result(chain, order)
             return chain
+        except run_control.RunTimedOut as exc:
+            return write_timeout_result(directory, order, exc)
         except Exception as exc:
             latest = runs_store.latest_attempt(run_id)
             possibly_sent = latest is not None and latest["delivery"] in ("maybe_sent", "confirmed")
             chain = {**exception_chain(exc), "needs_review": possibly_sent}
-            try:
-                persist_chain_result(chain, order)
-            finally:
-                dispatch_queue.release_run(run_id)
+            persist_chain_result(chain, order)
             raise
-    finally:
-        stop_watchdog.set()
-        if watcher is not None:
-            watcher.join()
+        finally:
+            control.stop.set()
+            if watcher is not None:
+                watcher.result()
 
 
 def main(argv: list) -> int:
     if len(argv) != 1:
         sys.stderr.write("usage: python -m butler_lib.dispatch_worker <runId>\n")
         return 2
-    return 0 if run(argv[0], use_watchdog=True).get("accepted") else 1
+    try:
+        return 0 if run(argv[0], use_watchdog=True).get("accepted") else 1
+    except Exception:
+        print(redact(traceback.format_exc()), file=sys.stderr, end="")
+        return 1
 
 
 if __name__ == "__main__":

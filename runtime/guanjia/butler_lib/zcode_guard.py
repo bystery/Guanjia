@@ -80,7 +80,7 @@ def _native_405(result: dict) -> bool:
 
 
 def guarded_run_driver(
-    driver: Callable[[Callable[[int], None]], dict], *, cancel_file: Path, account: str
+    driver: Callable[[Callable[[int], None]], dict], *, cancel_requested: Callable[[], bool], account: str
 ) -> dict:
     """Hold one turn per account and persist the identities of in-flight processes."""
     directory = _slot_directory(account)
@@ -94,7 +94,7 @@ def guarded_run_driver(
                            isQueued=True, retryAfterSeconds=_BUSY_RETRY_SECONDS)
         except OSError as exc:
             return _refuse("E_ZCODE_GUARD_IO", f"{storage_error}: {exc}")
-        if cancel_file.is_file():
+        if cancel_requested():
             return _refuse("E_CANCELLED_BEFORE_SEND", "排队期间收到停止请求。", dispatchState=CANCELLED)
         if hold := _active_hold(state_path):
             expiry = hold["expiresAt"]

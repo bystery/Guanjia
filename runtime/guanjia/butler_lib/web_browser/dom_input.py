@@ -278,9 +278,10 @@ async def wait_card_increment(count_cards, *, baseline: dict, expected: dict,
             if texts_fn is not None:
                 try:
                     texts = await texts_fn() or []
-                except Exception:
-                    texts = []
-                detail["domTexts"] = [str(t)[:120] for t in list(texts)[:20]]
+                except Exception as exc:
+                    detail["domTextsError"] = f"{type(exc).__name__}: {exc}"
+                else:
+                    detail["domTexts"] = [str(t)[:120] for t in list(texts)[:20]]
             raise AttachmentUploadError(
                 "uploaded but site never surfaced the expected new cards: " + ", ".join(missing),
                 error_code="E_ATTACHMENT_DROPPED", detail=detail)

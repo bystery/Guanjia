@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import acceptance, orders, parent_chain, runs_store
+from . import acceptance, orders, parent_chain, run_control, runs_store
 from .run_outcome import RunOutcome
 from . import dispatch_contract as contract
 from .dispatch_runner import orchestrate_order
@@ -15,12 +15,12 @@ def _reject(code: str, errors: list | None = None) -> dict:
     return {"accepted": False, "error": code, "errors": errors or [], "one_line_report": f"派工未执行（{code}）。"}
 
 
-def execute(order: dict, timeout_s: int | None = None) -> dict:
-    # The detached worker rechecks persisted input and current policy before sending.
-    row = runs_store.get(order["runId"])
-    if row is None:
-        raise ValueError(f"No durable order for {order['runId']}")
-    root = Path(row["run_root"])
+class _InvalidOrder(Exception):
+    def __init__(self, chain: dict):
+        self.chain = chain
+
+
+def _validate_execution(order: dict, root: Path) -> dict | None:
     ok, errors = orders.validate_order(order)
     if not ok:
         return _reject("order_invalid", errors)
@@ -39,10 +39,41 @@ def execute(order: dict, timeout_s: int | None = None) -> dict:
     if not Path(order["cwd"]).is_dir():
         return _reject("E_CWD_MISSING", [{"code": "E_CWD_MISSING", "detail": f"工作目录不存在（execute 不自动创建目录）: {order['cwd']}"}])
 
+    return None
+
+
+def execute(order: dict, timeout_s: int | None = None, *, prepare_workspace=None, on_wait=None) -> dict:
+    # The detached worker rechecks persisted input and current policy before sending.
+    row = runs_store.get(order["runId"])
+    if row is None:
+        raise ValueError(f"No durable order for {order['runId']}")
+    root = Path(row["run_root"])
     run_dir = root / order["runId"]
-    prompt = Path(order["promptFile"]).read_text(encoding="utf-8")
-    before = acceptance.snapshot_expected(order)
-    receipt = orchestrate_order(order, run_dir, prompt, timeout_s=timeout_s)
+    before = None
+    def prepare(selected: dict) -> tuple[dict, str]:
+        nonlocal order, before
+        order = selected
+        if rejected := _validate_execution(order, root):
+            raise _InvalidOrder(rejected)
+        if prepare_workspace is not None:
+            order = prepare_workspace(order)
+        before = acceptance.snapshot_expected(order)
+        return order, Path(order["promptFile"]).read_text(encoding="utf-8")
+
+    try:
+        receipt = orchestrate_order(order, run_dir, "", timeout_s=timeout_s, prepare=prepare, on_wait=on_wait)
+    except _InvalidOrder as exc:
+        return exc.chain
+    if control := run_control.current():
+        control.finish_dispatch()
+    if before is None:
+        from .runner_common import cancelled_chain, refused_chain
+
+        if receipt["dispatchState"] == contract.CANCELLED:
+            return cancelled_chain(order)
+        refusal = refused_chain(order, receipt["error_code"], receipt["error"])
+        refusal["receipt"] = receipt
+        return refusal
     acc = acceptance.accept_order(order, run_dir, before, receipt=receipt)
 
     outcome = RunOutcome.settle(
