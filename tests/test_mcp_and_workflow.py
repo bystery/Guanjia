@@ -253,6 +253,7 @@ class McpAndWorkflowTests(unittest.TestCase):
         stack = ExitStack()
         stack.enter_context(patch.object(backend_runtime.Backend, "installed", return_value=True))
         stack.enter_context(patch.object(backend_runtime.Backend, "availability", return_value={"available": True}))
+        stack.enter_context(patch.object(catalog, "prepare_dispatch", return_value=None))
         stack.enter_context(patch.object(catalog, "account_model_offers", return_value={}))
         stack.enter_context(patch.object(catalog, "dispatch_models", return_value=["test-model"]))
         stack.enter_context(patch.object(dispatch_runner, "_dispatch_once", side_effect=execute))
@@ -281,12 +282,12 @@ class McpAndWorkflowTests(unittest.TestCase):
             goal = order["goal"]
             paths[goal] = cwd
             if goal in ("read", "review", "deepseek_web", "gemini_web"):
-                self.assertEqual(cwd, repo)
+                self.assertTrue(cwd.samefile(repo))
                 self.assertFalse(any((self._base / "workcopies").glob("w-butler-*")))
                 if goal == "review":
                     self.assertEqual((cwd / "independent.txt").read_text(encoding="utf-8"), "separate file\n")
                 return
-            self.assertNotEqual(cwd, repo)
+            self.assertFalse(cwd.samefile(repo))
             self.assertIn(str(cwd), prompt)
             self.assertEqual((cwd / "dirty.txt").read_text(encoding="utf-8"), "working\n")
             self.assertEqual((cwd / "ignored.txt").read_text(encoding="utf-8"), "stage despite ignore\n")
@@ -419,7 +420,7 @@ class McpAndWorkflowTests(unittest.TestCase):
                 self.assertTrue(Path(failure["workspace"]["taskDiffFile"]).is_file())
                 self.assertEqual(self._git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
                 self.assertFalse(any((self._base / "workcopies").iterdir()))
-                self.assertEqual(runs_store.get(first["runId"])["cwd"], str(repo))
+                self.assertEqual(runs_store.get(first["runId"])["cwd"], str(repo.resolve()))
                 print(f"dispatch: single and three parallel writes merged; stable HEAD={head}, staged=staged; "
                       f"worktrees=1; conflict={item['errorCode']}, accepted third={receipts[2]['runId']}")
 
@@ -436,7 +437,7 @@ class McpAndWorkflowTests(unittest.TestCase):
         def execute(order, cwd, _prompt):
             tid = order["taskId"]
             timings[tid] = time.monotonic()
-            self.assertEqual(cwd == repo, tid == "C")
+            self.assertEqual(cwd.samefile(repo), tid == "C")
             if tid == "A":
                 slow.set()
                 self.assertTrue(dependent.wait(15))
@@ -689,7 +690,8 @@ class McpAndWorkflowTests(unittest.TestCase):
             listing = workflow_index.read(cwd)
             self.assertEqual(len(listing), workflow_index.MAX_ENTRIES)
             self.assertNotIn(first, listing)
-            self.assertEqual(workflow_index.find(cwd, first["workflowId"]), first)
+            self.assertEqual(workflow_index.find(cwd, first["workflowId"]),
+                             {**first, "stateDir": str(Path(first["stateDir"]).resolve())})
             wrong_state = Path(unrelated["stateDir"]) / old.STATE_FILENAME
             wrong_state.write_text("{", encoding="utf-8")
             self.assertEqual(mcp_tools_query._tool_result(ctx, args)["status"], "queued")

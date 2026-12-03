@@ -140,11 +140,13 @@ def find(cwd: Path, workflow_id: str) -> dict | None:
         return None
     directory = Path(cwd).resolve() / workflow_id
     with db.connect() as conn:
-        row = conn.execute(
-            "SELECT 1 FROM workflow_task_locations WHERE cwd=? AND state_dir=? LIMIT 1",
-            (_project(cwd), str(directory)),
-        ).fetchone()
-    return {"workflowId": workflow_id, "stateDir": str(directory)} if row else None
+        rows = conn.execute(
+            "SELECT DISTINCT state_dir FROM workflow_task_locations WHERE cwd=?",
+            (_project(cwd),),
+        ).fetchall()
+    if any(Path(row["state_dir"]).resolve() == directory for row in rows):
+        return {"workflowId": workflow_id, "stateDir": str(directory)}
+    return None
 
 
 def projects() -> list[Path]:
