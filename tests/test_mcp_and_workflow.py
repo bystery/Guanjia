@@ -585,7 +585,7 @@ class McpAndWorkflowTests(unittest.TestCase):
         from butler_lib import db, orders, runs_store, workflow_index
         from butler_lib.orchestrator import Orchestrator
         from butler_lib.storage import write_json
-        from runtime.mcp import mcp_tools_workflow
+        from runtime.mcp import mcp_tools_workflow, watch_workflow
 
         cwd = self._base / "same-run-resume"
         directory = cwd / ".butler-workflow-resume"
@@ -627,13 +627,15 @@ class McpAndWorkflowTests(unittest.TestCase):
         self.assertEqual(monitors["A"]["completionMonitor"]["args"][-1], "dispatched")
 
         orch.state_path.write_text('{"tasks":', encoding="utf-8")
+        with patch.object(watch_workflow, "time", wraps=time) as clock:
+            clock.sleep.side_effect = lambda _: write_json(orch.state_path, state)
+            self.assertEqual(watch_workflow.read_snapshot(orch.state_path), state)
+            clock.sleep.assert_called_once()
+
         with concurrent.futures.ThreadPoolExecutor(1) as pool, \
                 subprocess.Popen([sys.executable, *monitors["A"]["completionMonitor"]["args"]],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8") as watcher:
             try:
-                time.sleep(0.65)
-                self.assertIsNone(watcher.poll())
-                write_json(orch.state_path, state)
                 job = pool.submit(orch.resume)
                 self.assertTrue(slow_started.wait(5))
                 stdout, stderr = watcher.communicate(timeout=5)
