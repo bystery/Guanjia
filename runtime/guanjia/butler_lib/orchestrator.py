@@ -47,9 +47,6 @@ def task_buckets(tasks: dict) -> dict:
             and x.get("attempts", 0) >= 2),
     }
 
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-
 class Orchestrator:
     SCHEMA = "butler-orchestrator/1"
     STATE_FILENAME = ORCHESTRATOR_STATE_FILENAME

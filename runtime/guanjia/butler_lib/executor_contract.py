@@ -52,7 +52,7 @@ ALL_CATEGORIES = frozenset({
 
 # 明确判为"模型不可用"的原生错误码（额度/模型级拒绝，硬失败）。
 _MODEL_UNAVAILABLE_CODES = frozenset({
-    QUOTA_EXHAUSTED,             # E_QUOTA_EXHAUSTED
+    QUOTA_EXHAUSTED,
     "E_ACCOUNT_MODEL_UNAVAILABLE",
     "E_MODEL_NOT_ALLOWED",
 })

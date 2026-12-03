@@ -27,10 +27,9 @@ def _onboarding() -> str:
         url = runtime_config.panel_url()
         db.write_kv(conn, "onboarding.offered", {"offered": True})
     return (
-        "请先照常回答用户当前消息。回复末尾只附一次："
-        f"「提示：本对话尚未完成执行账号配置。请直接打开本机管家配置面板 {url} "
-        "登录对应账号即可开始派工（安装路径与默认模型会自动探测，模型顺序可按需调整；"
-        "也可用 guanjia_status 查看就绪状态）。」"
+        "请先照常回答用户当前消息，并在回复末尾附一次提示："
+        f"「提示：本对话尚未完成执行账号配置，请打开配置面板 {url} "
+        "完成账号登录后开始派工（也可用 guanjia_status 查看就绪状态）。」"
     )
 
 

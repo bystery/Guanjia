@@ -40,7 +40,7 @@ def render_dispatch_prompt(order: dict) -> str | None:
         lines.append("随单附带文件（完整路径清单，请一并查看；同时可按需查阅工作目录内其他相关文件）：")
         lines.extend(f"- {p}" for p in attachments)
     if not (order.get("managedSession") and order.get("expectedReply")):
-        lines.append("不要吝啬思考，自主选择最佳实现方式；只围绕下方目标推进。")
+        lines.append("自主选择最佳实现方式，只围绕下方目标推进。")
     lines.append(f"任务目标：\n{goal}")
 
     extra = order.get("allowedPaths") or []
@@ -48,9 +48,6 @@ def render_dispatch_prompt(order: dict) -> str | None:
 
     if artifacts := order.get("expectedArtifacts"):
         lines.extend(["预期产物：", *_artifact_lines(artifacts)])
-      # 不在模板里说教"先写 3 分钟骨架再逐节填充"：普通写码任务会被教成写一半
-      # 空壳就停，且每单烧一笔固定 token；中断可恢复由产物验收与续聊机制兜底，
-      # 不靠模板说教。
     if checks := order.get("acceptance"):
         lines.extend(["验收条件：", *(f"- {RULES[check["type"]].describe(check)}" for check in checks)])
 

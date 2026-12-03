@@ -124,16 +124,16 @@ async def collect_reply(sample, binding: Binding, *, timeout_s=120, interval_s=0
                       if frame.association == "unverified"
                       else "reply association temporarily lost; waiting for re-identification")
         elif frame.parent_user_id != binding.user_message_id or frame.reply_id in binding.prior_reply_ids:
-            stable, candidate = 0, None  # history is never a new reply
+            stable, candidate = 0, None
             reason = "historical or foreign-parent reply rejected"
         elif binding.prior_assistant_keys and frame.assistant_key in binding.prior_assistant_keys:
-            stable, candidate = 0, None  # historical native assistant key
+            stable, candidate = 0, None
             reason = "historical assistant key rejected"
         elif binding.assistant_key and frame.assistant_key and frame.assistant_key != binding.assistant_key:
-            stable, candidate = 0, None  # a different message than this turn bound
+            stable, candidate = 0, None
             reason = "assistant key does not match this turn's binding"
         elif frame.text_sha256 is not None and frame.text_sha256 != reply_text_sha256(frame.text):
-            stable, candidate = 0, None  # integrity: text does not match its declared sha
+            stable, candidate = 0, None
             reason = "reply text_sha256 integrity mismatch"
         else:
             if not frame.reply_id or not isinstance(frame.text, str) or not isinstance(frame.raw_html, str):

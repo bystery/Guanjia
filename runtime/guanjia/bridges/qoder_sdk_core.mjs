@@ -32,8 +32,8 @@ export class QoderSDKCore {
     // spawn 期模型：profile 可指定安全默认（如 intl 的 Auto）。CLI 启动校验在
     // 目录同步完成前执行，app 专属槽位（免费模型等）此时不可见，直接 --model
     // 会被 "Invalid model" 硬拒；先以商业默认过校验，sendTurn 前再 set_model
-    // 切到目标模型（与 GUI 桌面端切模同一控制通道）。未指定 safeSpawnModel 的
-    // 产品维持旧行为：目标模型直接进 --model。
+    // 切到目标模型（与 GUI 桌面端切模同一控制通道）。未指定 safeSpawnModel 时
+    // 直接将目标模型传入 --model。
     this._spawnModelId = profile.safeSpawnModel || this.modelId;
     this.resumeSessionId = config.resumeSessionId || null;
     this.mcpConfig = config.mcpConfig || null;
@@ -294,7 +294,7 @@ export class QoderSDKCore {
     // StringDecoder keeps multi-byte UTF-8 characters intact across chunk boundaries.
     this._lineBuffer += this._decoder.write(chunk);
     const lines = this._lineBuffer.split('\n');
-    this._lineBuffer = lines.pop() || ''; // keep incomplete last line
+    this._lineBuffer = lines.pop() || '';
 
     for (const line of lines) {
       this._logNative('cli->host', line.replace(/\r$/, ''));
@@ -304,7 +304,6 @@ export class QoderSDKCore {
         const msg = JSON.parse(trimmed);
         this._handleMessage(msg);
       } catch {
-        // skip non-JSON lines
       }
     }
   }
@@ -322,7 +321,6 @@ export class QoderSDKCore {
       const sub = msg.subtype || msg.response?.subtype || msg.request?.subtype || msg.system?.subtype || '';
       console.error(`[qoder-msg] type=${msg.type} sub=${sub} keys=${Object.keys(msg).join(',')}`);
     }
-    // CLI → Host: control_response (answer to our control_request)
     if (msg.type === 'control_response') {
       const subtype = msg.response?.subtype;
       // Match by request_id before resolving any pending control: an unrelated
@@ -342,11 +340,9 @@ export class QoderSDKCore {
         }
         return;
       }
-      // No matching pending request_id → ignore.
       return;
     }
 
-    // CLI → Host: control_request
     if (msg.type === 'control_request') {
       const subtype = msg.request?.subtype;
       if (subtype === 'can_use_tool') {
@@ -362,7 +358,6 @@ export class QoderSDKCore {
       return;
     }
 
-    // CLI → Host: assistant message
     if (msg.type === 'assistant') {
       if (msg.message?.model && msg.message.model !== '<synthetic>') {
         this.hasGeneratedOutput = true;
@@ -380,7 +375,6 @@ export class QoderSDKCore {
       return;
     }
 
-    // CLI → Host: result (marks end of a turn)
     if (msg.type === 'result') {
       this.nativeResult = msg;
       this._resultSeq++;
@@ -407,7 +401,6 @@ export class QoderSDKCore {
       return;
     }
 
-    // system/init — track arrival so sendTurn can wait for it
     if (msg.type === 'system') {
       if (msg.subtype === 'init' || (msg.system && msg.system.subtype === 'init')) {
         this._initReceived = true;
@@ -534,7 +527,6 @@ export class QoderSDKCore {
         await this._killProcessTree(pid);
         terminatedProcesses.push({ pid, signal: 'tree-kill' });
         try { child.kill('SIGTERM'); } catch { /* already dead */ }
-        // grace 5s for SIGTERM to take effect
         const graceDeadline = Date.now() + 5000;
         while (Date.now() < graceDeadline && !child.killed) {
           try {
@@ -599,10 +591,10 @@ export class QoderSDKCore {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       try {
-        process.kill(pid, 0); // 还活着
+        process.kill(pid, 0);
       } catch (e) {
-        if (e.code === 'ESRCH') return true; // 进程不存在
-        if (e.code === 'EPERM') return false; // 权限不足
+        if (e.code === 'ESRCH') return true;
+        if (e.code === 'EPERM') return false;
       }
       await new Promise(r => setTimeout(r, 100));
     }

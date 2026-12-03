@@ -7,7 +7,6 @@ import { existsSync, readFileSync, realpathSync, appendFileSync, mkdirSync } fro
 import { dirname, join, resolve, relative, isAbsolute, basename } from 'path';
 import { StringDecoder } from 'string_decoder';
 
-// Default paths — can be overridden by caller
 const DEFAULT_ZCODE_PATH = process.env.GUANJIA_ZCODE_CJS || '';
 const DEFAULT_PROVIDER = process.env.GUANJIA_ZCODE_PROVIDER || '';
 
@@ -432,19 +431,16 @@ export class ZCodeAppServerAdapter {
       try { msg = JSON.parse(trimmed); } catch { continue; }
       if (typeof this.onEvent === 'function') this.onEvent(msg);
 
-      // startup/storageState
       if (msg.method === 'startup/storageState') {
         if (msg.params?.phase === 'ready') this._storageReady = true;
         continue;
       }
 
-      // Server→client requests (method + id, no result/error)
       if (msg.method && msg.id && msg.result === undefined && msg.error === undefined) {
         this._handleServerRequest(msg);
         continue;
       }
 
-      // Responses to our requests
       if (msg.id && (msg.result !== undefined || msg.error !== undefined)) {
         const p = this.pending.get(msg.id);
         if (p) {
@@ -456,7 +452,6 @@ export class ZCodeAppServerAdapter {
         continue;
       }
 
-      // Events
       if (msg.method) {
         this.eventLog.push({ method: msg.method, params: msg.params, time: Date.now() });
         // 流式监控：每收到一个事件刷新 lastTurnEventAt（worker 还活着在输出）
@@ -506,11 +501,9 @@ export class ZCodeAppServerAdapter {
       return;
     }
     if (msg.method === 'session/requestRuntimePreferences') {
-      // Extract sessionId from the request params
       if (msg.params?.sessionId && !this.sessionId) {
         this.sessionId = msg.params.sessionId;
       }
-      // Answer immediately with runtime preferences
       this._send({
         id: msg.id,
         result: {
@@ -560,7 +553,6 @@ export class ZCodeAppServerAdapter {
       return;
     }
 
-    // Unknown server request — log it, answer with error
     this._send({ id: msg.id, error: { code: -32601, message: `unknown method: ${msg.method}` } });
   }
 
@@ -600,7 +592,6 @@ export class ZCodeAppServerAdapter {
     const turnIndexBeforeSend = this.turnIds.length;
     const eventIndexBeforeSend = this.eventLog.length;
 
-    // Send the message
     const sendParams = {
       sessionId: this.sessionId,
       content,
@@ -793,7 +784,6 @@ export class ZCodeAppServerAdapter {
   }
 
   kill() {
-    // Mark state so getDiagnostics reflects the kill.
     this._state = 'exited';
     this._exited = true;
     if (this.child) {

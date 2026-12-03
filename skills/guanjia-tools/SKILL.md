@@ -5,23 +5,21 @@ description: 当准备调用管家 MCP 工具时使用，提供 7 个工具（st
 
 # 管家工具速查
 
-## 1. 派前看水位
-- `guanjia_status`：默认 `brief` 看 `available`/`idleSlots`/`queuedTasks`；需要看项目近期轮次或工作流进度时传 `detail="full"` + `cwd`。
+## 1. 查看队列水位
+- `guanjia_status`：默认 `brief` 返回 `available` / `idleSlots` / `queuedTasks`；需查看项目近期轮次或工作流状态时传 `detail="full"` + `cwd`。
 
-## 2. 派单与工作流
-- `guanjia_dispatch` 是默认派工方式。每次提交一个任务，多个互不依赖的任务分别派发。传 `goal` 和绝对路径 `cwd`，按需传 `attachments`、`expectedArtifacts`、`acceptance`、`projectContext`、`allowedPaths`、`access`、`readOnly`。
-  - **执行者**：通常省略 `backend` 由统一队列自动分配（仅网页直连咨询用 `deepseek_web`/`gemini_web`）。
+## 2. 派发单任务与工作流
+- `guanjia_dispatch`：派发独立任务（传入 `goal` 与绝对路径 `cwd`，按需附加 `attachments`、`expectedArtifacts`、`acceptance`、`projectContext`、`allowedPaths`、`access`、`readOnly`）。
+  - **执行者**：通常省略 `backend` 由统一队列自动分配；网页咨询直连可指定 `deepseek_web` 或 `gemini_web`。
   - **续聊**：传 `continueFrom=<runId>` 时，`cwd` 须与上轮一致且省略 `backend`。
-- `guanjia_workflow`（多任务 DAG）：需要自动处理任务依赖时使用。传 `cwd` 与 `plan`（含 `original_request`、`plan_revision`、`tasks:[{id, goal, deps, stage, readOnly?, ...}]`，可选 `maxParallel`）。
-- `readOnly` 默认 `false`。两种入口的 CLI 写任务都从当前 `cwd` 建立独立临时副本。自身自动验收通过且无冲突时，增量自动三路合回原 `cwd`。只读和网页直连任务使用原 `cwd`。
-- DAG 子任务在所有上游通过后启动，可读到上游已合回的改动。需要独立审查时，向原 `cwd` 派发普通 `readOnly=true` 任务。
+- `guanjia_workflow`：编排有依赖的多任务 DAG（传 `cwd` 与 `plan`，含 `original_request`、`plan_revision`、`tasks:[{id, goal, deps, stage, readOnly?, ...}]` 或 `stages`，可选 `maxParallel`）。
+- **工作区隔离与合回**：`readOnly` 默认 `false`。CLI 写任务在独立临时副本中运行，验收通过且无冲突后增量三路合回原 `cwd`（结算后清理副本，运行目录保留 `task.diff`；若发生冲突返回 `E_WORKCOPY_CONFLICT` 及 `conflictDiffFile`）。DAG 下游任务在上游合回后从最新 `cwd` 启动。只读与网页任务直接使用原 `cwd`。
 
-## 3. 唤醒、等待与停止
-- **独立闹钟**：每次提交回执带 `completionMonitor`，立刻将对应的 `program` + `args` 挂成后台命令（单任务 `watch_hidden.py`，工作流 `watch_workflow.py`）。多次 `dispatch` 分别挂载，谁先完成就先收谁的结果，不等其他任务。
-- `guanjia_wait`：限时查询等待（`waitSeconds` 0–25）。返回非终态时继续等同一 `runId`，**不要重派**。
-- `guanjia_stop(runId=...)`：也可停止尚未执行的 DAG 子任务。取消请求仍属非终态，继续用 `guanjia_result(runId=...)` 确认；同一入口也可查询被阻断的子任务。
-- 写任务结算后立即清理副本，在运行目录保留 `task.diff`。如返回 `E_WORKCOPY_CONFLICT`，查看回执 `workspace` 内的双方 diff 和 `conflictDiffFile`，由主对话处理冲突。
+## 3. 后台监控、等待与停止
+- **完成监控**：派发回执包含 `completionMonitor`（单任务 `watch_hidden.py`，工作流 `watch_workflow.py`），按 `program` + `args` 挂为后台任务即可在完成时接收通知。
+- `guanjia_wait`：限时查询等待（`waitSeconds` 0–25）；返回 `terminal=false` 时继续查询同一 `runId`。
+- `guanjia_stop(runId=...)`：请求停止在途任务或尚未执行的 DAG 子任务；提交停止后通过 `guanjia_result(runId=...)` 确认终态。
 
-## 4. 收结果与断点续跑
-- `guanjia_result(runId)`：终态取 `reply` / `artifacts` / `accepted`；若 `replyTruncated=true` 按 `replyFile` 回读全文；失败看 `error` / `errorCode` / `acceptance.errors` / `userAction`。
-- `guanjia_workflow_resume`：传 `cwd`（可选 `workflowId`）从既有 `stateDir` 续跑未完成任务，避免重复提交整套工作流。
+## 4. 结果查询与工作流续跑
+- `guanjia_result(runId)`：获取终态 `reply` / `artifacts` / `accepted`；当 `replyTruncated=true` 时通过 `replyFile` 读取完整回复；失败时依据 `error` / `errorCode` / `acceptance.errors` / `userAction` 排查。
+- `guanjia_workflow_resume`：传入 `cwd`（可选 `workflowId`）从既有 `stateDir` 恢复未完成任务。

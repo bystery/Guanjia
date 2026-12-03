@@ -52,8 +52,8 @@ _MULTI_STAGE_KEYS = ("stages", "tasks", "plan")
 _WEB_DIRECT_BACKENDS = dispatch_queue.DIRECT_WEB_BACKENDS
 _CONTINUE_CODES = ("E_MANAGED_RUN_NOT_RESUMABLE", "E_MANAGED_RUN_NOT_FOUND")
 _CONTINUE_UNAVAILABLE_DETAIL = (
-    "该轮没有已确认终态回执（或身份不一致），不能续聊。先 guanjia_result 查看；"
-    "若进程已消失，按产物/mtime 评估后全新派工，不要 continueFrom。"
+    "该轮没有已确认终态回执（或身份不一致），不能续聊。请先调用 guanjia_result 核对现状，"
+    "必要时发起新的派工任务。"
 )
 _CONTINUE_IDENTITY_DETAIL = "原生会话续聊校验未通过：须从该会话最新一轮已确认回执续接，且身份核对一致"
 
@@ -83,7 +83,7 @@ def _scope_mismatch_detail(args: dict, previous: dict) -> str:
         rows.append(f"{name}：请求值 {_display_scope_value(provided)} vs 上轮值 {_display_scope_value(expected)}（{'一致' if same else '不一致'}）")
     return (
         f"续聊参数与上一轮不一致。字段对照：{'；'.join(rows) or '（无）'}。"
-        f"修正建议（可复制）：省略 backend（执行者与账号由统一队列按上一轮自动钉住）；"
+        f"修正建议：省略 backend（队列自动沿用上一轮执行者与账号）；"
         f"cwd 传回 {_display_scope_value(previous.get('cwd'))}。"
     )
 
@@ -243,7 +243,7 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
         try:
             parent_chain.validate_parent(ctx.runs_root(), parent_id, order)
         except ValueError as exc:
-            raise _ToolError(str(exc), "parentRunId 归属校验未通过（父订单须存在且同 cwd/owner，防伪造归属）") from exc
+            raise _ToolError(str(exc), "parentRunId 归属校验未通过（父订单须存在且与当前 cwd/owner 一致）") from exc
     if managed:
         order["managedSession"] = True
         if web_direct:
@@ -410,7 +410,7 @@ def _tool_stop(ctx: McpContext, args: dict) -> dict:
                         "advice": "该站点暂不支持取消，任务继续至自然终态并按实际结果落账。"}
         elif not order.get("managedSession"):
             return {"runId": run_id, "stoppable": False, "reason": "execution_cancel_unavailable",
-                    "advice": "本工具不强杀，请等待终止回执或查询同一 runId。"}
+                    "advice": "该任务未启用托管会话，无法发送中断信号；请通过 guanjia_result 查询终态。"}
         stamp = runs_store.request_cancel(conn, run_id)
     if stamp is None:
         return _stop_terminal_response(runs_store.get(run_id))

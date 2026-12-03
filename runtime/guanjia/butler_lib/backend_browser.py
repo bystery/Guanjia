@@ -527,10 +527,6 @@ def _cleanup_temp_tab(
             evidence.log("close_tab failed stage=cleanup error=%s: %s" % (type(exc).__name__, exc))
 
 
-# ---------------------------------------------------------------------------
-# entry point
-# ---------------------------------------------------------------------------
-
 def _run(adapter_class, url: str, prompt: str, _cwd: Path, run_dir: Path,
          profile: ExecutionProfile, timeout_s: int | None, *, attachments=None) -> DispatchReceipt:
     directory = Path(run_dir)
@@ -550,7 +546,7 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
                 "error": "网页执行者仅使用网页当前设置；不接受模型或思考档参数，请移除后重派（模型与思考档请在网页界面设置）"}
 
     run_dir = Path(run_dir)
-    evidence = EvidenceStore(run_dir)  # Creates run_dir/browser/.
+    evidence = EvidenceStore(run_dir)
     journal_path = evidence.journal_path
     request_id = run_dir.name
     stage = "init"
@@ -565,7 +561,6 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
         existing = SendJournal.load(journal_path)
         resume = existing is not None and existing.may_have_sent
 
-        # Recover cached terminal outcomes directly from the journal.
         if resume and existing.state in _NO_TAB_STATES:
             stage = "recover_cached"
             evidence.log("cached/terminal recovery state=%s (zero browser ops, no resend)" % existing.state)
@@ -582,10 +577,10 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
             mode = "resume"
             ident = existing.data.get("identity") or {}
             conversation_url = ident.get("chatUrl") or url
-            recorded_target = ident.get("targetId")  # reconnect the ORIGINAL tab
+            recorded_target = ident.get("targetId")
         elif profile.get("nativeSessionId"):
             mode = "continue"
-            conversation_url = profile["nativeSessionId"]  # the RECORDED conversationId
+            conversation_url = profile["nativeSessionId"]
             if _origin(conversation_url) != _origin(url):
                 return {"accepted": False, "dispatchState": NOT_SENT,
                         "error_code": "E_CONVERSATION_ORIGIN_MISMATCH",
@@ -603,7 +598,7 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
                 recorded_target = _previous_record(run_dir, profile)
         else:
             mode = "new"
-            conversation_url = url  # fresh independent chat
+            conversation_url = url
         evidence.log("mode=%s conversation=%s recordedTarget=%s resume=%s"
                      % (mode, conversation_url, recorded_target, resume))
 
@@ -650,7 +645,7 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
     except run_control.RunTimedOut:
         _record_port(journal_path, port, tab_info.get("target_id"))
         raise
-    except Exception as exc:  # Classify and record the sanitized error.
+    except Exception as exc:
         try:
             _record_port(journal_path, port, tab_info.get("target_id"))
         except OSError as port_exc:
@@ -765,7 +760,7 @@ def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
 
     except RecoverError:
         raise  # precondition failure stays an explicit error (never a receipt)
-    except Exception as exc:  # Classify and record the sanitized error.
+    except Exception as exc:
         final_status, receipt = _exception_receipt(
             evidence, journal_path, stage, exc, recovered=True
         )

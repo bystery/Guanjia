@@ -106,7 +106,7 @@ def configure(backend: str, args: dict) -> dict:
         entry = next((item for item in pool if item["account"] == quota_account), None)
         if entry is None:
             raise ToolError("E_UNKNOWN_ACCOUNT", "额度查询需要一个已配置账号")
-        # 只读即时探测：结果随本次回执返回给面板，不再落任何额度台账。
+        # 只读即时探测，结果随本次回执返回给面板。
         probe = adapter.quota({**entry, "quotaModel": model}) if adapter.quota else {"status": "unsupported"}
     status = accounts.status_summary(backend, pool)
     if probe is not None:

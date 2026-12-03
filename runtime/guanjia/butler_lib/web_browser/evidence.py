@@ -59,8 +59,6 @@ class EvidenceStore:
         self.dir.mkdir(parents=True, exist_ok=True)
         self._clock = clock
 
-  # -- paths -----------------------------------------------------------
-
     @property
     def journal_path(self) -> Path:
         return self.dir / "journal.json"
@@ -98,8 +96,6 @@ class EvidenceStore:
         from .identity import sha256_text  # local import: keep module import graph flat
         text = self.read_reply()
         return text is not None and sha256_text(text) == expected_sha256
-
-  # -- sanitized metadata ----------------------------------------------
 
     def write_evidence(self, payload: Dict[str, Any]) -> Path:
         data = sanitize_obj(dict(payload))

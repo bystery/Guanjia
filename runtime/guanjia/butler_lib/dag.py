@@ -29,8 +29,6 @@ class Dag:
                 self._by_id[tid] = t
         self._errors_cache: list[str] | None = None
 
-  # ---------- 校验 ----------
-
     def errors(self) -> list[str]:
         """返回全部校验错误；空列表 = 合法。
 
@@ -78,22 +76,21 @@ class Dag:
                 continue
             stage = t.get("stage")
             if not isinstance(stage, int) or isinstance(stage, bool) or stage < 0:
-                continue  # 非法 stage 已由 E_BAD_STAGE 报告
+                continue
             for dep in t.get("deps") or []:
                 dt = self._by_id.get(dep)
                 if dt is None:
-                    continue  # 缺失依赖已由 E_MISSING_DEP 报告
+                    continue
                 ds = dt.get("stage")
                 if isinstance(ds, int) and not isinstance(ds, bool) and ds > stage:
                     errs.append(f"E_STAGE_INVERSION:{tid}")
-                    break  # 每任务至多报一条
+                    break
   # 环检测（仅在有缺失依赖无法判定时仍可做：用出现过的边）
         errs.extend(self._cycle_errors())
         self._errors_cache = errs
         return list(errs)
 
     def _cycle_errors(self) -> list[str]:
-  # DFS 三色标记，报告每个环的路径
         graph: dict[str, list[str]] = defaultdict(list)
         for t in self._tasks:
             tid = t.get("id")
@@ -112,7 +109,6 @@ class Dag:
             stack.append(u)
             for v in graph[u]:
                 if color.get(v) == GRAY:
-  # 环路径：从栈中 v 的位置到当前 u
                     i = stack.index(v)
                     cycle = stack[i:] + [v]
                     key = frozenset(cycle[:-1])
@@ -131,8 +127,6 @@ class Dag:
 
     def is_valid(self) -> bool:
         return not self.errors()
-
-  # ---------- 调度 ----------
 
     def ready(self, done: set[str]) -> list[str]:
         """deps 全在 done 内的未完成任务 id，按 (stage, id) 排序（id 去重，取首次出现）。"""
@@ -157,7 +151,6 @@ class Dag:
 
     def blocked_by(self, failed: set[str]) -> set[str]:
         """failed 的传递闭包后继（含间接）：所有直接或间接依赖 failed 的任务。"""
-  # 反向边：dep -> 依赖它的任务
         dependents: dict[str, set[str]] = defaultdict(set)
         for t in self._tasks:
             tid = t.get("id")
@@ -177,15 +170,13 @@ class Dag:
             frontier = nxt
         return result
 
-  # ---------- 查询 ----------
-
     def task(self, tid: str) -> dict | None:
         return self._by_id.get(tid)
 
     def all_ids(self) -> list[str]:
         return [t.get("id") for t in self._tasks if isinstance(t.get("id"), str)]
 
-# ---------- 自然语言阶段结构 → 现有 tasks/deps/stage 形态 ----------
+# ---------- 计划规范化 ----------
 
 def normalize_plan(plan: dict) -> dict:
     """将 stages 多阶段结构或简略 tasks 归一化为完整的 tasks/deps/stage 形态。"""

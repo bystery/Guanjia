@@ -56,9 +56,6 @@ class QueueAndRotationTests(unittest.TestCase):
             else:
                 os.environ[key] = value
 
-    # ------------------------------------------------------------------
-    # 测试桩：冻结队列时钟 + 固定账号池视图
-    # ------------------------------------------------------------------
     def _frozen_clock(self, now=NOW):
         """只冻结 dispatch_queue 模块内的 time，不影响其它模块/全局时钟。"""
         return mock.patch.object(dispatch_queue, "time", mock.Mock(time=lambda: now))
@@ -100,9 +97,6 @@ class QueueAndRotationTests(unittest.TestCase):
                     self.assertTrue(dispatch_queue.release_slot(run_id))
         self.assertEqual(selected, ["codex-a", "qoder-b", "zcode-c", "codex-a"])
 
-    # ------------------------------------------------------------------
-    # 用例 2：record_outcome 双层记账
-    # ------------------------------------------------------------------
     def test_record_outcome_model_unavailable(self):
         backend, account, model = "codex", "acct-model", "M1"
         mid = contract.normalize_model_id(model)
@@ -233,9 +227,6 @@ class QueueAndRotationTests(unittest.TestCase):
             self.assertEqual(cleared["modelSkippedUntil"], {})
             self.assertEqual(dispatch_queue.skipped_models(backend, account), {})
 
-    # ------------------------------------------------------------------
-    # 用例 3：orchestrate_order 内层模型流转 M1 → M2
-    # ------------------------------------------------------------------
     def test_orchestrate_order_inner_model_flow(self):
         backend, account = "codex", "acct-flow"
         m1, m2 = "M1", "M2"
@@ -370,9 +361,6 @@ class QueueAndRotationTests(unittest.TestCase):
         self.assertEqual(dispatch_queue.account_skip_state(backend, account_b)["status"],
                          dispatch_queue.STATUS_ACTIVE)
 
-    # ------------------------------------------------------------------
-    # 用例 5：continueFrom 绑定（BUSY_PAUSE 等待 / SKIPPED_12H 拒绝）
-    # ------------------------------------------------------------------
     def test_pinned_continue_issue(self):
         backend, account = "codex", "acct-pinned"
         entries = {backend: [{"account": account, "enabled": True}]}
@@ -392,9 +380,6 @@ class QueueAndRotationTests(unittest.TestCase):
             self.assertEqual(verdict["error_code"], "E_CONTINUE_ACCOUNT_UNAVAILABLE")
             self.assertEqual(verdict["error"], dispatch_queue.CONTINUE_UNAVAILABLE_TEXT)
 
-    # ------------------------------------------------------------------
-    # 用例 6：目录隔离 + snapshot 行字段
-    # ------------------------------------------------------------------
     def test_snapshot_rows_expose_status_until_and_model_skips(self):
         backend, account = "codex", "acct-snap"
         entries = {backend: [{"account": account, "enabled": True}]}
@@ -412,9 +397,6 @@ class QueueAndRotationTests(unittest.TestCase):
         self.assertLessEqual(row["untilMs"], int((NOW + 6.25) * 1000))
         self.assertIsInstance(row["modelSkippedUntil"], dict)
 
-    # ------------------------------------------------------------------
-    # 用例 7：X=1 + 单账号的真实链路（不 mock rotation.pick）——出槽后首轮不得重选号
-    # ------------------------------------------------------------------
     def test_worker_x1_real_pick_no_deadlock(self):
         """The production worker acquires and releases its only SQLite slot."""
         import threading
@@ -506,9 +488,6 @@ class QueueAndRotationTests(unittest.TestCase):
             dispatch_queue.cancel(run_id)
             self._restore_env()
 
-    # ------------------------------------------------------------------
-    # 用例 8：真实 create_time 下保活不误删 + pinned_backend 不被其它后端拖入死循环
-    # ------------------------------------------------------------------
     def test_pinned_backend_repick_stops_when_only_other_backends_idle(self):
         entries = {
             "zcode": [{"account": "z1", "enabled": True}, {"account": "z2", "enabled": True}],

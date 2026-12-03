@@ -30,7 +30,7 @@ def _agy_env() -> dict:
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         env.setdefault("NO_PROXY", AGY_NO_PROXY)
         return env
-  # agy（Go 二进制）不读 WinINet 代理（实测：直连 googleapis connectex 超时挂起）
+    # agy 为 Go 二进制，不读取 WinINet 代理，需显式注入代理环境变量。
     if proxy := antigravity_network.proxy():
         env = {key: value for key, value in env.items() if key.upper() not in (
             "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")}

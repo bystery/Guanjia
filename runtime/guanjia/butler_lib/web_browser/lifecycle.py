@@ -87,8 +87,6 @@ class ChatLifecycle:
             attachment_max_bytes, upload_timeout_s, upload_interval_s,
         )
 
-  # -- public entry points ----------------------------------------------
-
     async def run(self, prompt: str, *, request_id: str, turn_id: str = "",
                   purpose: str = "",
                   resume: bool = False, allow_queue: bool = False,
@@ -126,8 +124,6 @@ class ChatLifecycle:
                       request_id: Optional[str] = None) -> LifecycleResult:
         """Reconcile an existing journal. NEVER sends (see module recover())."""
         return await self._recover(self._normalize_journal(journal), prompt=prompt, request_id=request_id)
-
-  # -- fresh send ---------------------------------------------------------
 
     async def _prepare_inline_if_needed(
         self, prompt: str, attachments: Optional[List[str]], *, request_id: str,
@@ -343,8 +339,6 @@ class ChatLifecycle:
         self._record_identity(journal, user_msg_id=binding.user_message_id)
         return binding, user_ref, None
 
-  # -- attachments (upload lifecycle) -------------------------------------
-
     STATUS_FINISHED = STATUS_FINISHED
     STATUS_BLOCKED = STATUS_BLOCKED
     INLINE_TEXT_MAX_TOTAL_BYTES = _att.INLINE_TEXT_MAX_TOTAL_BYTES
@@ -366,8 +360,6 @@ class ChatLifecycle:
             if key in fields:
                 ident[target] = fields[key]
         journal.update(identity=ident)
-
-  # -- acceptance / observation -------------------------------------------
 
     async def _await_acceptance(self, journal: SendJournal,
                                 prompt: str, *,
@@ -404,7 +396,7 @@ class ChatLifecycle:
                     self._log(journal, "native acceptance via page effect (index=%s)"
                               % (effect["index"],))
                     return effect, None
-  # 第三信号兜底（漏认补口）：上两路都未命中时，"会话标题较点击前基线变化
+  # 第三信号回退：前两路未命中时，"会话标题较点击前基线变化
   # 且 编辑器已清空"同时成立才认定送达。标题变化也可能来自无关 UI，双条件缺一
   # 不可，绝不放宽为单条件；旧 journal/旧适配器无 title 字段时本信号自然不成立。
                 title_ref = _title_change_ref(base, snap, sha256_text(prompt))
@@ -822,8 +814,6 @@ class ChatLifecycle:
                             warnings=journal.data.get("warnings") or [],
                             cached=True, recovered=True,
                             observation={"cursor": journal.data.get("cursor") or {}})
-
-  # -- helpers ---------------------------------------------------------------
 
     async def _discover_identity(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         adapter = self.adapter

@@ -165,7 +165,7 @@ class GeminiAdapter(SiteAdapterBase):
 
     @staticmethod
     def _display_stem(name: str) -> str:
-        """附件卡只渲染文件名 stem（attach_test.txt → attach_test，实测）。"""
+        """附件卡仅渲染文件名 stem（不含扩展名）。"""
         return re.sub(r"\.[^.]*$", "", name) or name
 
     async def clear_attachments(self) -> bool:
@@ -233,8 +233,7 @@ class GeminiAdapter(SiteAdapterBase):
                 "(function(){return !!document.querySelector('" + self.FILE_INPUT_SELECTOR + "');})()",
                 timeout_s=6.0)
             info = await self._file_input_info()
-  # accept 只记 warning：页面活体清单会滞后/不全（实测可传 zip），实际投递
-  # 结果与附件卡才是权威，绝不按 accept 预拒。
+  # accept 列表可能滞后或不全，只记 warning 不预拒；实际投递结果与附件卡为准。
             blocked = require_accept_allows(info.get("accept") or "", files, strict=False)
             if blocked:
                 self.log("[upload] accept precheck warning (non-blocking): %s not in %r"
@@ -331,10 +330,9 @@ class GeminiAdapter(SiteAdapterBase):
     async def click_send(self) -> dict:
   # Gemini's Angular controls take real mouse events (cdp_click). The
   # button is only rendered when the editor has content.
-  # 可交互性门（点击前页面侧校验）：cdp_click 只证明坐标鼠标事件已投递（传输
-  # ack），不证明按钮可交互——按钮被浮层遮挡/禁用（aria-disabled="true"）/
-  # 未绑事件时鼠标事件静默打空，这正是历史上"click 已投递但零页效应"的直接
-  # 机制。点击前在页面侧校验：可见（rect 宽高>0）∧ 启用（无 disabled 且
+  # 可交互性门（点击前页面侧校验）：cdp_click 只证明坐标鼠标事件已投递，
+  # 不证明按钮可交互（可能被浮层遮挡、禁用或未绑定事件）。
+  # 点击前在页面侧校验：可见（rect 宽高>0）∧ 启用（无 disabled 且
   # aria-disabled!=="true"）∧ 在布局中（offsetParent 非 null）；不可交互 →
   # 返回 clicked:False + 具体原因（页面侧"未提交"实证，fail-fast 不吞），
   # 调用方按既有语义落 not_sent / click_refused，绝不投递坐标。

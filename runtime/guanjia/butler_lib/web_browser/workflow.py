@@ -108,7 +108,7 @@ def foreign_frame(binding: Binding, reply_id: str) -> ReplyFrame:
 class SiteAdapterBase:
     """Common adapter state and shared CDP/sampler scaffolding for site adapters."""
 
-    site_id = ""  # each concrete adapter sets its site identity
+    site_id = ""
 
     def __init__(self, session: CdpSession, *, target_url: str, target_id: str,
                  verbose: bool = False):

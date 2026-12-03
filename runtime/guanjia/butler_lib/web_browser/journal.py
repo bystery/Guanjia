@@ -106,8 +106,6 @@ class SendJournal:
         self.data: Dict[str, Any] = data if data is not None else {}
         self._clock = clock
 
-  # -- construction / persistence -------------------------------------
-
     @classmethod
     def create(cls, path: Union[str, Path], *, request_id: str, prompt_sha256: str,
                prompt_length: int, site: str = "", turn_id: str = "", purpose: str = "",
@@ -156,8 +154,6 @@ class SendJournal:
 
     def to_dict(self) -> Dict[str, Any]:
         return json.loads(json.dumps(self.data, ensure_ascii=False))  # deep copy, JSON-safe
-
-  # -- state machine ---------------------------------------------------
 
     @property
     def state(self) -> str:

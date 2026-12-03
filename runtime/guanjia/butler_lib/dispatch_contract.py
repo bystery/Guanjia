@@ -143,8 +143,8 @@ def settlement_state(receipt) -> str | None:
     """已定态唯一判定（在飞/GC/reap 共用）：无法定态 → None。
 
     failed 与真正未发送的 not_sent 都是终态证据（"not_sent 但已接单"由
-    dispatch_state 折叠成 unknown，不在此定态）；新消费方必须用本函数而非
-    TERMINAL_DISPATCH_STATES——后者保持派工原始词表不变。
+    dispatch_state 折叠成 unknown，不在此定态）；状态判稳统一调用本函数，
+    TERMINAL_DISPATCH_STATES 仅保留派工原始终态词表。
     """
     if not isinstance(receipt, dict):
         return None

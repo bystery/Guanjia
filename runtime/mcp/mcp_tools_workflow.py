@@ -275,7 +275,7 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
     cwd = Path(cwd_raw)
     if not cwd.is_dir():
         return {"accepted": False, "error": "E_CWD_MISSING",
-                "detail": "cwd 不是存在的目录（与派工口径同一错误码，见 SKILL 自检清单）",
+                "detail": "工作目录不存在，请提供真实存在的项目目录",
                 "isError": True}
     items = workflow_index.read(cwd)
     if items is None:

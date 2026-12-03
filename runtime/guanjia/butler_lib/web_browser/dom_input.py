@@ -130,8 +130,7 @@ def _trim_truncation(text: str):
 
 
 def _middle_truncation_splits(text: str):
-    """站点对长文件名可能做**中间省略**（实测 Gemini：
-    `Guanjia_0....view_brief`），不是只截尾部。
+    """站点对长文件名可能做**中间省略**（如 `prefix....suffix`），而非仅截尾部。
 
     难点：文件名本身可能以点结尾，与省略号连成 4+ 个点，不能只用
     `find("...")`（会把文件名自己的点算进省略号，前后缀错位）。这里对
@@ -232,8 +231,8 @@ def require_accept_allows(accept: str, files, *, strict: bool = True) -> list:
 
     strict=True: any file outside the page's live accept list ->
     E_ATTACHMENT_REJECTED (no extension disguise, no silent reduction).
-    strict=False: accept 只作提示、绝不预拒——活体清单可能滞后/不全（Gemini
-    实测可传 zip），实际投递结果与附件卡才是权威。返回未命中 accept 的文件
+    strict=False: accept 只作提示、绝不预拒（活体清单可能滞后或不全），
+    实际投递结果与附件卡才是权威。返回未命中 accept 的文件
     名供调用方记 warning（strict=True 时命中即抛，返回值无意义）。"""
     if not accept:
         return []

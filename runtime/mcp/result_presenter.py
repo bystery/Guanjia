@@ -97,7 +97,7 @@ def _failure_view(code, native_error) -> tuple[str, str]:
     if code in _FAILURE_ACTIONS:
         return _FAILURE_ACTIONS[code]
     if code in _INTERNAL_CODES:
-        return ("管家内部错误（非用户操作问题）", "重试一次；若仍失败，切换其他已授权执行者重派，并反馈 run 目录日志")
+        return ("执行器内部异常", "重试一次；若仍失败，请查看 run 目录日志并切换其他已授权执行者")
     text = native_error if isinstance(native_error, str) and native_error.strip() else code
     text = str(text or "").strip()
     first = text.splitlines()[0].strip() if text else ""
@@ -138,9 +138,9 @@ def _pending_headline(status: str, backend, obs: dict | None) -> str:
     if status == "running":
         return f"{backend} 正在执行，尚无回执。"
     if status == "cancel_requested":
-        return f"{backend} 已收到停止请求（15 秒宽限内），等待执行者写回取消回执；不会强杀。"
+        return f"{backend} 已收到停止请求（15 秒宽限期内），等待执行者返回取消回执。"
     if status == "cancel_requested_alive":
-        return f"{backend} 的停止请求已过宽限，但执行进程仍存活或无法探活；这是非终态，插件不会伪造取消。"
+        return f"{backend} 的停止请求已超出宽限，执行进程仍在运行或状态待确认。"
     return _headline(status, {"backend": backend}, None, obs)
 
 
@@ -188,7 +188,7 @@ def result_for_run(
         elif status == "cancel_requested":
             pending_action = "停止请求已收到；继续查询同一 runId 等执行者回执，不要重派。"
         elif status == "cancel_requested_alive":
-            pending_action = "停止请求已过宽限，但执行进程仍存活或无法探活；插件不会强杀或伪造终态，继续查询同一 runId 并核对进程证据。"
+            pending_action = "停止请求已超出宽限，执行进程仍在运行或状态待确认；请继续查询同一 runId 等待终态。"
         else:
             pending_action = obs.get("guidance") or _PENDING_ACTION
         progress = runs_store.decode(row["progress_json"]) or {}

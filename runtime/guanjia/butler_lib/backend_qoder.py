@@ -28,19 +28,16 @@ Q_RUNTIME = windows_product_path("GUANJIA_Q_RUNTIME", "Qoder", _Q_REL)
 _PERMISSION = "bypass_permissions"
 _PERMISSIONS = (("full", _PERMISSION), ("accept-edits", "accept_edits"))
 _EFFORTS = ("disabled", "low", "medium", "high", "xhigh", "max")
-# 冷启动实测约 19s（getDataPolicy 阶段 httpdns 挂起），12s 硬窗必然超时，把健康
-# 账号误判为 identity_unknown 并触发上层鉴权冷却。身份窗口取 35s（≈1.8 倍冷启动
-# + 握手余量）；CLI 真未登录时仍如实返回失败，仅不再把慢启动误判为未登录。
+# 预留 CLI 冷启动与握手余量，避免慢启动误判为未登录。
 _IDENTITY_TIMEOUT_S = 35
-# 模型目录驱动内部期限：initialize 握手 60s + get_models 缓存/实时各 8s；外层窗口
-# 须覆盖冷启动（≈19s）与驱动自身期限，让失败以驱动精确原因呈现而非外层截断。
+# 覆盖 CLI 冷启动与驱动自身 initialize + get_models 期限，避免外层过早截断。
 _CATALOG_TIMEOUT_S = 80
 _TURN_DRIVER = "qoder_turn.mjs"
 _TURN_CONFIG = "qoder-turn-cfg.json"
 
 
 def _native_profile(product: str, entry: dict) -> Path | None:
-    # 仅网页 OAuth 隔离登录的原生档案目录；桌面快照入口已剥离。
+    # 仅使用网页 OAuth 隔离登录的原生档案目录。
     reference = entry.get("nativeProfile")
     return profile_directory(product, reference) if reference else None
 

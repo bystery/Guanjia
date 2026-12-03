@@ -904,7 +904,6 @@
       }
     }, 1000);
 
-    // 执行者侧栏
     const webCards = $("#web-cards"), cliCards = $("#cli-cards");
     let bBusy = false, selectedBackend = "", probed = new Set(), bPaths = new Map();
     function renderSidebar() {
@@ -1063,7 +1062,6 @@
       finally { button.disabled = false; button.classList.remove("is-opening"); button.removeAttribute("aria-busy"); }
     });
 
-    // 主题切换：localStorage 记忆，按钮位于顶部右侧
     const themeToggle = $("#theme-toggle"), themeLabel = $("#theme-label");
     function paintTheme() {
       const dark = document.documentElement.classList.contains("dark");
