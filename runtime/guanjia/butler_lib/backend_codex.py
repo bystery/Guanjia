@@ -46,7 +46,7 @@ def _executable() -> str:
 
 
 def _effort_allowed(effort: str) -> dict | None:
-    """思考档闸：product_default 与实测支持档位之外拒发。"""
+    """思考档闸：仅放行 product_default 与支持的推理档位。"""
     if effort not in ("product_default", *_EFFORTS):
         return not_sent_refusal("E_EFFORT_UNSUPPORTED")
     return None

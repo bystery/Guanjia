@@ -134,8 +134,8 @@ def ensure(entry: dict, region: str, *, force: bool = False) -> dict:
             refreshed = False
             if _expired(token) or (force and token == current):
                 if not _http_refresh_allowed(entry):
-                  # 外部刷新独占时只同步 authSource：两者都过期就无法产出可用
-                  # token，如实要求重新登录，绝不自作主张联网。
+                    # 外部刷新独占时只同步 authSource：两者都过期就无法产出可用
+                    # token，如实要求重新登录，绝不自作主张联网。
                     if _expired(token):
                         return {"status": "authentication_required", "refreshSupported": False}
                 else:
@@ -162,8 +162,8 @@ def ensure(entry: dict, region: str, *, force: bool = False) -> dict:
                     if isinstance(data.get("refreshToken"), str) and data["refreshToken"]:
                         updated["refreshToken"] = data["refreshToken"]
                     source["auth"] = updated
-      # Save the rotated refresh token first. If config persistence
-      # fails, the next call can recover from this authorized source.
+                    # Save the rotated refresh token first. If config persistence
+                    # fails, the next call can recover from this authorized source.
                     write_json(source_path, source)
                     token = refreshed_token
                     refreshed = True

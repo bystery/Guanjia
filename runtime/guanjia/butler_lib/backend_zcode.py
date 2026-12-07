@@ -125,7 +125,7 @@ def _login_launch(home: Path, *, family: str = "bigmodel") -> tuple[list[str], d
 
 
 def _confirm_login(home: Path, output: str, *, family: str = "bigmodel") -> dict | None:
-  # The official CLI prints the URL first and ends with a machine-readable receipt.
+    # The official CLI prints the URL first and ends with a machine-readable receipt.
     if not _usable_profile(home):
         return None
     decoder = json.JSONDecoder()
@@ -312,8 +312,7 @@ def _quota_receipt(result: dict) -> dict:
                "error_code": QUOTA_EXHAUSTED if exhausted else RATE_LIMITED,
                "quotaKind": "exhausted" if exhausted else "rate_limit",
                "dispatchState": NOT_SENT if result.get("requestAccepted") is False else UNKNOWN}
-  # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable），
-  # 不再用全局正则文本层改写自由文本。
+    # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable）。
     if model_scoped_only(native) or model_scoped_only(data):
         receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
                        modelScopedLimit=True)
@@ -532,11 +531,11 @@ def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfil
             result.update(dispatchState="cancelled", error_code=None,
                           error=result.get("error") or "原生停止已确认（session/stop stopped=true，本轮已结束）。")
         else:
-  # 停止转发未获原生确认（或确认后轮仍未终结）——终态未知，如实报，不猜。
+            # 停止转发未获原生确认（或确认后轮仍未终结）——终态未知，如实报，不猜。
             result.update(dispatchState="unknown", error_code="E_NATIVE_CANCEL_UNVERIFIED",
                           error="停止请求已转发但未获完整原生确认（stopped 证据或轮结束证据缺失），终态未知。")
-  # 三事实分离：原生 turn 已完成是执行事实；项目路径不符只进 config 事实，
-  # 不把已完成轮次打成 unknown（续聊身份仍由 managed_cli/qoder_session fail-closed）。
+    # 三事实分离：原生 turn 已完成是执行事实；项目路径不符只进 config 事实，
+    # 不把已完成轮次打成 unknown（续聊身份仍由 managed_cli/qoder_session fail-closed）。
     return _zcode_receipt(result, profile, provider, permission, fingerprint=fingerprint)
 
 
@@ -691,7 +690,7 @@ def _quota(entry: dict, *, plan_only: bool = False) -> dict:
     if home is None:
         return {"status": "unavailable", "reason": "E_ACCOUNT_AUTH_REQUIRED",
                 "error_code": "E_ACCOUNT_AUTH_REQUIRED"}
-  # 模型目录与单账号额度常在同一刷新窗口内先后发生：plan 观测复用同一次套餐响应。
+    # 模型目录与单账号额度常在同一刷新窗口内先后发生：plan 观测复用同一次套餐响应。
     if plan_only and (cached := _cached_plan(entry)) is not None:
         return cached
     credentials = _credentials_path(entry)

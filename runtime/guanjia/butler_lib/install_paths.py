@@ -175,7 +175,7 @@ def _registered_install_roots(product: str) -> tuple[Path, ...]:
         return ()
     import winreg
 
-    match = re.compile(rf"^{re.escape(product)}(?:\s+v?\d[^ ]*)?$", re.IGNORECASE)
+    match = re.compile(rf"^{re.escape(product)}(?:\s+v?\d[^ ]*)?(?: \(User\))?$", re.IGNORECASE)
     roots = []
     subkey = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
     for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
@@ -203,11 +203,12 @@ def _registered_install_roots(product: str) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(roots))
 
 
-def windows_product_path(key: str, product: str, relative: str, **kwargs) -> InstallPath:
+def windows_product_path(key: str, product: str, relative: str, *, registry_product: str | None = None,
+                         **kwargs) -> InstallPath:
     return InstallPath(
         key,
         relative,
         windows_install_candidates(product, relative),
-        windows_product=(product, relative),
+        windows_product=(registry_product or product, relative),
         **kwargs,
     )

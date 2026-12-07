@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from . import fs_safety, orphan_gc, session_gc
@@ -221,8 +223,8 @@ def prune_native_profiles(data_dir, now=None, min_age_days: float = STALE_DAYS, 
 
 
 def run_housekeeping(data_dir, runs_root, now=None, *, dry_run: bool = False) -> dict:
-    """汇总五类维护；每类独立捕获异常计入 errors，绝不向上抛（调用方是
-    status 尾部路径，维护失败不能影响 GC 主结果）。"""
+    """汇总四类维护；可预期 I/O、数据或 SQLite 异常独立计入 errors，
+    非预期编程错误打印完整堆栈并显式抛出。"""
     data_dir = Path(data_dir)
     runs_root = Path(runs_root)
     report = {"dryRun": bool(dry_run), "errors": 0, "removed": 0}
@@ -239,10 +241,14 @@ def run_housekeeping(data_dir, runs_root, now=None, *, dry_run: bool = False) ->
     for key, run in sections:
         try:
             section = run()
-        except Exception as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            traceback.print_exc(file=sys.stderr)
             print(f"guanjia: housekeeping {key} failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             section = _new_report(dry_run)
             section["errors"] += 1
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            raise
         report[key] = section
         report["errors"] += section["errors"]
         report["removed"] += section["removed"]

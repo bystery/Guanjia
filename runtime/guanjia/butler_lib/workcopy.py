@@ -15,7 +15,7 @@ from . import db, process_identity, runs_store
 from .backend_runtime import redact
 from .fs_safety import is_link_or_junction, rmtree_force
 from .parent_chain import RUN_ID_RE
-from .path_security import scoped_file
+from .path_security import canonical_cwd, canonical_display, same_cwd, scoped_file
 from .runtime_config import data_dir
 from .storage import site_lock
 
@@ -85,7 +85,7 @@ def _remove_worktree(repository: Path, path: Path, *options: str) -> None:
 
 
 def _workcopies() -> Path:
-    return data_dir().resolve() / "workcopies"
+    return Path(canonical_display(data_dir()) or data_dir().resolve()) / "workcopies"
 
 
 def _git_root(cwd: Path) -> Path | None:
@@ -99,7 +99,7 @@ def _git_root(cwd: Path) -> Path | None:
 
 
 def _project_write_lock(root: Path):
-    key = uuid.uuid5(uuid.NAMESPACE_URL, os.path.normcase(str(root))).hex
+    key = uuid.uuid5(uuid.NAMESPACE_URL, canonical_cwd(root) or os.path.normcase(str(root))).hex
     return site_lock(data_dir().resolve() / "locks" / f"project-write-{key}.lock", poll_s=0.01)
 
 
@@ -161,7 +161,7 @@ def _workcopy_id(order: dict) -> str:
 
 def _remove(directory: Path, repository: Path | None = None) -> None:
     task = directory / "task"
-    if directory.parent != _workcopies() or any(
+    if not same_cwd(directory.parent, _workcopies()) or any(
         is_link_or_junction(path) for path in (directory.parent, directory, task, task / ".git")
     ):
         raise ValueError(f"E_WORKCOPY_UNSAFE_REMOVE: {directory}")

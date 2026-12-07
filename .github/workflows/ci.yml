@@ -10,11 +10,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run smoke tests and JS syntax check
+      - name: Install dev dependencies
+        shell: pwsh
+        run: python -m pip install -e ".[dev]"
+      - name: Run tests and JS syntax check
         shell: pwsh
         run: |
-          $tests = Get-ChildItem tests/test_*.py -Exclude test_release_contract.py | ForEach-Object { $_.FullName }
-          python -X utf8 -m unittest $tests -q
+          python -X utf8 -m pytest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $scripts = Get-ChildItem runtime/guanjia/bridges/*.mjs,runtime/guanjia/drivers/*.mjs,runtime/mcp/panel/panel.js
           foreach ($script in $scripts) {

@@ -66,7 +66,6 @@ class _Context:
         self._busy_cache = {}
         self._notes = []
 
-    # -- 引用与进程 ---------------------------------------------------------
     def collect_references(self) -> None:
         self.refs = _scan_references(self.runs_root, self.data_dir)
         self._notes.extend(self.refs.notes)
@@ -111,7 +110,6 @@ class _Context:
         if text not in self.report["notes"]:
             self.report["notes"].append(text)
 
-    # -- 安全判定 -----------------------------------------------------------
     def unsafe_reason(self, path: Path) -> str | None:
         if _is_link(path):
             return "symbolic link/junction"
@@ -132,7 +130,6 @@ class _Context:
                 break
         return None if inside else "outside allowed roots"
 
-    # -- 判定 + 删除 --------------------------------------------------------
     def consider(self, candidate: _Candidate, protected: str | None = None) -> None:
         backend = candidate.backend
         self.count(backend, "examined")
@@ -171,7 +168,6 @@ class _Context:
         self.example(candidate, "removed")
         self.drop_ledger(candidate.path)
 
-    # -- 重试台账 -----------------------------------------------------------
     def load_ledger(self) -> None:
         raw = db.get_kv(RETRY_KEY, {"entries": []}, base_dir=self.data_dir)
         self.ledger = [entry for entry in raw["entries"]
@@ -339,10 +335,6 @@ def _new_report(dry_run: bool) -> dict:
     return {"examined": 0, "removed": 0, "kept": 0, "errors": 0, "retryQueued": 0,
             "examples": [], "backends": {}, "notes": [], "dryRun": bool(dry_run)}
 
-
-# ---------------------------------------------------------------------------
-# 各执行者适配器
-# ---------------------------------------------------------------------------
 
 def _profile_dirs(ctx: _Context, backend_dir: str) -> list:
     root = ctx.data_dir / "native-accounts" / backend_dir
@@ -528,10 +520,6 @@ def _report_managed_sessions(ctx: _Context) -> None:
     if without_pointer:
         ctx.note("managed-sessions: 存在未登记到 SQLite sessions 表的会话 home，将由 runs_gc 孤儿清扫按宽限窗处理")
 
-
-# ---------------------------------------------------------------------------
-# 主入口
-# ---------------------------------------------------------------------------
 
 def collect_session_residue(data_dir, runs_root, *, older_than_days: float = 1.0,
                             dry_run: bool = False, now: float | None = None,

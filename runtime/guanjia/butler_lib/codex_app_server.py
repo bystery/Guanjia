@@ -438,9 +438,9 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                      projectPath=project)
         if state.turn_status == "completed":
             return _receipt(accepted=True, dispatchState=COMPLETED, **_turn_reply(state, True))
-      # turn 中途失败（error 通知 willRetry=false / 非完成终态）：与 SessionError
-      # 分支同口径分类——配额/限流/鉴权拒绝必须产出结构化错误码，否则上游会把
-      # 限流误当额度耗尽或普通业务失败，记账与重试处置均失真。
+        # turn 中途失败（error 通知 willRetry=false / 非完成终态）：与 SessionError
+        # 分支同口径分类——配额/限流/鉴权拒绝必须产出结构化错误码，否则上游会把
+        # 限流误当额度耗尽或普通业务失败，记账与重试处置均失真。
         kind = classify_error(state.turn_error)
         if kind == "auth":
             quota_fields = {"error_code": "E_ACCOUNT_AUTH_REQUIRED"}
@@ -660,8 +660,8 @@ def probe_static(exe, home) -> dict:
         if "account" not in account or (account["account"] is not None and not isinstance(account["account"], dict)):
             raise SessionError("invalid account/read result", payload=account)
         inner = account["account"]
-        # workspaceRouting 真实结构在 result 顶层（未登录实测 account=null 时同级返回
-        # workspaceRouting）；account 对象内若也携带则以对象值为准。
+        # workspaceRouting 通常位于 result 顶层（如 account=null 时同级返回）；
+        # 顶层缺失或非字符串时再从 account 对象读取。
         routing = account.get("workspaceRouting")
         if not isinstance(routing, str) and inner is not None:
             routing = inner.get("workspaceRouting")

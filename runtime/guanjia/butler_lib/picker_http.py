@@ -129,7 +129,6 @@ class LocalPicker:
         self._server = _PanelServer(("127.0.0.1", panel_port(port)), Handler)
         host = f"127.0.0.1:{self._server.server_port}"
         origin = f"http://{host}"
-        # 固定入口：对外广告的地址不再携带 #key 片段（密钥由 GET / 注入页面）。
         self.url = f"{origin}/"
         self._thread = Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()

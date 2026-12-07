@@ -90,7 +90,7 @@ export class QoderSDKCore {
     return this._alive && this._child && !this._child.killed;
   }
 
-  // ── Product seams (defaults = plain CLI executable; Qoder CN overrides) ──
+  // Product seams (defaults = plain CLI executable; Qoder CN overrides)
 
   _workerError(message, code = 'E_BACKEND_TRANSIENT') {
     const tail = this.stderrTail.trim();
@@ -300,11 +300,16 @@ export class QoderSDKCore {
       this._logNative('cli->host', line.replace(/\r$/, ''));
       const trimmed = line.trim();
       if (!trimmed) continue;
+      let msg;
       try {
-        const msg = JSON.parse(trimmed);
-        this._handleMessage(msg);
-      } catch {
+        msg = JSON.parse(trimmed);
+      } catch (err) {
+        if (process.env.QODER_DEBUG) {
+          console.error(`[qoder-stdout] non-JSON line (${err?.message || err}): ${redactSecrets(trimmed.slice(0, 240))}`);
+        }
+        continue;
       }
+      this._handleMessage(msg);
     }
   }
 

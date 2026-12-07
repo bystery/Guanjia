@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import db, dispatch_contract, runs_store
 from .backend_runtime import same_path
+from .path_security import same_cwd
 
 _ID = re.compile(r"w-butler-[a-f0-9]{32}")
 
@@ -47,8 +48,8 @@ def resumable_turn(root: Path, previous: dict, *, conn=None) -> tuple[dict, str]
         if row is None or row["finished_at"] is None:
             break
         stored = runs_store.order_of(row)
-        keys = ("requestId", "turnId", "managedSessionId", "round", "cwd", "ownerSessionId")
-        if any(stored.get(key) != order.get(key) for key in keys):
+        keys = ("requestId", "turnId", "managedSessionId", "round", "ownerSessionId")
+        if any(stored.get(key) != order.get(key) for key in keys) or not same_cwd(stored.get("cwd"), order.get("cwd")):
             break
         receipt = runs_store.decode(row["receipt_json"]) or {}
         state = receipt.get("dispatchState")
@@ -61,7 +62,9 @@ def resumable_turn(root: Path, previous: dict, *, conn=None) -> tuple[dict, str]
         if not (state == "not_sent" or cancelled_before_send) or not order.get("nativeSessionId"):
             break
         prior = runs_store.get(order.get("managedPreviousRunId"), conn=conn)
-        if prior is None or any(prior[key] != row[key] for key in ("session_key", "cwd", "owner_session_id")):
+        if (prior is None
+                or any(prior[key] != row[key] for key in ("session_key", "owner_session_id"))
+                or not same_cwd(prior["cwd"], row["cwd"])):
             break
         if prior["native_session_id"] not in (None, order["nativeSessionId"]):
             break
@@ -121,20 +124,29 @@ def acknowledge_run(run_id: str) -> None:
         )
 
 
+_PENDING_SELECT = """
+    SELECT r.*, e.event_id, e.kind, e.payload_json
+    FROM runs AS r
+    JOIN run_events AS e ON e.event_id = (
+        SELECT event_id FROM run_events WHERE run_id=r.run_id AND kind LIKE 'turn_%'
+        ORDER BY event_id DESC LIMIT 1
+    )
+"""
+
+
 def pending_for_project(conn, root: Path, cwd: Path, owner: str) -> list:
     """Fetch unacknowledged managed results for the first-prompt hook."""
-    rows = conn.execute(
-        """SELECT r.*, e.event_id, e.kind, e.payload_json
-           FROM runs AS r
-           JOIN run_events AS e ON e.event_id = (
-               SELECT event_id FROM run_events WHERE run_id=r.run_id AND kind LIKE 'turn_%'
-               ORDER BY event_id DESC LIMIT 1
-           )
-           WHERE r.run_root=? AND r.cwd=? AND r.session_key IS NOT NULL
-             AND r.owner_session_id=? AND e.acked_at IS NULL
-           ORDER BY r.created_at DESC LIMIT 20""",
-        (str(root), str(cwd), owner),
-    ).fetchall()
+    rows = runs_store.query_by_paths(
+        conn,
+        _PENDING_SELECT,
+        [("r.run_root", "run_root", root), ("r.cwd", "cwd", cwd)],
+        where=("r.session_key IS NOT NULL", "r.owner_session_id=?", "e.acked_at IS NULL"),
+        params=(owner,),
+        order_by="r.created_at DESC",
+        limit=20,
+        row_key="run_id",
+        sort_key=lambda row: row["created_at"],
+    )
     return [{
         "runId": row["run_id"],
         "eventId": runs_store.decode(row["payload_json"]).get("eventId"),

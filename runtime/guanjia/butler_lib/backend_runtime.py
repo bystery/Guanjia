@@ -204,8 +204,6 @@ class Backend:
     managed_run: Run | None = None
     managed_account_selection: bool = False
     managed_efforts: tuple[str, ...] = ()
-  # 运行中纠偏：原生通道存在才为 True（如 stream-json 双向 stdin 可
-  # 中途注入 user 消息）。缺省 False=如实上报不支持，绝不以 stop→resume 冒充。
     quota: Callable[[dict], dict] | None = None
     browser_login: BrowserLogin | None = None
     native_accounts_only: bool = False
@@ -552,8 +550,8 @@ LOCAL_WAIT_UNCONFIRMED = "E_LOCAL_WAIT_UNCONFIRMED"
 LOCAL_WAIT_MESSAGE = "本次本地观察未确认，远端可能仍在执行，继续查询同一 runId"
 
 def timeout_receipt(started: float, timeout_s: int | None) -> dict:
-  # 局部等待预算耗尽只说明本次观察未确认，不是远端失败/停止的证据；
-  # 终态保持 unknown，产物仍由 accept_order 独立核验。
+    # 局部等待预算耗尽只说明本次观察未确认，不是远端失败/停止的证据；
+    # 终态保持 unknown，产物仍由 accept_order 独立核验。
     return {"accepted": False,
             "error_code": LOCAL_WAIT_UNCONFIRMED,
             "dispatchState": "unknown",
@@ -647,8 +645,8 @@ def driver_result_receipt(result: dict | None, *, stdout: str, stderr: str, exit
     result["exit_code"] = exit_code
     result["stderr_tail"] = redact(stderr)[-600:] or None
     result.update(logs)
-  # 退出码与结构化回执交叉校验：驱动声称 accepted 却非零退出
-  # （打印结果后崩溃等）→ 终态降级 unknown，不伪造 completed。
+    # 退出码与结构化回执交叉校验：驱动声称 accepted 却非零退出
+    # （打印结果后崩溃等）→ 终态降级 unknown，不伪造 completed。
     if result.get("accepted") is True and exit_code != 0:
         result["accepted"] = False
         result["dispatchState"] = "unknown"

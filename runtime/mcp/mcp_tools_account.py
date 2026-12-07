@@ -130,15 +130,16 @@ def _edit_account(args: dict) -> dict:
     account = args.get("account")
     if not backend or not isinstance(account, str) or not account:
         raise ValueError("请选择有效账号")
+    adapter = get_backend(backend)
     if args.get("operation") == "remove":
-        accounts.remove_account(backend, get_backend(backend).default_pool(), account)
+        accounts.remove_account(backend, adapter.default_pool(), account)
         return {"saved": True, "removed": True}
     changes = {key: _account_text(args, key, limit) for key, limit in (("nickname", 80), ("note", 240)) if key in args}
     if "enabled" in args:
         if type(args["enabled"]) is not bool:
             raise ValueError("账号状态只能是启用或停用")
         changes["enabled"] = args["enabled"]
-    accounts.save_account(backend, get_backend(backend).default_pool(), account, changes)
+    accounts.save_account(backend, adapter.default_pool(), account, changes)
     return {"saved": True}
 
 

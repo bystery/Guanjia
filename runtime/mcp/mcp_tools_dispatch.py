@@ -23,7 +23,7 @@ from butler_lib import (
 from butler_lib.backend_browser import SITE_ADAPTERS
 from butler_lib.backends import backend_name, get_backend
 from butler_lib.fs_safety import rmtree_force
-from butler_lib.path_security import anchor_path, realpath as _realpath, within as _within
+from butler_lib.path_security import anchor_path, canonical_display, same_cwd, within as _within
 from butler_lib.runner_common import cancelled_chain, prepare_run_input, refused_chain
 from butler_lib.tool_errors import ToolError as _ToolError
 from .mcp_context import McpContext, check_session_access, require, require_cwd, require_run_scope, resolve_run_id, wait_budget, watch_command
@@ -33,9 +33,9 @@ DISPATCH_INPUT_SCHEMA = {
     "properties": {
         "goal": {"type": "string", "description": "任务目标"},
         "cwd": {"type": "string", "description": "工作目录"},
-        "readOnly": {"type": "boolean", "default": False, "description": "只读任务在原 cwd 执行。默认写任务在临时副本执行，验收通过且无冲突后自动合回"},
+        "readOnly": {"type": "boolean", "default": False, "description": "只读任务在原 cwd 执行；默认在隔离副本执行后自动合回"},
         "attachments": {"type": "array", "items": {"type": "string"}, "description": "已授权材料绝对路径"},
-        "backend": {"type": "string", "description": "可选：指定执行者（如 deepseek_web/gemini_web/codex/qoder_cn）；留空由统一队列自动分配"},
+        "backend": {"type": "string", "description": "指定执行者；留空由队列自动分配"},
         "access": {"type": "string", "enum": ["full", "accept-edits"], "description": "执行权限档"},
         "continueFrom": {"type": "string", "description": "续接的上一轮 runId"},
         "expectedArtifacts": {"type": "array", "items": {"type": "object"}, "description": "文件交付要求"},
@@ -51,13 +51,10 @@ DISPATCH_INPUT_SCHEMA = {
 _MULTI_STAGE_KEYS = ("stages", "tasks", "plan")
 _WEB_DIRECT_BACKENDS = dispatch_queue.DIRECT_WEB_BACKENDS
 _CONTINUE_CODES = ("E_MANAGED_RUN_NOT_RESUMABLE", "E_MANAGED_RUN_NOT_FOUND")
-_CONTINUE_UNAVAILABLE_DETAIL = (
-    "该轮没有已确认终态回执（或身份不一致），不能续聊。请先调用 guanjia_result 核对现状，"
-    "必要时发起新的派工任务。"
-)
-_CONTINUE_IDENTITY_DETAIL = "原生会话续聊校验未通过：须从该会话最新一轮已确认回执续接，且身份核对一致"
+_CONTINUE_UNAVAILABLE_DETAIL = "该轮未确认终态或身份不匹配，无法续聊；请先用 guanjia_result 核对或新开派工。"
+_CONTINUE_IDENTITY_DETAIL = "原生会话续聊身份校验未通过，须从最新已确认回执续接"
 
-_CANCEL_GRACE_NOTE = "停止请求已写入 SQLite，当前仅确认收到请求。执行者回执和进程证据决定终态。"
+_CANCEL_GRACE_NOTE = "停止请求已记录，终态由执行者回执与进程状态决定。"
 _STOP_WAIT_MAX_SECONDS = 25
 _STOP_POLL_SECONDS = 0.1
 
@@ -75,16 +72,15 @@ def _scope_mismatch_detail(args: dict, previous: dict) -> str:
     explicit_backend = args.get("backend").strip() if isinstance(args.get("backend"), str) and args.get("backend").strip() else None
     rows = []
     for name, expected, provided, same in (
-        ("cwd", previous.get("cwd"), args.get("cwd"), "cwd" in args and _realpath(args.get("cwd")) == previous.get("cwd")),
+        ("cwd", previous.get("cwd"), args.get("cwd"), "cwd" in args and same_cwd(args.get("cwd"), previous.get("cwd"))),
         ("backend", previous.get("backend"), explicit_backend, explicit_backend is not None and backend_name(explicit_backend) == previous.get("backend")),
     ):
         if provided is None:
             continue
         rows.append(f"{name}：请求值 {_display_scope_value(provided)} vs 上轮值 {_display_scope_value(expected)}（{'一致' if same else '不一致'}）")
     return (
-        f"续聊参数与上一轮不一致。字段对照：{'；'.join(rows) or '（无）'}。"
-        f"修正建议：省略 backend（队列自动沿用上一轮执行者与账号）；"
-        f"cwd 传回 {_display_scope_value(previous.get('cwd'))}。"
+        f"续聊参数与上一轮不一致（{'；'.join(rows) or '无'}）；"
+        f"省略 backend 可沿用上轮执行者，cwd 须为 {_display_scope_value(previous.get('cwd'))}。"
     )
 
 
@@ -117,7 +113,7 @@ def _inherit_continue_from(ctx: McpContext, args: dict) -> tuple[dict, dict | No
     explicit_backend = args.get("backend").strip() if isinstance(args.get("backend"), str) and args.get("backend").strip() else None
     explicit_cwd = args.get("cwd")
     if (
-        (explicit_cwd is not None and _realpath(explicit_cwd) != previous["cwd"])
+        (explicit_cwd is not None and not same_cwd(explicit_cwd, previous["cwd"]))
         or (explicit_backend is not None and backend_name(explicit_backend) != previous["backend"])
     ):
         raise _continue_error("E_MANAGED_SCOPE_MISMATCH", args=args, previous=previous)
@@ -158,6 +154,7 @@ def _queue_admit_rejection(verdict: dict) -> dict:
         "accepted": False,
         "error": verdict.get("error_code") or "E_QUEUE_ADMIT_REJECTED",
         "detail": verdict.get("error") or "统一队列拒绝受理",
+        **({"diagnostics": verdict["diagnostics"]} if verdict.get("diagnostics") else {}),
         "isError": True,
     }
 
@@ -168,7 +165,7 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             return {
                 "accepted": False,
                 "error": "E_MULTI_STAGE_USE_WORKFLOW",
-                "detail": f"检测到多阶段/多执行者结构（{key}）。guanjia_dispatch 只执行单个任务；请改用 guanjia_workflow。",
+                "detail": f"检测到多阶段结构（{key}）；单任务派工请勿传入，多阶段请改用 guanjia_workflow。",
                 "isError": True,
             }
     if args.get("account") is not None:
@@ -217,18 +214,18 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
         return {
             "accepted": False,
             "error": "E_CWD_OUTSIDE_ALLOWED_ROOTS",
-            "detail": f"cwd 不在任何允许根内: {cwd_raw}（resolved={_realpath(cwd_raw)!r}；允许根 source={source} resolved={[ _realpath(r) for r in roots]!r}）",
+            "detail": f"cwd 不在允许根内: {cwd_raw}（source={source}）",
             "isError": True,
         }
     allowed_paths = args.get("allowedPaths") or []
     for p in allowed_paths:
         q = anchor_path(p, cwd_raw)
         if roots and not _within(q, roots):
-            return {"accepted": False, "error": "E_ALLOWED_PATH_OUTSIDE_ROOTS", "detail": f"allowedPaths 项不在任何允许根内: {p}", "isError": True}
+            return {"accepted": False, "error": "E_ALLOWED_PATH_OUTSIDE_ROOTS", "detail": f"allowedPaths 项不在允许根内: {p}", "isError": True}
 
-    resolved_cwd = _realpath(cwd_raw)
+    resolved_cwd = canonical_display(cwd_raw)
     if resolved_cwd is None:
-        return {"accepted": False, "error": "E_BAD_CWD", "detail": f"工作目录无法解析（路径无效或断链）: {cwd_raw}", "isError": True}
+        return {"accepted": False, "error": "E_BAD_CWD", "detail": f"工作目录无法解析: {cwd_raw}", "isError": True}
     cwd = Path(resolved_cwd).resolve()
     if pinned_cli_backend:
         check_session_access(pinned_cli_backend)
@@ -246,14 +243,11 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             raise _ToolError(str(exc), "parentRunId 归属校验未通过（父订单须存在且与当前 cwd/owner 一致）") from exc
     if managed:
         order["managedSession"] = True
-        if web_direct:
-            policy = executor_policy.read(backend)
-            order.setdefault("access", executor_policy.execution_access(policy))
     if not cwd.is_dir():
         return {
             "accepted": False,
             "error": "E_CWD_MISSING",
-            "detail": "工作目录不存在：请提供真实存在的项目目录（管家不会自动创建目录）",
+            "detail": "工作目录不存在，请提供真实存在的项目目录",
             "cwd": str(cwd),
             "isError": True,
         }
@@ -407,10 +401,11 @@ def _tool_stop(ctx: McpContext, args: dict) -> dict:
             cap = getattr(site, "upload_capability", None)
             if not isinstance(cap, dict) or not cap.get("cancellable"):
                 return {"runId": run_id, "stoppable": False, "reason": "cancel_unsupported",
-                        "advice": "该站点暂不支持取消，任务继续至自然终态并按实际结果落账。"}
-        elif not order.get("managedSession"):
-            return {"runId": run_id, "stoppable": False, "reason": "execution_cancel_unavailable",
-                    "advice": "该任务未启用托管会话，无法发送中断信号；请通过 guanjia_result 查询终态。"}
+                        "advice": "该站点暂不支持取消，将等待其运行至终态。"}
+        else:
+            if not order.get("managedSession"):
+                return {"runId": run_id, "stoppable": False, "reason": "execution_cancel_unavailable",
+                        "advice": "未启用托管会话，无法发送中断信号，请用 guanjia_result 查询终态。"}
         stamp = runs_store.request_cancel(conn, run_id)
     if stamp is None:
         return _stop_terminal_response(runs_store.get(run_id))

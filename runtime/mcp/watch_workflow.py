@@ -98,9 +98,25 @@ def _watch_summary(watch: WorkflowWatch, ident: dict) -> int:
     while True:
         summary = watch.summary()
         if summary is not None:
-            payload = {"type": "guanjia.workflow.completed", **ident,
-                       "summaryPath": str(watch.summary_path)}
-            for key in ("status", "ok", "failed", "cancelled", "error"):
+            event_type = (
+                "guanjia.workflow.in_flight"
+                if summary.get("status") == "in_flight"
+                else "guanjia.workflow.completed"
+            )
+            payload = {"type": event_type, **ident, "summaryPath": str(watch.summary_path)}
+            for key in (
+                "status",
+                "verified",
+                "failed",
+                "blocked",
+                "cancelled",
+                "not_started",
+                "in_flight",
+                "needs_review",
+                "needs_escalation",
+                "incomplete",
+                "error",
+            ):
                 if key in summary:
                     payload[key] = summary[key]
             print(json.dumps(payload, ensure_ascii=False), flush=True)

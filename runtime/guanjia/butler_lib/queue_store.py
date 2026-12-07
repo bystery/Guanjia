@@ -87,8 +87,6 @@ def scaffold_row(config: dict, backend) -> dict:
     return {"maxAccountInFlight": in_flight}
 
 
-
-
 def read_config(conn) -> dict:
     return db.read_kv(conn, "queue.config", {"maxConcurrency": DEFAULT_MAX_CONCURRENCY, "scaffolds": {}})
 

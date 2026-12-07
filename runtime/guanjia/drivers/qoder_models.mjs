@@ -20,7 +20,7 @@ function requestModels(adapter) {
   });
 }
 
-export function modelRows(models) {
+function modelRows(models) {
   if (!Array.isArray(models)) return [];
   return models.flatMap(model => {
     const key = model?.modelId || model?.value;

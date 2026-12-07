@@ -37,7 +37,7 @@ def copy_text(text: str) -> bool:
     kernel.GlobalFree.restype = wintypes.HGLOBAL
 
     value = text.encode("utf-16-le") + b"\0\0"
-  # EmptyClipboard requires a window owner before SetClipboardData can succeed.
+    # EmptyClipboard requires a window owner before SetClipboardData can succeed.
     owner = user.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
     if not owner:
         return False

@@ -4,16 +4,36 @@ import { join } from 'node:path';
 
 export function nativeAuth(directory, runtime, wasmPath) {
   // Use the installed CLI's credential codec. The credential stays in this process.
+  const codecSource = wasmPath || runtime;
+  if (!codecSource) {
+    throw Object.assign(new Error('Missing Qoder CLI runtime or WASM path for credential codec'), {
+      code: 'E_BACKEND_UNAVAILABLE',
+    });
+  }
   const candidates = wasmPath
     ? [readFileSync(wasmPath)]
     : Array.from(readFileSync(runtime, 'utf8').matchAll(/"(AGFzbQ[A-Za-z0-9+/=]{10000,})"/g),
         match => Buffer.from(match[1], 'base64'));
+  const seenExports = [];
   for (const candidate of candidates) {
     const module = new WebAssembly.Module(candidate);
-    if (!WebAssembly.Module.exports(module).some(({name}) => name === 'credential_storage_decrypt')) continue;
+    const exportNames = new Set(WebAssembly.Module.exports(module).map(({name}) => name));
+    if (!exportNames.has('credential_storage_decrypt')) {
+      seenExports.push(...exportNames);
+      continue;
+    }
+    const required = ['credential_storage_decrypt', '__wbindgen_export2', '__wbindgen_add_to_stack_pointer', 'memory'];
+    const missing = required.filter(name => !exportNames.has(name));
+    if (missing.length) {
+      throw Object.assign(new Error(
+        `Qoder WASM credential codec ABI drift in ${codecSource}: missing exports [${missing.join(', ')}]`
+      ), { code: 'E_BACKEND_UNAVAILABLE' });
+    }
     const imports = {};
     for (const {module: namespace, name} of WebAssembly.Module.imports(module)) {
-      (imports[namespace] ??= {})[name] = () => { throw new Error('Unsupported credential codec'); };
+      (imports[namespace] ??= {})[name] = () => {
+        throw new Error(`Unsupported Qoder credential codec import ${namespace}.${name} in ${codecSource}`);
+      };
     }
     const wasm = new WebAssembly.Instance(module, imports).exports;
     const alloc = value => {
@@ -37,7 +57,11 @@ export function nativeAuth(directory, runtime, wasmPath) {
       wasm.__wbindgen_add_to_stack_pointer(16);
     }
   }
-  throw Object.assign(new Error('Installed Qoder CLI does not expose a compatible credential codec'), {
+  throw Object.assign(new Error(
+    `Installed Qoder CLI does not expose a compatible credential codec `
+    + `(source=${codecSource}, candidates=${candidates.length}, `
+    + `seenExports=${seenExports.slice(0, 8).join(',') || 'none'})`
+  ), {
     code: 'E_BACKEND_UNAVAILABLE',
   });
 }
@@ -48,7 +72,11 @@ export function authorizeProfile({ nativeConfigDir, cliRuntime, wasmPath, identi
     auth = nativeAuth(nativeConfigDir, cliRuntime, wasmPath);
   } catch (cause) {
     if (cause?.code === 'E_BACKEND_UNAVAILABLE') throw cause;
-    throw Object.assign(new Error('Cannot read the isolated Qoder OAuth profile', { cause }), {
+    throw Object.assign(new Error(
+      `Cannot read the isolated Qoder OAuth profile (${nativeConfigDir}) via ${wasmPath || cliRuntime || 'none'}: `
+      + `${cause?.message || cause}`,
+      { cause },
+    ), {
       code: 'E_QODER_CREDENTIAL_CODEC',
     });
   }

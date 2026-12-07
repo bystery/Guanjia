@@ -19,8 +19,8 @@ from .storage import file_lock, write_json
 from .backend_runtime import NoRedirect as _NoRedirect
 
 def _endpoint() -> Path:
-  # Versioned endpoint filename: a plugin upgrade starts a fresh broker rather
-  # than reusing an old process still holding outdated CLI adapters.
+    # Versioned endpoint filename: a plugin upgrade starts a fresh broker rather
+    # than reusing an old process still holding outdated CLI adapters.
     return data_dir() / "login-broker-v6.json"
 
 class LoginBroker:

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import db, runs_store
 from .fs_safety import is_link_or_junction
+from .path_security import canonical_cwd, same_cwd
 from .runs_schema import WORKFLOW_DDL
 from .storage import STATE_FILENAME
 
@@ -17,7 +18,7 @@ CANCELLED_BEFORE_START = "E_CANCELLED_BEFORE_SEND"
 
 
 def _project(cwd: Path) -> str:
-    return os.path.normcase(str(Path(cwd).resolve()))
+    return canonical_cwd(cwd) or os.path.normcase(str(Path(cwd).resolve()))
 
 
 def _key(cwd: Path) -> str:
@@ -26,7 +27,7 @@ def _key(cwd: Path) -> str:
 
 def state_path(cwd: Path, directory: Path) -> Path | None:
     path = directory / STATE_FILENAME
-    if directory.resolve().parent != cwd.resolve() or any(
+    if not same_cwd(directory.parent, cwd) or any(
         is_link_or_junction(target) for target in (directory, path)
     ):
         return None
@@ -140,11 +141,13 @@ def find(cwd: Path, workflow_id: str) -> dict | None:
         return None
     directory = Path(cwd).resolve() / workflow_id
     with db.connect() as conn:
-        rows = conn.execute(
-            "SELECT DISTINCT state_dir FROM workflow_task_locations WHERE cwd=?",
-            (_project(cwd),),
-        ).fetchall()
-    if any(Path(row["state_dir"]).resolve() == directory for row in rows):
+        rows = runs_store.query_by_paths(
+            conn,
+            "SELECT DISTINCT cwd, state_dir FROM workflow_task_locations",
+            [("cwd", "cwd", cwd)],
+            predicate=lambda row: same_cwd(row["state_dir"], directory),
+        )
+    if rows:
         return {"workflowId": workflow_id, "stateDir": str(directory)}
     return None
 
@@ -160,25 +163,33 @@ def projects() -> list[Path]:
 def prune(cwd: Path, filter_items, *, dry_run: bool) -> tuple[list, list] | None:
     project = _project(cwd)
     key = _PREFIX + project
+    clause = runs_store.path_clause("cwd")
     with db.connect(write=not dry_run) as conn:
         recent = db.read_kv(conn, key)
         if recent is None:
             return None
-        recent_paths = {item.get("stateDir") for item in recent if isinstance(item, dict)}
+        recent_paths = {canonical_cwd(item.get("stateDir")) for item in recent if isinstance(item, dict)}
+        db_rows = conn.execute(
+            f"SELECT DISTINCT state_dir FROM workflow_task_locations WHERE {clause}", (project,)
+        ).fetchall()
         overflow = [
             {"stateDir": row["state_dir"], "workflowId": Path(row["state_dir"]).name}
-            for row in conn.execute(
-                "SELECT DISTINCT state_dir FROM workflow_task_locations WHERE cwd=?", (project,)
-            )
-            if row["state_dir"] not in recent_paths
+            for row in db_rows
+            if canonical_cwd(row["state_dir"]) not in recent_paths
         ]
         keep, dropped = filter_items([*recent, *overflow])
         if not dry_run and dropped:
-            dropped_paths = {entry.get("stateDir") for entry, _ in dropped}
+            dropped_raw = {entry.get("stateDir") for entry, _ in dropped if entry.get("stateDir")}
+            dropped_canon = {canonical_cwd(path) for path in dropped_raw}
             db.write_kv(conn, key, [item for item in recent
-                                    if not isinstance(item, dict) or item.get("stateDir") not in dropped_paths])
+                                    if not isinstance(item, dict)
+                                    or canonical_cwd(item.get("stateDir")) not in dropped_canon])
+            to_delete = [
+                row["state_dir"] for row in db_rows
+                if row["state_dir"] in dropped_raw or canonical_cwd(row["state_dir"]) in dropped_canon
+            ]
             conn.executemany(
-                "DELETE FROM workflow_task_locations WHERE cwd=? AND state_dir=?",
-                [(project, path) for path in dropped_paths],
+                f"DELETE FROM workflow_task_locations WHERE {clause} AND state_dir=?",
+                [(project, path) for path in to_delete],
             )
         return keep, dropped

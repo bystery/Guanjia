@@ -51,7 +51,7 @@ def plain(node):
 def _class_tokens(node):
     return set((node.attrs.get("class", "") or "").split())
 
-# --- recursive thinking/step noise stripping ---
+# Recursive thinking/step noise stripping
 # Site-specific patterns are parameters (shared mechanism, not erased site
 # differences); defaults cover common reasoning and step controls.
 DEFAULT_THINKING_CLASS_HINTS = ("think", "reasoning", "ds-think-content", "deep-search-agent__think")
@@ -86,8 +86,8 @@ def _strip_noise(root, *, thinking_class_hints, step_class_hints,
                 return "step:class:" + hint
         return None
 
-  # Element pass: repeat until a pass removes nothing (reveals nested/interleaved
-  # controls — the innermost thinking control is removed recursively to none).
+    # Element pass: repeat until a pass removes nothing (reveals nested/interleaved
+    # controls — the innermost thinking control is removed recursively to none).
     while True:
         removed = False
         for parent in [root, *descendants(root)]:
@@ -103,7 +103,7 @@ def _strip_noise(root, *, thinking_class_hints, step_class_hints,
         if not removed:
             break
 
-  # Text pass: clean stray marker text nodes not wrapped in a removable element.
+    # Text pass: clean stray marker text nodes not wrapped in a removable element.
     for parent in [root, *descendants(root)]:
         keep = []
         for child in parent.children:
@@ -194,9 +194,9 @@ def _render_tree(root, ui_classes):
                 if math_nodes:
                     value = mathml(math_nodes[0]).strip()
                 else:
-  # KaTeX sometimes renders table-cell math without <math>/<annotation>:
-  # the source lives on the outer span's data-math attribute instead.
-  # Walk up via the node's own attrs first, then any descendant math-inline span.
+                    # KaTeX sometimes renders table-cell math without <math>/<annotation>:
+                    # the source lives on the outer span's data-math attribute instead.
+                    # Walk up via the node's own attrs first, then any descendant math-inline span.
                     value = node.attrs.get("data-math", "")
                     if not value:
                         for n in nodes:

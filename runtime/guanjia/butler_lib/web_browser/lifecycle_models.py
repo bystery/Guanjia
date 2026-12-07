@@ -1,11 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Data models, status constants, and adapter protocol for browser lifecycle."""
+"""Data models and status constants for browser lifecycle."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Protocol
-
-from .reply_contract import Binding
+from typing import Any, Callable, Dict, List
 
 STATUS_FINISHED = "finished"
 STATUS_OBSERVATION_UNKNOWN = "observation_unknown"
@@ -16,18 +14,6 @@ STATUS_INTERRUPTED = "interrupted"
 
 class AttachmentUnsupportedError(RuntimeError):
     error_code = "E_ATTACHMENT_UNSUPPORTED"
-
-
-class LifecycleAdapter(Protocol):
-    site_id: str
-    target_url: str
-    target_id: str
-
-    def chat_id_from_url(self, url: str) -> Optional[str]: ...
-    async def wait_ready(self) -> None: ...
-    async def pre_send_baseline(self) -> dict: ...
-    async def send_and_confirm(self, prompt: str, *, request_id: str, baseline: dict) -> Binding: ...
-    def make_sampler(self, binding: Binding, *, prompt: str) -> Callable: ...
 
 
 @dataclass

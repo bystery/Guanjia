@@ -11,7 +11,7 @@ function userDigest(identity) {
   return typeof user === 'string' && user ? createHash('sha256').update(user).digest('hex') : null;
 }
 
-export function matchesUserIdentity(identity, digest) {
+function matchesUserIdentity(identity, digest) {
   const actual = userDigest(identity);
   return actual !== null && actual === digest;
 }
@@ -65,7 +65,7 @@ function iso(value) {
   return stamp == null ? null : new Date(stamp).toISOString();
 }
 
-export function planBalance(payload, serverDate) {
+function planBalance(payload, serverDate) {
   const data = payload?.data;
   const server = epoch(data?.server_time) ?? Date.parse(serverDate);
   if (Number(payload?.code) !== 0 || !Array.isArray(data?.plans) ||

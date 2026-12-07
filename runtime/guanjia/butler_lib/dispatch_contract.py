@@ -31,9 +31,9 @@ class ExecutionProfile(TypedDict):
     modelOffer: NotRequired[dict]
     managedSession: NotRequired[bool]
     nativeSessionId: NotRequired[str | None]
-  # Web (reply_only) conversation continuation: order-carried conversationId
-  # maps to nativeSessionId (the recorded conversation URL); targetId is the
-  # recorded browser tab. NOT a managed CLI session (managedSession stays off).
+    # Web (reply_only) conversation continuation: order-carried conversationId
+    # maps to nativeSessionId (the recorded conversation URL); targetId is the
+    # recorded browser tab. NOT a managed CLI session (managedSession stays off).
     targetId: NotRequired[str | None]
     managedSessionId: NotRequired[str | None]
     managedCredentialFingerprint: NotRequired[str | None]
@@ -58,7 +58,7 @@ class DispatchReceipt(TypedDict):
     native_session_id: NotRequired[str | None]
     projectPath: NotRequired[str | None]
     reply: NotRequired[str]
-  # 回复完整性统一契约（partialReply 严格 bool，禁字符串）
+    # 回复完整性统一契约（partialReply 严格 bool，禁字符串）
     replyComplete: NotRequired[bool]
     replySource: NotRequired[str]
     partialReply: NotRequired[bool]
@@ -70,7 +70,7 @@ class DispatchReceipt(TypedDict):
     modelVerified: NotRequired[bool]
     verification: NotRequired[dict]
     warnings: NotRequired[list[str]]
-  # 已发送但本地未能证实终态，由调用方继续查询同一 runId。
+    # 已发送但本地未能证实终态，由调用方继续查询同一 runId。
     deliveryUncertain: NotRequired[bool]
     usage: NotRequired[dict]
     quotaObserved: NotRequired[bool]
@@ -81,7 +81,7 @@ class DispatchReceipt(TypedDict):
     rateLimits: NotRequired[dict]
     validationUrl: NotRequired[str]
     retryAfterSeconds: NotRequired[float]
-  # 三事实分离：execution 原生终态 / artifact 产物验收 / config 模型与权限配置符合性。
+    # 三事实分离：execution 原生终态 / artifact 产物验收 / config 模型与权限配置符合性。
     facts: NotRequired[dict]
 
 QUOTA_EXHAUSTED = "E_QUOTA_EXHAUSTED"
@@ -104,7 +104,6 @@ PROVIDER_QUOTA_CODES = frozenset({"quota_exhausted", "insufficient_quota"})
 QUOTA_GATE_CODES = frozenset({118, "118"})
 
 # 看门狗超时后迟到正常结果后缀与超时留档后缀（runner/observation/recovery 同源）。
-# 看门狗超时终态错误码集合：E_WATCHDOG_* 与 runner 实际 E_RUNNER_* 兼容。
 WATCHDOG_TIMEOUT_CODES = frozenset({
     "E_WATCHDOG_IDLE_TIMEOUT", "E_WATCHDOG_MAX_TIMEOUT",
     "E_RUNNER_IDLE_TIMEOUT", "E_RUNNER_TIMEOUT",
@@ -251,7 +250,7 @@ def derive_facts(receipt: dict, acceptance: dict | None = None) -> dict:
     reply = receipt.get("reply")
     has_reply = isinstance(reply, str) and bool(reply.strip())
     if state == COMPLETED:
-  # 残缺回复不能报成"完整回复已接收"：终帧正文与流式累计兜底是两种回复来源。
+        # 残缺回复不能报成"完整回复已接收"：终帧正文与流式累计兜底是两种回复来源。
         partial = has_reply and (bool(receipt.get("partialReply"))
                                  or receipt.get("replyComplete") is False)
         detail = "原生终态已确认" + (

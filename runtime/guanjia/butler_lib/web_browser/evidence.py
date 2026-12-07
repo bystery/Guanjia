@@ -42,7 +42,7 @@ def build_evidence_payload(journal_data: Dict[str, Any], *, status: str,
         "status": status,
         "journalState": journal_data.get("state"),
     }
-  # upload evidence rides along only when this turn actually had attachments
+    # upload evidence rides along only when this turn actually had attachments
     if journal_data.get("attachments"):
         payload["attachments"] = journal_data["attachments"]
     if extra:
@@ -67,7 +67,7 @@ class EvidenceStore:
         """Artifact path; basename-only (no traversal out of the browser dir)."""
         return self.dir / Path(name).name
 
-  # -- verbatim artifacts (NOT sanitized: byte-exactness is the contract) --
+    # Verbatim artifacts (NOT sanitized: byte-exactness is the contract)
 
     def write_prompt(self, text: str) -> Path:
         return atomic_write_text(self.path("prompt.txt"), text)

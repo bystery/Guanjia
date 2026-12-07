@@ -23,34 +23,31 @@ REPLY_PREVIEW_CHARS = 8000
 REPLY_PREVIEW_CHARS_ENV = "GUANJIA_REPLY_PREVIEW_CHARS"
 SILENCE_WORDING_SECONDS = 60
 PARTIAL_REPLY_ACTION = "已有过程文本，核对已有产物，勿整单重派。"
-_PENDING_ACTION = (
-    "继续查询同一 runId（guanjia_wait 或 guanjia_result）或等待完成通知；"
-    "run 已存在，不要重新派工。"
-)
+_PENDING_ACTION = "查询同一 runId 或等待完成通知，勿重派。"
 
 _FAILURE_ACTIONS = {
-    "E_QUOTA_EXHAUSTED": ("额度已耗尽", "等待额度恢复，或改用其他已授权执行者，或打开管家设置刷新额度后重派"),
-    "E_RATE_LIMITED": ("触发限流（请求过于频繁）", "稍等片刻后重试同一任务；频繁限流请降低并发或改用其他已授权执行者"),
-    "E_BACKEND_UNAVAILABLE": ("执行者不可用（未安装/未连接）", "安装并登录该执行者，或改用其他已授权执行者"),
-    "E_SESSION_ACCESS_REQUIRED": ("当前对话尚未获准使用执行者", "打开管家设置，为当前对话勾选允许的执行者"),
-    "E_SESSION_EXECUTOR_NOT_ALLOWED": ("当前对话未获准使用该执行者", "打开管家设置调整授权，或改用已授权执行者"),
-    "E_CWD_OUTSIDE_ALLOWED_ROOTS": ("工作目录超出已授权范围", "请用户选择已授权工作区内的目录"),
-    "E_PROMPT_TRANSPORT_LIMIT": ("Prompt 超出命令行长度上限（未发送、未裁剪）", "改用支持文件输入的执行者"),
-    "E_ATTACHMENT_UNSUPPORTED": ("该站点不支持附件上传", "改用支持附件的站点或 CLI 执行者"),
-    "E_ATTACHMENT_INLINE_LIMIT": ("附件超出网页执行者内联限额（未发送）", "按错误原因中的具体数值合并或精简材料后重派"),
-    "E_ATTACHMENT_DROPPED": ("站点收到文件但始终未展示附件卡（未发送）", "确认文件类型为该站点可接受后重试，或改用 CLI 执行者"),
-    "E_BROWSER_TIMEOUT": ("页面加载超时（未发送）", "重试一次；若持续失败，重启专用浏览器再派"),
-    "E_BROWSER_SESSION_CLOSED": ("浏览器会话已断开（未发送）", "重启专用浏览器（用管家设置里的浏览器入口）后重试"),
+    "E_QUOTA_EXHAUSTED": ("额度已耗尽", "等待额度恢复、换用其他已授权执行者，或打开管家设置刷新额度后重派"),
+    "E_RATE_LIMITED": ("触发限流", "稍后重试，或降低并发 / 换用其他已授权执行者"),
+    "E_BACKEND_UNAVAILABLE": ("执行者不可用", "安装并登录该执行者，或换用其他已授权执行者"),
+    "E_SESSION_ACCESS_REQUIRED": ("当前对话尚未获准使用执行者", "打开管家设置勾选允许的执行者"),
+    "E_SESSION_EXECUTOR_NOT_ALLOWED": ("当前对话未获准使用该执行者", "打开管家设置调整授权，或换用已授权执行者"),
+    "E_CWD_OUTSIDE_ALLOWED_ROOTS": ("工作目录超出已授权范围", "改用已授权工作区内的目录"),
+    "E_PROMPT_TRANSPORT_LIMIT": ("Prompt 超出命令行长度上限", "改用支持文件输入的执行者"),
+    "E_ATTACHMENT_UNSUPPORTED": ("该站点不支持附件上传", "换用支持附件的站点或 CLI 执行者"),
+    "E_ATTACHMENT_INLINE_LIMIT": ("附件超出网页内联限额", "合并或精简材料后重派"),
+    "E_ATTACHMENT_DROPPED": ("站点未接收附件", "确认文件类型后重试，或改用 CLI 执行者"),
+    "E_BROWSER_TIMEOUT": ("页面加载超时", "重试一次；持续失败请重启专用浏览器"),
+    "E_BROWSER_SESSION_CLOSED": ("浏览器会话已断开", "从管家设置重启专用浏览器后重试"),
     "E_SITE_BUSY": ("站点正处理另一轮任务", "稍后重试"),
     "E_CONVERSATION_BUSY": ("同一会话已有派工正在执行", "等待该轮结束后重试"),
-    "E_SESSION_SETUP_TIMEOUT": ("执行者会话建立超时（未开始执行）", "稍后重试；并发大量派工时请降低并发或分批派工"),
-    "E_BROWSER_BLOCKED": ("页面阻挡：未登录/弹窗/验证/页面未就绪", "在该浏览器登录对应站点或处理弹窗后重试"),
-    "E_ACCEPTANCE_FAILED": ("执行已完成，验收未通过", "核对验收错误与现有产物，修正未通过的检查项"),
-    "E_WORKCOPY_CONFLICT": ("代码集成遇到冲突", "查看 workspace 下的双方补丁和 conflictDiffFile，核对后继续处理"),
-    "E_SITE_FAILED": ("站点明确报告本轮失败（终态，不会继续执行）", "重试一次；若持续失败请查看 run 目录日志或改用其他执行者"),
-    "E_DELIVERY_UNCERTAIN": ("已确认发送，但结果未被本地观察证实（远端未取消）", "继续查询同一 runId 只读补证；不要重新派工"),
-    "E_EVIDENCE_INTEGRITY": ("回复证据校验失败（内容与回执不符）", "重试一次；若持续出现请反馈 run 目录日志"),
-    "E_RUN_STALLED": ("任务长时间无心跳且无进程证据，已按失联收口（unconfirmed）", "请核对同一 runId 的投递证据"),
+    "E_SESSION_SETUP_TIMEOUT": ("会话建立超时", "稍后重试；高并发时可降低并发或分批派工"),
+    "E_BROWSER_BLOCKED": ("页面阻挡：未登录/弹窗/验证/页面未就绪", "在浏览器完成登录或处理弹窗后重试"),
+    "E_ACCEPTANCE_FAILED": ("执行已完成，验收未通过", "核对验收错误与已有产物，修正未通过项"),
+    "E_WORKCOPY_CONFLICT": ("代码集成遇到冲突", "查看 workspace 下的双方补丁和 conflictDiffFile 后处理"),
+    "E_SITE_FAILED": ("站点报告本轮失败", "重试一次；持续失败请查看运行日志或换用其他执行者"),
+    "E_DELIVERY_UNCERTAIN": ("已发送，结果待本地证实", "继续查询同一 runId 对账，勿重派"),
+    "E_EVIDENCE_INTEGRITY": ("回复证据校验失败", "重试一次；持续出现请查看运行日志"),
+    "E_RUN_STALLED": ("任务长时间无响应，已按失联收口", "核对同一 runId 的投递证据"),
 }
 _INTERNAL_CODES = {
     "E_INTERNAL",
@@ -112,19 +109,19 @@ def _headline(status: str, summary: dict, chain: dict | None, obs: dict | None =
     backend = summary.get("backend") or "执行者"
     report = (chain or {}).get("one_line_report")
     if status == "ok":
-        return report or f"{backend} 已完成任务，结果见本回执（reply/产物路径）。"
+        return report or f"{backend} 已完成任务。"
     if status == "cancelled":
         return f"{backend} 的任务已取消。"
     if status == "observation_unknown":
         if summary.get("error") == recovery.E_CANCEL_UNCONFIRMED:
-            return f"已请求停止 {backend}，但派工进程退出前未写回执，无法确认原生任务是否已停止。请继续核对同一 runId。"
+            return f"已请求停止 {backend}，但退出前未写回执，请继续查询同一 runId。"
         age = (obs or {}).get("nativeTurnAgeSeconds")
         if isinstance(age, (int, float)) and age > SILENCE_WORDING_SECONDS:
-            text = f"{backend} 已 {age} 秒无原生进展，可能已中断"
+            text = f"{backend} 已 {age} 秒无进展，可能已中断"
             if (obs or {}).get("artifactsPresent"):
-                text += "；已有产物落盘，可直接验收或补跑缺失部分"
-            return text + "。继续查询同一 runId 核实，不要重新派工。"
-        return f"{backend} 的执行终态未确认（任务可能仍在执行）：继续查询同一 runId，不要重新派工。"
+                text += "；已有产物落盘，可验收或补跑"
+            return text + "。请查询同一 runId 核实，勿重派。"
+        return f"{backend} 执行终态未确认，请继续查询同一 runId，勿重派。"
     if status == "failed":
         reason, action = _failure_view(summary.get("error"), (chain or {}).get("error"))
         return f"{backend} 未完成：{reason}。下一步：{action}"
@@ -134,13 +131,13 @@ def _headline(status: str, summary: dict, chain: dict | None, obs: dict | None =
 def _pending_headline(status: str, backend, obs: dict | None) -> str:
     backend = backend or "执行者"
     if status == "queued":
-        return f"{backend} 已接单，执行尚未开始（尚无回执）。"
+        return f"{backend} 已接单，等待执行。"
     if status == "running":
-        return f"{backend} 正在执行，尚无回执。"
+        return f"{backend} 正在执行。"
     if status == "cancel_requested":
-        return f"{backend} 已收到停止请求（15 秒宽限期内），等待执行者返回取消回执。"
+        return f"{backend} 已收到停止请求，等待取消回执。"
     if status == "cancel_requested_alive":
-        return f"{backend} 的停止请求已超出宽限，执行进程仍在运行或状态待确认。"
+        return f"{backend} 停止请求已超时，进程仍在运行或状态待确认。"
     return _headline(status, {"backend": backend}, None, obs)
 
 
@@ -186,9 +183,9 @@ def result_for_run(
         if partial.get("partialReply"):
             pending_action = PARTIAL_REPLY_ACTION
         elif status == "cancel_requested":
-            pending_action = "停止请求已收到；继续查询同一 runId 等执行者回执，不要重派。"
+            pending_action = "停止请求已收到；继续查询同一 runId，勿重派。"
         elif status == "cancel_requested_alive":
-            pending_action = "停止请求已超出宽限，执行进程仍在运行或状态待确认；请继续查询同一 runId 等待终态。"
+            pending_action = "停止请求已超时，进程仍在运行或状态待确认；请继续查询同一 runId。"
         else:
             pending_action = obs.get("guidance") or _PENDING_ACTION
         progress = runs_store.decode(row["progress_json"]) or {}
@@ -229,7 +226,7 @@ def result_for_run(
                     "accepted": view["accepted"],
                     "error": None if view["accepted"] else (error or native.get("error_code") or native.get("error")),
                     "elapsed_ms": native.get("elapsed_ms"),
-                    "backend": native.get("backend") or order.get("backend"),
+                    "backend": native.get("backend") or order.get("backend") or order.get("pinnedBackend"),
                     "dialog_handling_steps": len(dialogs) if isinstance(dialogs, list) else None,
                     "dispatchState": view["dispatchState"] if native else None,
                     "verified": verified,
@@ -368,7 +365,8 @@ def slim_result(payload: dict) -> dict:
             out["acceptance"] = {"errors": acceptance["errors"]}
             if acceptance.get("diagnosticsFile"):
                 out["acceptance"]["diagnosticsFile"] = acceptance["diagnosticsFile"]
-        for key in ("reply", "replyFile", "artifacts", "failureContext", "workspace", "attempts", "runnerLog", "partialReplyReadError"):
+        for key in ("reply", "replyFile", "artifacts", "failureContext", "workspace", "attempts",
+                    "runnerLog", "partialReplyReadError", "warnings"):
             if payload.get(key):
                 out[key] = payload[key]
         if payload.get("reason"):
@@ -387,7 +385,7 @@ def slim_result(payload: dict) -> dict:
         out["queuePosition"] = payload["queuePosition"]
     if payload.get("deliveryUncertain") is True:
         out["deliveryUncertain"] = True
-    for key in ("failureContext", "attempts", "runnerLog", "partialReplyReadError"):
+    for key in ("failureContext", "attempts", "runnerLog", "partialReplyReadError", "workspace", "warnings"):
         if payload.get(key):
             out[key] = payload[key]
     if payload.get("partialReply"):

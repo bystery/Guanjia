@@ -292,7 +292,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                              observedAt=datetime.now(timezone.utc).isoformat())
 
     def request_cancel():
-  # 只有用户停止请求才转发原生取消；本地等待预算耗尽不取消远端任务。
+        # 只有用户停止请求才转发原生取消；本地等待预算耗尽不取消远端任务。
         nonlocal sent_cancel, cancel_reason, last_heartbeat
         if not files.cancel_requested():
             return False
@@ -357,8 +357,8 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
             observed_model = _model_id(updated) or observed_model
         if observed_model:
             effective["modelId"] = observed_model
-  # The native session is loaded with the requested cwd. session/list
-  # supplies the independent project readback once the first turn is stored.
+        # The native session is loaded with the requested cwd. session/list
+        # supplies the independent project readback once the first turn is stored.
         receipt["requestedProjectPath"] = str(cwd)
         mode = "accept-edits" if profile.get("access") != "full" else "default"
         if session.get("modes", {}).get("currentModeId") != mode:
@@ -395,7 +395,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         else:
             receipt["error_code"] = "E_NATIVE_TURN_INCOMPLETE"
         try:
-  # 续聊轮次发送前已核验过项目路径；完成后回读失败不得把它覆盖成 None。
+            # 续聊轮次发送前已核验过项目路径；完成后回读失败不得把它覆盖成 None。
             observed_path = _project_path(client, native, cwd)
             if observed_path:
                 receipt["projectPath"] = observed_path

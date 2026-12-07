@@ -38,7 +38,7 @@ async function waitForTurn(signals, limitMs) {
   finally { clearTimeout(timer); }
 }
 
-// ── 权限预检（fail-closed：拒发即结构化错误，不静默继续）──
+// 权限预检：拒发即结构化错误，不静默继续
 const PERMISSION_MODE = cfg.permissionMode || 'yolo'; // yolo=owned 隔离实例，非用户实例
 const PERMISSION_MODE_ALLOWED = ['yolo', 'build'];
 const ZCODE_SEED_FILES = cfg.seedFiles || ['provider_config.json', 'config.json', 'credentials.json', 'onboarding-record.json'];

@@ -20,10 +20,7 @@ from .run_outcome import project_result
 from .runtime_config import runs_root
 from .storage import STATE_FILENAME as ORCHESTRATOR_STATE_FILENAME, write_json
 
-try:
-    from .dag import Dag
-except ImportError:  # 以 `python butler_lib/orchestrator.py` 直接运行时
-    from dag import Dag  # type: ignore
+from .dag import Dag
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
@@ -47,19 +44,37 @@ def task_buckets(tasks: dict) -> dict:
             and x.get("attempts", 0) >= 2),
     }
 
+def summary_status(summary: dict) -> str:
+    """Derive a truthful workflow status from task buckets and gate outputs."""
+    if summary.get("in_flight"):
+        return "in_flight"
+    if summary.get("needs_review") or summary.get("needs_escalation"):
+        return "needs_attention"
+    if (
+        summary.get("error")
+        or summary.get("failed")
+        or summary.get("blocked")
+        or summary.get("cancelled")
+        or summary.get("not_started")
+        or summary.get("incomplete")
+    ):
+        return "failed"
+    return "completed"
+
+
 class Orchestrator:
     SCHEMA = "butler-orchestrator/1"
     STATE_FILENAME = ORCHESTRATOR_STATE_FILENAME
 
     def __init__(self, plan: dict, state_dir: Path, executor=None, max_parallel: int = 2,
                  runs_root: Path | None = None, *, prepare=None):
-  # executor: callable(task: dict, ctx: dict) -> dict，
-  # 返回 {"submitted":bool,"verified":bool,"artifacts":[...],"checks":[...],"error":str?}
-  # parallel=True 时 executor 会被多线程并发调用：必须线程安全
-  # （不得共享可变状态；GUI 驱动各用独立实例）。
-  # runs_root（可选）：runs/ 账本根目录。传入后
-  # resume 对 dispatched 任务启用证据门控（chain 业务验收补账 + needs_review
-  # + 产物目录冻结判定）；None 时证据不可查，同样 fail-closed 不自动 reset。
+        # executor: callable(task: dict, ctx: dict) -> dict，
+        # 返回 {"submitted":bool,"verified":bool,"artifacts":[...],"checks":[...],"error":str?}
+        # parallel=True 时 executor 会被多线程并发调用：必须线程安全
+        # （不得共享可变状态；GUI 驱动各用独立实例）。
+        # runs_root（可选）：runs/ 账本根目录。传入后
+        # resume 对 dispatched 任务启用证据门控（chain 业务验收补账 + needs_review
+        # + 产物目录冻结判定）；None 时证据不可查，同样 fail-closed 不自动 reset。
         self.plan = plan
         self.dag = Dag(plan)
         self.executor = executor
@@ -70,8 +85,6 @@ class Orchestrator:
         self.runs_root = Path(runs_root) if runs_root else None
         self.plan_revision = plan.get("plan_revision", 1)
         self._original_request = plan.get("original_request", "")
-
-  # ---------- 状态文件 ----------
 
     @staticmethod
     def plan_fingerprint(tasks) -> str:
@@ -127,8 +140,6 @@ class Orchestrator:
             self._save(state)
         return state
 
-  # ---------- 执行 ----------
-
     def run(self, max_stages: int | None = None, parallel: bool = False) -> dict:
         """parallel=False（默认）= 串行语义；parallel=True 走阶段内
         并行（阶段间 barrier、单 writer 状态写，见模块 docstring）。"""
@@ -157,28 +168,20 @@ class Orchestrator:
         gate = self._reset_dispatched_zombies(state)
         summary = self._run_loop(state, None, recover=True, parallel=parallel,
                                  no_recover=set(gate.get("settled_failed") or []))
-  # 证据门控结果上浮：in_flight = 有在途执行者、本次 resume 未动的 dispatched 任务；
-  # needs_escalation = 无执行者证据但目录静止（不能判停），待人工裁决，同样未动；
-  # needs_review：仅驱动回执或 chain 不可用，终态不可确认，
-  # 待人工核查，同样不补账不重置不重派（fail-closed）
+        # 证据门控结果上浮：in_flight = 有在途执行者、本次 resume 未动的 dispatched 任务；
+        # needs_escalation = 无执行者证据但目录静止（不能判停），待人工裁决，同样未动；
+        # needs_review：仅驱动回执或 chain 不可用，终态不可确认，
+        # 待人工核查，同样不补账不重置不重派（fail-closed）
         summary["in_flight"] = sorted(gate.get("in_flight") or [])
         summary["needs_escalation"] = sorted(gate.get("needs_escalation") or [])
         summary["needs_review"] = sorted(gate.get("needs_review") or [])
+        summary["status"] = summary_status(summary)
         return summary
-
-  # ---------- 权威终态 ----------
 
     def _resolve_runs_root(self) -> Path:
         if self.runs_root is not None:
             return Path(self.runs_root)
         return runs_root()
-
-    def public_result(self, run_id) -> dict:
-        row = runs_store.get(str(run_id))
-        chain = runs_store.result_of(row)
-        order = runs_store.order_of(row) if row is not None else {}
-        receipt = chain.get("receipt") if chain is not None else None
-        return {"runId": str(run_id), "found": chain is not None, **project_result(receipt, chain, order)}
 
     def _stage_of(self, tid: str) -> int:
         return (self.dag.task(tid) or {}).get("stage", 0)
@@ -198,8 +201,8 @@ class Orchestrator:
                 dep: (row["updated_at"], row.get("run_id"))
                 for dep, row in state["tasks"].items() if row["status"] == "verified"
             },
-  # 授权附件随派工入参透传（executor 组单后以 keyword-only
-  # attachments=order.get("attachments") or [] 调 backend，见 backends）。
+            # 授权附件随派工入参透传（executor 组单后以 keyword-only
+            # attachments=order.get("attachments") or [] 调 backend，见 backends）。
             "attachments": list(task.get("attachments") or []),
         }
         return task, ctx
@@ -246,7 +249,7 @@ class Orchestrator:
             failed.discard(tid)
         else:
             failed.add(tid)
-  # attempts 轨迹带 runId，原 runId 关联在状态文件 history 可见
+            # attempts 轨迹带 runId，原 runId 关联在状态文件 history 可见
             st.setdefault("history", []).append(
                 {"reason": "dispatch_failed", "attempt": st["attempts"],
                  "run_id": run_id, "error": err, "at": _now()}
@@ -335,7 +338,7 @@ class Orchestrator:
                 changed = True
             elif status != "dispatched":
                 continue
-  # 合并 plan task（补 cwd/backend 等 plan 字段）与状态记录（status/history 等）
+            # 合并 plan task（补 cwd/backend 等 plan 字段）与状态记录（status/history 等）
             merged = dict(self.dag.task(tid) or {"id": tid})
             merged.update(t)
             d = self._dispatched_disposition(merged)
@@ -375,7 +378,7 @@ class Orchestrator:
                 changed = True
             t["updated_at"] = _now()
         if out["settled_failed"]:
-  # 失败阻塞传播：补账 failed 的后继全标 blocked（与派发失败语义一致）
+            # 失败阻塞传播：补账 failed 的后继全标 blocked（与派发失败语义一致）
             self._propagate_blocked(tasks, set(out["settled_failed"]))
         if changed:
             self._save(state)
@@ -487,12 +490,16 @@ class Orchestrator:
 
     def _summary_from_state(self, state: dict) -> dict:
         tasks = state.get("tasks", {})
-  # per-task duration：wall_ms = dispatched → 主线程统一回收落账的墙钟耗时
+        # per-task duration：wall_ms = dispatched → 主线程统一回收落账的墙钟耗时
         durations = {
             tid: t["wall_ms"]
             for tid, t in tasks.items()
             if isinstance(t.get("wall_ms"), (int, float))
         }
-  # 分桶/升级语义复用 task_buckets 单一权威（MCP guanjia_status 同源）
-        return {**task_buckets(tasks),
-                "durations": {tid: durations[tid] for tid in sorted(durations)}}
+        # 分桶/升级语义复用 task_buckets 单一权威（MCP guanjia_status 同源）
+        summary = {
+            **task_buckets(tasks),
+            "durations": {tid: durations[tid] for tid in sorted(durations)},
+        }
+        summary["status"] = summary_status(summary)
+        return summary

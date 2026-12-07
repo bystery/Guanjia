@@ -20,10 +20,12 @@ if str(_GUANJIA_DIR) not in sys.path:
     sys.path.insert(0, str(_GUANJIA_DIR))
 
 from butler_lib import (  # noqa: E402
+    db,
     dispatch_contract as contract,
     dispatch_queue,
     executor_policy,
     dispatch_runner,
+    queue_store,
     runs_store,
     session_access,
 )
@@ -60,6 +62,13 @@ class QueueAndRotationTests(unittest.TestCase):
         """只冻结 dispatch_queue 模块内的 time，不影响其它模块/全局时钟。"""
         return mock.patch.object(dispatch_queue, "time", mock.Mock(time=lambda: now))
 
+    def _admit(self, run_id: str, *, pinned_backend=None, pinned_account=None) -> dict:
+        admission = dispatch_queue.capture_admission()
+        with db.transaction() as conn:
+            return dispatch_queue.admit_in_transaction(
+                conn, admission, run_id, pinned_backend=pinned_backend, pinned_account=pinned_account,
+            )
+
     def _isolated_pool(self, entries_by_backend, *, admission=None):
         """把脚手架清单/账号池/准入/会话授权全部离线化为可控输入。"""
         stack = ExitStack()
@@ -90,11 +99,14 @@ class QueueAndRotationTests(unittest.TestCase):
             for i in range(4):
                 run_id = f"rotation-{i}"
                 with self._frozen_clock(NOW + i * 2):
-                    self.assertTrue(dispatch_queue.admit(run_id)["accepted"])
+                    self.assertTrue(self._admit(run_id)["accepted"])
                     decision = dispatch_queue.repick_slot(run_id)
                     self.assertEqual(decision["state"], "launch")
                     selected.append(decision["account"])
-                    self.assertTrue(dispatch_queue.release_slot(run_id))
+                    dispatch_queue.release_run(run_id)
+                    with db.connect() as conn:
+                        self.assertIsNone(queue_store.active_slot(conn, run_id))
+                    self.assertEqual(dispatch_queue.snapshot()["activeSlots"], 0)
         self.assertEqual(selected, ["codex-a", "qoder-b", "zcode-c", "codex-a"])
 
     def test_record_outcome_model_unavailable(self):
@@ -199,8 +211,8 @@ class QueueAndRotationTests(unittest.TestCase):
         with self._isolated_pool(pool), self._frozen_clock():
             dispatch_queue.set_config({"maxConcurrency": 4,
                                        "scaffolds": {"zcode": {"maxAccountInFlight": 2}}})
-            self.assertTrue(dispatch_queue.admit("run-a").get("accepted"))
-            self.assertTrue(dispatch_queue.admit("run-b").get("accepted"))
+            self.assertTrue(self._admit("run-a").get("accepted"))
+            self.assertTrue(self._admit("run-b").get("accepted"))
             # 后入队的 B 先轮询：更早的 A 只预留该账号 1 个槽位，X=2 仍余 1 个。
             decision = dispatch_queue.repick_slot("run-b")
             snap = dispatch_queue.snapshot()
@@ -306,7 +318,7 @@ class QueueAndRotationTests(unittest.TestCase):
                 snap = dispatch_queue.snapshot()
                 self.assertEqual(snap["activeSlots"], 0)
                 self.assertEqual(snap["queuedTasks"], 1)
-                self.assertTrue(dispatch_queue.admit(
+                self.assertTrue(self._admit(
                     "another-run", pinned_backend=backend, pinned_account=other_account)["accepted"])
                 self.assertEqual(dispatch_queue.repick_slot("another-run")["state"], "launch")
                 dispatch_queue.release_run("another-run")
@@ -321,8 +333,8 @@ class QueueAndRotationTests(unittest.TestCase):
                 mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=[queued] * 4 + [completed]), \
                 mock.patch.object(dispatch_runner, "_poll_wait", side_effect=advance):
             dispatch_queue.set_config({"maxConcurrency": 1})
-            self.assertTrue(dispatch_queue.admit(order["runId"], pinned_backend=backend,
-                                                 pinned_account=account)["accepted"])
+            self.assertTrue(self._admit(order["runId"], pinned_backend=backend,
+                                        pinned_account=account)["accepted"])
             result = dispatch_runner.orchestrate_order(order, run_dir, "continue")
             self.assertEqual(dispatch_queue.snapshot()["queuedTasks"], 0)
             self.assertEqual(dispatch_queue.snapshot()["activeSlots"], 0)
@@ -367,14 +379,14 @@ class QueueAndRotationTests(unittest.TestCase):
         with self._isolated_pool(entries), self._frozen_clock():
             dispatch_queue.record_outcome(
                 backend, account, category="rate_limited", retry_after_s=5)
-            verdict = dispatch_queue.admit(
+            verdict = self._admit(
                 "run-busy", pinned_backend=backend, pinned_account=account)
             self.assertTrue(verdict["accepted"])
             self.assertEqual(dispatch_queue.cancel("run-busy"), {"removed": True})
 
             for _ in range(3):
                 dispatch_queue.record_outcome(backend, account, category="account_unavailable")
-            verdict = dispatch_queue.admit(
+            verdict = self._admit(
                 "run-pinned", pinned_backend=backend, pinned_account=account)
             self.assertFalse(verdict["accepted"])
             self.assertEqual(verdict["error_code"], "E_CONTINUE_ACCOUNT_UNAVAILABLE")
@@ -498,9 +510,9 @@ class QueueAndRotationTests(unittest.TestCase):
                 "maxConcurrency": 10,
                 "scaffolds": {"zcode": {"maxAccountInFlight": 1}, "codex": {"maxAccountInFlight": 1}},
             })
-            dispatch_queue.admit("r-hold", pinned_backend="zcode")
+            self._admit("r-hold", pinned_backend="zcode")
             hold = dispatch_queue.repick_slot("r-hold")
-            dispatch_queue.admit("r-pin", pinned_backend="zcode")
+            self._admit("r-pin", pinned_backend="zcode")
             pin = dispatch_queue.repick_slot("r-pin")
             self.assertEqual(hold["state"], "launch")
             self.assertEqual(pin["state"], "launch")
@@ -513,7 +525,9 @@ class QueueAndRotationTests(unittest.TestCase):
             self.assertTrue(dispatch_queue.is_pending("r-pin"))
 
             # 当仅剩的 zcode 账号也被排除而 codex 空闲时，必须停止重试并清理排队行。
-            dispatch_queue.release_slot("r-hold")
+            dispatch_queue.release_run("r-hold")
+            with db.connect() as conn:
+                self.assertIsNone(queue_store.active_slot(conn, "r-hold"))
             stop = dispatch_queue.repick_slot(
                 "r-pin",
                 excluded_accounts=[("zcode", pin["account"]), ("zcode", hold["account"])],
@@ -522,6 +536,166 @@ class QueueAndRotationTests(unittest.TestCase):
             self.assertEqual(stop["state"], "evicted")
             self.assertEqual(stop["error_code"], "E_NO_AVAILABLE_ACCOUNT")
             self.assertFalse(dispatch_queue.is_pending("r-pin"))
+
+    def test_unpinned_next_model_prefers_same_account_and_fails_over_if_skipped(self):
+        from butler_lib import catalog
+
+        entries = {
+            "codex": [{"account": "acct-a", "enabled": True}],
+            "qoder": [{"account": "acct-b", "enabled": True}],
+        }
+        policy = {"orderedModels": True, "allowedModels": ["M1", "M2"], "defaultModel": "M1"}
+        run_dir = self.tmp / "run-next-model"
+        run_dir.mkdir()
+
+        def run_case(run_id: str, *, skip_after_m1: bool):
+            seen = []
+            clock = mock.Mock()
+            clock.time.return_value = NOW
+            clock.monotonic.side_effect = lambda: clock.time.return_value
+
+            def dispatch_impl(backend, _prompt, _cwd, _run_dir, _order, entry, model, _timeout):
+                account = entry["account"]
+                seen.append((backend, account, model))
+                if backend == "codex" and model == "M1":
+                    if skip_after_m1:
+                        for _ in range(3):
+                            dispatch_queue.record_outcome("codex", account, category="account_unavailable")
+                    return {"accepted": False, "dispatchState": contract.NOT_SENT,
+                            "error_code": contract.QUOTA_EXHAUSTED, "error": "quota exhausted on M1"}
+                return {"accepted": True, "dispatchState": contract.COMPLETED, "reply": f"ok on {model}"}
+
+            with (
+                self._isolated_pool(entries),
+                mock.patch.object(dispatch_queue, "time", clock),
+                mock.patch.object(dispatch_runner, "time", clock),
+                mock.patch.object(dispatch_runner, "_pool_entry", side_effect=lambda _, a: {"account": a, "enabled": True}),
+                mock.patch.object(catalog, "prepare_dispatch", return_value=None),
+                mock.patch.object(catalog, "dispatch_models", return_value=["M1", "M2"]),
+                mock.patch.object(executor_policy, "read", return_value=policy),
+                mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=dispatch_impl),
+            ):
+                result = dispatch_runner.orchestrate_order({"runId": run_id, "cwd": str(self.tmp)}, run_dir, "do task")
+            return result, seen
+
+        same_acct, same_seen = run_case("run-same-acct", skip_after_m1=False)
+        self.assertTrue(same_acct["accepted"], same_acct)
+        self.assertEqual(same_seen, [("codex", "acct-a", "M1"), ("codex", "acct-a", "M2")])
+
+        dispatch_queue.reset_account("codex", "acct-a")
+        failover, failover_seen = run_case("run-skip-failover", skip_after_m1=True)
+        self.assertTrue(failover["accepted"], failover)
+        self.assertNotEqual(failover.get("error_code"), "E_CONTINUE_ACCOUNT_UNAVAILABLE")
+        self.assertEqual(failover_seen, [("codex", "acct-a", "M1"), ("qoder", "acct-b", "M1")])
+
+    def test_prepared_backends_survives_queued_polling_ticks(self):
+        from butler_lib import catalog
+
+        entries = {"codex": [{"account": "acct-1", "enabled": True}]}
+        policy = {"orderedModels": True, "allowedModels": ["M1"], "defaultModel": "M1"}
+        run_dir = self.tmp / "run-prep-queued"
+        run_dir.mkdir()
+        clock = mock.Mock()
+        clock.time.return_value = NOW
+        clock.monotonic.side_effect = lambda: clock.time.return_value
+        waited = []
+
+        def prepare_once(backend, **_kwargs):
+            self.assertEqual(backend, "codex")
+            self.assertTrue(self._admit("run-hold")["accepted"])
+            self.assertEqual(dispatch_queue.repick_slot("run-hold")["state"], "launch")
+            return None
+
+        def poll_wait(_run_dir, delay):
+            waited.append(delay)
+            dispatch_queue.release_run("run-hold")
+            clock.time.return_value += max(delay, 0.0) + 0.1
+            return True
+
+        with (
+            self._isolated_pool(entries),
+            mock.patch.object(dispatch_queue, "time", clock),
+            mock.patch.object(dispatch_runner, "time", clock),
+            mock.patch.object(dispatch_runner, "_pool_entry", return_value={"account": "acct-1", "enabled": True}),
+            mock.patch.object(catalog, "prepare_dispatch", side_effect=prepare_once) as prep,
+            mock.patch.object(catalog, "dispatch_models", return_value=["M1"]),
+            mock.patch.object(executor_policy, "read", return_value=policy),
+            mock.patch.object(dispatch_runner, "_poll_wait", side_effect=poll_wait),
+            mock.patch.object(dispatch_runner, "_dispatch_once", return_value={
+                "accepted": True, "dispatchState": contract.COMPLETED, "reply": "done",
+            }),
+        ):
+            dispatch_queue.set_config({"maxConcurrency": 1, "scaffolds": {"codex": {"maxAccountInFlight": 1}}})
+            result = dispatch_runner.orchestrate_order(
+                {"runId": "run-prep-queued", "cwd": str(self.tmp)}, run_dir, "do task",
+            )
+        self.assertTrue(result["accepted"], result)
+        self.assertEqual(len(waited), 1)
+        self.assertEqual(prep.call_count, 1)
+
+    def test_auto_discovered_model_cooldown_reflected_in_snapshot_and_admission(self):
+        """allowedModels/defaultModel 未配置时，capture_admission 应回落到缓存目录模型校验冷却。"""
+        from butler_lib import accounts, backend_runtime, catalog
+
+        backend, account = "codex", "acct-autodiscover"
+        (self.tmp / "native-accounts" / backend / account).mkdir(parents=True, exist_ok=True)
+        accounts.save_account(backend, [], account, {"nativeProfile": account}, add=True)
+
+        adapter = catalog.get_backend(backend)
+        pool = catalog.account_pool(backend)
+        fp = catalog._catalog_fingerprint(adapter, pool)
+        catalog._cache_write(
+            catalog._cache_key(backend),
+            {
+                "backend": backend,
+                "models": [
+                    {"id": "Discovered-M1", "selectable": True},
+                    {"id": "Discovered-M2", "selectable": True},
+                ],
+                "savedAt": NOW,
+                "lastProbeAt": NOW,
+                "checkedFingerprint": fp,
+                "verifiedFingerprint": fp,
+            },
+            NOW,
+        )
+
+        with (
+            self._frozen_clock(),
+            mock.patch.object(session_access, "denial", return_value=None),
+            mock.patch.object(backend_runtime.Backend, "availability", return_value={"available": True}),
+            mock.patch.object(dispatch_queue, "_credential_ok", return_value=True),
+        ):
+            # 确认处于自动发现模式（allowedModels 和 defaultModel 均未设置）
+            self.assertEqual(executor_policy.configured_models(executor_policy.read(backend)), ())
+
+            # 仅冷却第一个自动发现模型：仍有一个可用模型，snapshot/admit 放行
+            dispatch_queue.record_outcome(
+                backend, account, category="model_unavailable", model="Discovered-M1", reset_at=NOW + 3600,
+            )
+            snap_partial = dispatch_queue.snapshot()
+            self.assertTrue(snap_partial["available"])
+            row_partial = next(r for r in snap_partial["rows"] if r["account"] == account)
+            self.assertTrue(row_partial["admissible"])
+            verdict_ok = self._admit("run-autodiscover-ok")
+            self.assertTrue(verdict_ok["accepted"], verdict_ok)
+            self.assertEqual(dispatch_queue.cancel("run-autodiscover-ok"), {"removed": True})
+
+            # 两个自动发现模型均冷却后：snapshot 应标记不可用，admit 应拒绝
+            dispatch_queue.record_outcome(
+                backend, account, category="model_unavailable", model="Discovered-M2", reset_at=NOW + 3600,
+            )
+            snap_all = dispatch_queue.snapshot()
+            self.assertFalse(snap_all["available"])
+            self.assertIn("全部已配模型仍在冷却", snap_all["reason"] or "")
+            row_all = next(r for r in snap_all["rows"] if r["account"] == account)
+            self.assertFalse(row_all["admissible"])
+            self.assertEqual(row_all["queueCount"], 0)
+            self.assertEqual(row_all["reason"], "全部已配模型仍在冷却")
+
+            verdict_refused = self._admit("run-autodiscover-cooled")
+            self.assertFalse(verdict_refused["accepted"])
+            self.assertEqual(verdict_refused["error_code"], "E_QUEUE_ZERO_ACCOUNTS")
 
 
 if __name__ == "__main__":

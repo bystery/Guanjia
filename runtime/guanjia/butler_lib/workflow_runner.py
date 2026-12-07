@@ -290,6 +290,8 @@ def _summary_base(plan: dict, state_dir, mode: str = "run") -> dict:
 
 
 def _finalize_summary(summary: dict, result: dict, orch) -> dict:
+    from butler_lib.orchestrator import summary_status
+
     incomplete = sorted(
         set(result.get("failed") or [])
         | set(result.get("blocked") or [])
@@ -308,6 +310,7 @@ def _finalize_summary(summary: dict, result: dict, orch) -> dict:
                 if chain and chain.get("workspace"):
                     delivery[task_id] = {"runId": rid, **chain["workspace"]}
             summary["final_delivery"] = delivery
+    summary["status"] = summary_status(summary)
     return summary
 
 
@@ -346,6 +349,7 @@ def _execute_orchestrator(plan: dict, state_dir: Path, *, mode: str, summary_pat
     except _WorkflowAlreadyRunning:
         label = "续跑" if mode == "resume" else "执行"
         summary.update(
+            status="failed",
             error="E_WORKFLOW_ALREADY_RUNNING",
             detail=f"同一 stateDir 已有工作流 runner 在途，拒绝并发重复{label}；请等待当前运行结束后重试。",
         )
@@ -366,7 +370,7 @@ def run_resume(state_dir, summary_path=None) -> dict:
             raise ValueError("orchestrator-state.json 需要 plan、plan.tasks 与任务状态")
     except (ValueError, FileNotFoundError) as exc:
         summary = _summary_base({}, state_dir, mode="resume")
-        summary.update({"error": "E_BAD_PLAN", "detail": f"{type(exc).__name__}: {exc}"})
+        summary.update({"status": "failed", "error": "E_BAD_PLAN", "detail": f"{type(exc).__name__}: {exc}"})
         if summary_path:
             write_summary(summary_path, summary)
         return summary
@@ -393,6 +397,7 @@ def main(argv: list) -> int:
             out_path,
             {
                 "schema": SUMMARY_SCHEMA,
+                "status": "failed",
                 "error": "E_BAD_PLAN",
                 "detail": f"{type(exc).__name__}: {exc}",
                 "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),

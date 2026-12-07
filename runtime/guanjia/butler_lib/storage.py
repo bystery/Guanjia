@@ -49,7 +49,7 @@ def write_atomic_text(path: Path, text: str, *, newline: str | None = None) -> N
                 os.replace(tmp, path)
                 break
             except OSError as error:
-  # Windows readers can temporarily prevent replacement of an open file.
+                # Windows readers can temporarily prevent replacement of an open file.
                 if delay is None or getattr(error, "winerror", None) not in (5, 32, 33):
                     raise
                 time.sleep(delay)

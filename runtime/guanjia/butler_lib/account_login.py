@@ -14,6 +14,8 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
+from urllib.error import HTTPError, URLError
 from urllib.parse import SplitResult, urlsplit
 
 from . import accounts
@@ -55,6 +57,32 @@ def reported_failure(output: str) -> LoginFailure | None:
         if line.strip().startswith(_FAILURE_PREFIX) and code in _LOGIN_ERRORS:
             return LoginFailure(code)
     return None
+
+
+_T = TypeVar("_T")
+
+
+def run_login_process(runner: Callable[..., None], *args: object) -> None:
+    """Execute a login runner in a subprocess and emit its LoginFailure code before exiting."""
+    try:
+        runner(*args)
+    except LoginFailure as exc:
+        report_failure(exc.code)
+        raise SystemExit(1) from None
+
+
+def retry_transient_http(fn: Callable[[], _T], *, attempts: int = 3, delay_s: float = 0.5) -> _T:
+    """Retry a short HTTP call across transient network errors, timeouts, 408/429, and 5xx."""
+    if attempts < 1:
+        raise ValueError("attempts must be >= 1")
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except (URLError, TimeoutError) as exc:
+            if attempt == attempts - 1 or (isinstance(exc, HTTPError) and exc.code not in (408, 429) and exc.code < 500):
+                raise
+            time.sleep(delay_s)
+    raise AssertionError("unreachable")
 
 
 @dataclass(frozen=True)

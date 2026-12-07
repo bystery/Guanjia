@@ -10,7 +10,7 @@ import json
 import re
 import time
 
-from .cdp_stream import CommandTimeout, ConditionContractError
+from .cdp_stream import CdpError, CommandTimeout, ConditionContractError
 from .dom_input import (AttachmentUploadError, attachment_chip_remove_js,
                         cdp_click, dispatch_file_events,
                         require_accept_allows,
@@ -38,13 +38,12 @@ class GeminiAdapter(SiteAdapterBase):
     FILE_INPUT_SELECTOR = 'images-files-uploader input[type="file"]'
     PANEL_OUTER_SELECTOR = "model-response"
     PANEL_INNER_SELECTOR = ".markdown-main-panel"
-  # 消息区（用户回显/回复正文）和侧栏/历史区不是 composer 附件卡，广选择器
-  # 收集与清空时都必须排除。
+    # 消息区（用户回显/回复正文）和侧栏/历史区不是 composer 附件卡，广选择器
+    # 收集与清空时都必须排除。
     CHIP_EXCLUDE_SELECTORS = ("user-query, model-response, .markdown-main-panel, "
                               "[data-virtual-list-item-key], nav, aside, header, "
                               "[class*=\"sidebar\"], [class*=\"side-panel\"]")
 
-  # ---- identity ----------------------------------------------------------
     def _panels_query(self) -> str:
         """本回合助手响应节点的唯一选择器构造点（散落的字面量会让三处查询
         在站点改版后各自漂移）。外层与内层不能同时出现在一个 NodeList 里：
@@ -66,18 +65,17 @@ class GeminiAdapter(SiteAdapterBase):
         m = re.search(r"/app/([^/?#]+)", url or "")
         return m.group(1) if m else None
 
-  # ---- page readiness ----
     async def wait_ready(self, *, timeout_s: float = 20.0):
         cond = "(!!document.querySelector('bard-mode-switcher') && !!document.querySelector('.ql-editor.textarea'))"
         return await self._require_ready(cond, timeout_s=timeout_s,
                                          error="Gemini page not ready (no switcher/editor)")
 
     async def pre_send_baseline(self) -> dict:
-  # title 是 lifecycle 第三验收信号（标题变化+编辑器已清空）的点击前基线：
-  # 抓取时机在点击前（此时消息尚未发出）。水合期抓到的 title 可能为占位符
-  # （空串/"Google Gemini" 站点名/新建态词），随后页面才渲染出真实标题——
-  # 判定侧（lifecycle._title_change_ref）有占位符黑名单防护（占位→真实才
-  # 成立）；抓取侧只如实回读 document.title，不过滤、不改抓取逻辑。
+        # title 是 lifecycle 第三验收信号（标题变化+编辑器已清空）的点击前基线：
+        # 抓取时机在点击前（此时消息尚未发出）。水合期抓到的 title 可能为占位符
+        # （空串/"Google Gemini" 站点名/新建态词），随后页面才渲染出真实标题——
+        # 判定侧（lifecycle._title_change_ref）有占位符黑名单防护（占位→真实才
+        # 成立）；抓取侧只如实回读 document.title，不过滤、不改抓取逻辑。
         probe = ("(function(){var panels=" + self._panels_query() + ";"
                  "var arr=[];var keys=[];"
                  "panels.forEach(function(p){"
@@ -91,11 +89,10 @@ class GeminiAdapter(SiteAdapterBase):
                                                   "title": None,
                                                   "panelPreviews": [], "panelKeys": []})
 
-  # ---- attachments: native upload chain ----
-  # 契约与 DeepSeek 适配器完全一致：真文件经 CDP DOM.setFileInputFiles 交给
-  # 页面动态挂载的原生 input；「卡可见 ≠ 站点已读 ≠ 已发送」三层证据分离，
-  # 本方法只产出第一层。类型校验对页面活体 accept 清单（含
-  # .md/.py/.txt/.json/.yaml/.pdf 等），绝不伪装扩展名、绝不静默减量。
+    # 契约与 DeepSeek 适配器完全一致：真文件经 CDP DOM.setFileInputFiles 交给
+    # 页面动态挂载的原生 input；「卡可见 ≠ 站点已读 ≠ 已发送」三层证据分离，
+    # 本方法只产出第一层。类型校验对页面活体 accept 清单（含
+    # .md/.py/.txt/.json/.yaml/.pdf 等），绝不伪装扩展名、绝不静默减量。
     @staticmethod
     def _menu_trigger_js(predicate: str) -> str:
         """「上传和工具」触发器 JS 的唯一构造点。predicate 为真时点击；
@@ -153,8 +150,8 @@ class GeminiAdapter(SiteAdapterBase):
             await self.s.eval_js(
                 self._menu_trigger_js("b.getAttribute('aria-expanded')==='true'"),
                 read_only=False)
-        except Exception:
-            pass  # best-effort 收尾；失败不掩盖主错误
+        except (CommandTimeout, ConditionContractError, CdpError, OSError) as exc:
+            self.log(f"[upload] close menu cleanup failed: {type(exc).__name__}: {exc}")
 
     async def _click_file_uploader(self) -> None:
         await self.s.eval_js(
@@ -219,8 +216,8 @@ class GeminiAdapter(SiteAdapterBase):
         校验/证据轮询在 dom_input 共享（deepseek 直连 input 与本菜单通路同用
         一份实现），此处只保留 Gemini 菜单通路特有步骤。"""
         files, clock, sleeper = upload_defaults(files, clock, sleeper)
-  # 期望计数按 stem 维度（卡层只显示 stem）：8 个同名文件必须出现 8 张卡，
-  # 1 张不算成功——与 deepseek 侧 expected 计数契约对齐，绝不静默减量。
+        # 期望计数按 stem 维度（卡层只显示 stem）：8 个同名文件必须出现 8 张卡，
+        # 1 张不算成功——与 deepseek 侧 expected 计数契约对齐，绝不静默减量。
         expected = tally(self._display_stem(f["name"]) for f in files)
         stems = sorted(expected)
         baseline = await self._attachment_chip_counts(stems)
@@ -233,7 +230,7 @@ class GeminiAdapter(SiteAdapterBase):
                 "(function(){return !!document.querySelector('" + self.FILE_INPUT_SELECTOR + "');})()",
                 timeout_s=6.0)
             info = await self._file_input_info()
-  # accept 列表可能滞后或不全，只记 warning 不预拒；实际投递结果与附件卡为准。
+            # accept 列表可能滞后或不全，只记 warning 不预拒；实际投递结果与附件卡为准。
             blocked = require_accept_allows(info.get("accept") or "", files, strict=False)
             if blocked:
                 self.log("[upload] accept precheck warning (non-blocking): %s not in %r"
@@ -242,9 +239,9 @@ class GeminiAdapter(SiteAdapterBase):
                                       selector=self.FILE_INPUT_SELECTOR)
             if not r["ok"]:
                 raise AttachmentUploadError(r["reason"], error_code="E_ATTACHMENT_NO_INPUT")
-  # setFileInputFiles 会触发站点即时处理（Angular 可能秒收菜单并移除瞬态
-  # input）；change/input 事件补投尽力而为——input 已消失即站点已自行处理，
-  # 最终证据只认附件卡增量，这里绝不硬性失败。
+            # setFileInputFiles 会触发站点即时处理（Angular 可能秒收菜单并移除瞬态
+            # input）；change/input 事件补投尽力而为——input 已消失即站点已自行处理，
+            # 最终证据只认附件卡增量，这里绝不硬性失败。
             ev = await dispatch_file_events(self.s, selector=self.FILE_INPUT_SELECTOR)
 
             async def count_cards() -> dict:
@@ -260,10 +257,9 @@ class GeminiAdapter(SiteAdapterBase):
             try:
                 await self.s.send_cdp_wait("Page.setInterceptFileChooserDialog",
                                            {"enabled": False}, timeout_s=5.0)
-            except Exception:
-                pass  # 收尾不掩盖主结果
+            except (CommandTimeout, ConditionContractError, CdpError, OSError) as exc:
+                self.log(f"[upload] reset file chooser intercept cleanup failed: {type(exc).__name__}: {exc}")
 
-  # ---- fine-grained hooks: discover / snapshot ----------------------------
     async def discover(self) -> dict:
         probe = r"""(function(){
             var editor=document.querySelector('.ql-editor.textarea');
@@ -312,7 +308,6 @@ class GeminiAdapter(SiteAdapterBase):
         stop = int(snapshot.get("stopVisible") or 0)
         return {"href": snapshot.get("href"), "stopVisible": stop, "terminal": stop == 0}
 
-  # ---- fine-grained hooks: type / click / bind -----------------------------
     async def type_prompt(self, prompt: str) -> dict:
         """Set the Quill editor via textContent + InputEvent (Gemini's
         send-button enable check reacts to these input events) and VERIFY
@@ -320,7 +315,7 @@ class GeminiAdapter(SiteAdapterBase):
         actual = await self.s.eval_js(
             f"""(function(){{var e=document.querySelector('.ql-editor.textarea');if(!e)return 'no-editor';"""
             f"""e.focus();e.textContent='';e.dispatchEvent(new InputEvent('input',{{bubbles:true,inputType:'deleteContent'}}));"""
-            f"""e.textContent={json.dumps(prompt)};e.dispatchEvent(new InputEvent('input',{{bubbles:true,inputType:'insertText',data:'prompt'}}));"""
+            f"""e.textContent={json.dumps(prompt)};e.dispatchEvent(new InputEvent('input',{{bubbles:true,inputType:'insertText',data:{json.dumps(prompt)}}}));"""
             f"""return e.textContent}})()""", timeout_s=15)
         if actual == "no-editor":
             return {"ok": False, "reason": "no-editor"}
@@ -328,14 +323,14 @@ class GeminiAdapter(SiteAdapterBase):
                 "reason": "" if actual == prompt else "editor content mismatch"}
 
     async def click_send(self) -> dict:
-  # Gemini's Angular controls take real mouse events (cdp_click). The
-  # button is only rendered when the editor has content.
-  # 可交互性门（点击前页面侧校验）：cdp_click 只证明坐标鼠标事件已投递，
-  # 不证明按钮可交互（可能被浮层遮挡、禁用或未绑定事件）。
-  # 点击前在页面侧校验：可见（rect 宽高>0）∧ 启用（无 disabled 且
-  # aria-disabled!=="true"）∧ 在布局中（offsetParent 非 null）；不可交互 →
-  # 返回 clicked:False + 具体原因（页面侧"未提交"实证，fail-fast 不吞），
-  # 调用方按既有语义落 not_sent / click_refused，绝不投递坐标。
+        # Gemini's Angular controls take real mouse events (cdp_click). The
+        # button is only rendered when the editor has content.
+        # 可交互性门（点击前页面侧校验）：cdp_click 只证明坐标鼠标事件已投递，
+        # 不证明按钮可交互（可能被浮层遮挡、禁用或未绑定事件）。
+        # 点击前在页面侧校验：可见（rect 宽高>0）∧ 启用（无 disabled 且
+        # aria-disabled!=="true"）∧ 在布局中（offsetParent 非 null）；不可交互 →
+        # 返回 clicked:False + 具体原因（页面侧"未提交"实证，fail-fast 不吞），
+        # 调用方按既有语义落 not_sent / click_refused，绝不投递坐标。
         cond = "(!!document.querySelector('button[aria-label=\"发送\"]')||!!document.querySelector('button[aria-label=\"Send\"]'))"
         got, _ = await self.s.wait_for_condition(cond, timeout_s=8)
         if not got:
@@ -368,18 +363,18 @@ class GeminiAdapter(SiteAdapterBase):
         elif isinstance(raw, dict):
             chk = raw
         if not chk.get("interactive"):
-  # 校验结果不可读同样拒绝（fail-closed）：没投递任何坐标 = 未提交，如实
-  # not_sent；绝不把"没校验到"当成"可点击"。
+            # 校验结果不可读同样拒绝（fail-closed）：没投递任何坐标 = 未提交，如实
+            # not_sent；绝不把"没校验到"当成"可点击"。
             why = str(chk.get("why") or "interactivity check unreadable")
             return {"clicked": False, "reason": "send button not interactive: %s" % why,
                     "interactivity": chk}
         sel = 'document.querySelector(\'button[aria-label="发送"]\')||document.querySelector(\'button[aria-label="Send"]\')'
         clicked = await cdp_click(self.s, sel)
         if not clicked:
-  # The button WAS rendered and interactive at check time, so cdp_click
-  # False means the mouse sequence lost its ack mid-flight (mousePressed
-  # may already have landed). Delivery is UNKNOWN — never report not_sent
-  # and never double-click; the caller reconciles by identity.
+            # The button WAS rendered and interactive at check time, so cdp_click
+            # False means the mouse sequence lost its ack mid-flight (mousePressed
+            # may already have landed). Delivery is UNKNOWN — never report not_sent
+            # and never double-click; the caller reconciles by identity.
             raise CommandTimeout("Gemini send click delivery unknown; never resending")
         return {"clicked": True, "reason": "cdp mouse sequence delivered"}
 
@@ -409,7 +404,6 @@ class GeminiAdapter(SiteAdapterBase):
             prior_assistant_keys=frozenset(k for k in (baseline.get("panelKeys") or []) if k),
         )
 
-  # ---- send + confirm receipt (coarse API, backend compatible) ----
     async def send_and_confirm(self, prompt: str, *, request_id: str,
                                baseline: dict | None = None) -> Binding:
         typed = await self.type_prompt(prompt)
@@ -533,7 +527,7 @@ class GeminiAdapter(SiteAdapterBase):
             if d.get("absent"):
                 adapter.log(f"[sample] absent why={d.get('why')} ourUqIdx={d.get('ourUqIdx')} "
                             f"panelCount={d.get('panelCount')} prefixCandidates={d.get('prefixCandidates')}")
-  # Prefix-only identity is refused, not guessed.
+                # Prefix-only identity is refused, not guessed.
                 if d.get("why") in ("ambiguous-prefix", "prefix-only-unverified"):
                     adapter.log(f"[sample] uq identity unverified: why={d.get('why')} "
                                 f"prefixCandidates={d.get('prefixCandidates')} (no prefix-only binding)")
@@ -547,9 +541,8 @@ class GeminiAdapter(SiteAdapterBase):
             foreign = self._url_frame(binding, d.get("url"), prompt_fp)
             if foreign is not None:
                 return foreign
-  # FAIL-CLOSED association: only
-  # FULL-text evidence (anchor-full / full) proves this turn's binding.
-            # Truncated anchor matches stay unverified until re-identified
+            # FAIL-CLOSED association: only FULL-text evidence (anchor-full / full)
+            # proves this turn's binding; truncated anchor matches stay unverified.
             association = "verified" if d.get("matchKind") in (
                 "anchor-full", "full", "full-stripped",
                 "full-compact", "anchor-bounds") else "unverified"
@@ -608,20 +601,73 @@ class GeminiAdapter(SiteAdapterBase):
         return None
 
 
+_VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img",
+    "input", "link", "meta", "param", "source", "track", "wbr",
+})
+_CHROME_ANCESTOR_TAGS = frozenset({"button", "mat-icon"})
+_CHROME_ANCESTOR_ROLES = frozenset({"button", "menuitem"})
+_CHROME_ANCESTOR_CLASSES = frozenset({
+    "icon-button", "copy-button", "menu-icon", "toolbar-icon", "action-icon", "mat-icon",
+})
+_ICON_SVG_CLASSES = frozenset({
+    "icon", "mat-icon", "google-symbols",
+    "icon-button", "copy-button", "menu-icon", "toolbar-icon", "action-icon", "svg-icon",
+})
+
+
+def _is_chrome_ancestor(tag: str, attrs: str) -> bool:
+    if tag in _CHROME_ANCESTOR_TAGS:
+        return True
+    role_match = re.search(r'\brole\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', attrs, flags=re.IGNORECASE)
+    if role_match:
+        role = (role_match.group(1) or role_match.group(2) or "").strip().lower()
+        if role in _CHROME_ANCESTOR_ROLES:
+            return True
+    cls_match = re.search(r'\bclass\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', attrs, flags=re.IGNORECASE)
+    if cls_match:
+        cls = (cls_match.group(1) or cls_match.group(2) or "").lower()
+        if set(cls.replace(",", " ").split()) & _CHROME_ANCESTOR_CLASSES:
+            return True
+    return False
+
+
 def _clean_gemini_panel_html(html: str) -> str:
     """Strip Gemini UI chrome buttons and icon SVGs while preserving content SVGs and .katex math."""
-    out = re.sub(r'<button\b[^>]*>.*?</button>', '', html, flags=re.DOTALL)
+    out = re.sub(r"<button\b[^>]*>.*?</button>", "", html, flags=re.DOTALL | re.IGNORECASE)
+    out = re.sub(r"<mat-icon\b[^>]*>.*?</mat-icon>", "", out, flags=re.DOTALL | re.IGNORECASE)
 
-    def _is_chrome_svg(match):
+    tag_re = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9:-]*)([^>]*)>")
+    svg_cls_re = re.compile(r'<svg\b[^>]*\bclass\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', flags=re.IGNORECASE)
+    parts: list[str] = []
+    stack: list[tuple[str, bool]] = []
+    pos = 0
+
+    for match in re.finditer(r"<svg\b[^>]*>.*?</svg>", out, flags=re.DOTALL | re.IGNORECASE):
+        segment = out[pos:match.start()]
+        for tag_match in tag_re.finditer(segment):
+            closing, raw_tag, attrs = tag_match.groups()
+            tag = raw_tag.lower()
+            if closing:
+                for i in range(len(stack) - 1, -1, -1):
+                    if stack[i][0] == tag:
+                        del stack[i:]
+                        break
+            elif not attrs.rstrip().endswith("/") and tag not in _VOID_HTML_TAGS:
+                stack.append((tag, _is_chrome_ancestor(tag, attrs)))
+        parts.append(segment)
+
         svg = match.group(0)
-        cls_match = re.search(r'<svg\b[^>]*\bclass\s*=\s*"([^"]*)"', svg)
-        cls = (cls_match.group(1) if cls_match else '').lower()
-  # Whole-token match, not substrings: a content svg whose class merely
-  # contains a chrome hint (e.g. 'interaction-plot' ~ 'action') must survive.
-        tokens = set(cls.replace(',', ' ').split())
-        chrome_tokens = {'icon', 'button', 'toolbar', 'menu', 'action',
-                         'icon-button', 'copy-button', 'menu-icon',
-                         'toolbar-icon', 'action-icon'}
-        return '' if tokens & chrome_tokens else svg
+        cls_match = svg_cls_re.search(svg)
+        cls = (cls_match.group(1) or cls_match.group(2) or "").lower() if cls_match else ""
+        # Require either a chrome ancestor control or an explicit icon-only class;
+        # generic words like 'menu' or 'action' alone may belong to diagram SVGs.
+        tokens = set(cls.replace(",", " ").split())
+        if any(is_chrome for _, is_chrome in stack) or (tokens & _ICON_SVG_CLASSES):
+            pass
+        else:
+            parts.append(svg)
+        pos = match.end()
 
-    return re.sub(r'<svg\b[^>]*>.*?</svg>', _is_chrome_svg, out, flags=re.DOTALL)
+    parts.append(out[pos:])
+    return "".join(parts)

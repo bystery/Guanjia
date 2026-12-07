@@ -7,7 +7,7 @@ import { dirname, join } from 'path';
 
 const PERMISSION_MODES = ['bypass_permissions', 'accept_edits'];
 
-export function capturePartial(adapter, out) {
+function capturePartial(adapter, out) {
   if (!adapter || typeof adapter.getPartialReply !== 'function') return;
   const partial = adapter.getPartialReply() || '';
   if (typeof partial !== 'string' || !partial) return;
@@ -20,7 +20,7 @@ export function capturePartial(adapter, out) {
   }
 }
 
-export function classifyTurnError(err, out) {
+function classifyTurnError(err, out) {
   if (['E_ACCOUNT_AUTH_REQUIRED', 'E_ACCOUNT_MODEL_UNAVAILABLE', 'E_MANAGED_ACCOUNT_CHANGED',
        'E_BACKEND_UNAVAILABLE', 'E_QODER_CREDENTIAL_CODEC',
        'E_BACKEND_TRANSIENT'].includes(err?.code)) {

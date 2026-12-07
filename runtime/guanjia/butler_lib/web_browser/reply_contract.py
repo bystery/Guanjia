@@ -38,8 +38,8 @@ class Binding:
     request_id: str
     user_message_id: str
     prior_reply_ids: frozenset[str] = field(default_factory=frozenset)
-  # --- identity triple extension (adapters populate; optional so the
-  # existing positional/keyword construction stays compatible) ---
+    # Identity triple extension (adapters populate; optional so the
+    # existing positional/keyword construction stays compatible).
     assistant_key: str | None = None  # expected native assistant node key
     text_sha256: str | None = None  # expected reply text sha (if known)
     prior_assistant_keys: frozenset[str] = field(default_factory=frozenset)
@@ -61,7 +61,7 @@ class ReplyFrame:
     status: str  # generating / completed / unknown / error / interrupted
     completion_evidence: dict | None = None
     content_preserved: bool = False  # adapter must check the extraction outcome
-  # --- identity triple + association extension ---
+    # Identity triple + association extension
     assistant_key: str | None = None  # native assistant node key (e.g. data-virtual-list-item-key)
     text_sha256: str | None = None  # sha256 of text (reply_text_sha256); integrity-checked
     association: str | None = None  # None/verified=bound; lost/unverified=fail-closed
@@ -80,7 +80,7 @@ class ReplyResult:
     reply_id: str | None
     reason: str
     raw_html: str = ""
-  # --- evidence + identity carried back for the backend / EvidenceStore ---
+    # Evidence + identity carried back for the backend / EvidenceStore
     content_preserved: bool = False
     completion_evidence: dict | None = None
     assistant_key: str | None = None
@@ -108,8 +108,8 @@ async def collect_reply(sample, binding: Binding, *, timeout_s=120, interval_s=0
         except TimeoutError:
             frame = None
         if frame is None:
-  # Association evidence temporarily gone (unreadable probe) -> wait for
-  # re-identification. "读不到" != "没变化": never accumulate stability.
+            # Association evidence temporarily gone (unreadable probe) -> wait for
+            # re-identification. "读不到" != "没变化": never accumulate stability.
             stable, candidate = 0, None
             reason = "association evidence temporarily unavailable; waiting for re-identification"
         elif not isinstance(frame, ReplyFrame):
@@ -117,8 +117,8 @@ async def collect_reply(sample, binding: Binding, *, timeout_s=120, interval_s=0
         elif frame.conversation_id != binding.conversation_id:
             raise ReplyContractError("browser conversation changed while collecting")
         elif frame.association in _ASSOCIATION_FAIL:
-  # FAIL-CLOSED: association not established. Even a non-empty reply is
-  # refused — never fill this turn with historical/unassociated text.
+            # FAIL-CLOSED: association not established. Even a non-empty reply is
+            # refused — never fill this turn with historical/unassociated text.
             stable, candidate = 0, None
             reason = ("reply association unverified; refusing historical/non-empty fill"
                       if frame.association == "unverified"
@@ -143,8 +143,8 @@ async def collect_reply(sample, binding: Binding, *, timeout_s=120, interval_s=0
             if (current_key is not None and frame.assistant_key is not None
                     and frame.assistant_key != current_key):
                 raise ReplyContractError("assistant identity changed inside one request")
-  # Association is proven for this frame: only a bound frame may become
-  # the partial reply carried back on an incomplete outcome.
+            # Association is proven for this frame: only a bound frame may become
+            # the partial reply carried back on an incomplete outcome.
             reason = "deadline reached without a confirmed complete reply"
             current_id, last = frame.reply_id, frame
             if frame.assistant_key is not None:

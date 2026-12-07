@@ -26,6 +26,33 @@ def normalized_path(value) -> str | None:
         return None
 
 
+def canonical_display(cwd) -> str | None:
+    """Resolve a workspace path to its canonical display path (preserving filesystem casing)."""
+    if isinstance(cwd, os.PathLike):
+        cwd = os.fspath(cwd)
+    if not isinstance(cwd, str) or not cwd.strip():
+        return None
+    resolved = realpath(cwd)
+    if resolved is not None:
+        return resolved
+    try:
+        return str(Path(cwd).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def canonical_cwd(cwd) -> str | None:
+    """Normalize a workspace path into a comparison key (case-folded on Windows)."""
+    display = canonical_display(cwd)
+    return os.path.normcase(display) if display is not None else None
+
+
+def same_cwd(left, right) -> bool:
+    """Compare two workspace paths after realpath resolution and OS case normalization."""
+    a, b = canonical_cwd(left), canonical_cwd(right)
+    return a is not None and a == b
+
+
 def realpath(path) -> str | None:
     raw = str(path)
     if ntpath.splitdrive(raw)[0] and not os.path.isabs(raw):
@@ -37,7 +64,7 @@ def realpath(path) -> str | None:
             resolved = os.path.realpath(ancestor, strict=True)
             return os.path.normpath(os.path.join(resolved, *reversed(missing)))
         except FileNotFoundError:
-  # A broken link can acquire a target later. Treat it as unresolved.
+            # A broken link can acquire a target later. Treat it as unresolved.
             if os.path.lexists(ancestor):
                 return None
             parent, leaf = os.path.split(ancestor)

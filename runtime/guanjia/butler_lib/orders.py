@@ -12,7 +12,7 @@ from pathlib import Path
 from . import executor_policy, parent_chain, runs_store
 from .backend_runtime import NODE
 from .backends import REGISTRY, backend_name
-from .path_security import anchor_path, within
+from .path_security import anchor_path, canonical_display, within
 from .runtime_config import runs_root
 from .tool_errors import ToolError
 
@@ -70,7 +70,7 @@ def build_order(
     rid = new_run_id() if run_id is None else run_id
     if not parent_chain.RUN_ID_RE.fullmatch(rid):
         raise ValueError(f"E_BAD_RUN_ID: {rid!r}")
-    resolved_dir = Path(task_dir).resolve()
+    resolved_dir = Path(canonical_display(task_dir) or Path(task_dir).resolve())
     root = runs_root()
     order: dict = {
         "runId": rid,
@@ -135,6 +135,7 @@ def build_and_validate_order(fields: dict, cwd: Path, *, backend: str | None,
                              pinned_backend: str | None = None, mode=None, run_id=None, tag="") -> dict:
     from . import project_rules
 
+    cwd = Path(canonical_display(cwd) or Path(cwd).resolve())
     goal = fields.get("goal")
     if not isinstance(goal, str) or not goal.strip():
         raise ToolError("E_BAD_GOAL", "任务目标必须是非空文字")

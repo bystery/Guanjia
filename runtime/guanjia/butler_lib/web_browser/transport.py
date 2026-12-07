@@ -50,13 +50,6 @@ def browser_ready() -> bool:
         return ready
 
 
-def clear_ready_cache() -> None:
-    """Drop the shared readiness snapshot before a check that must see live state."""
-    global _ready_cache
-    with _ready_lock:
-        _ready_cache = None
-
-
 def _probe_ready() -> bool:
     try:
         version = json.loads(_http(debug_port(), "GET", "/json/version", 2.0))

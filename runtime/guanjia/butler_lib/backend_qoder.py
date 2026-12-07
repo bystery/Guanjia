@@ -152,8 +152,8 @@ def _run(command: tuple[InstallPath, ...], product: str,
     cfg = _turn_cfg(cwd, run_dir, profile, profile.get("effort", "product_default"),
                     timeout_s, command, product, native_profile)
     cfg["prompt"] = prompt
-  # 驱动等待：None=完成驱动（协议桥 等原生 result 事件，无任务截止）；
-  # 显式预算仅作为本地观察窗口，保留收尾宽限。
+    # 驱动等待：None=完成驱动（协议桥 等原生 result 事件，无任务截止）；
+    # 显式预算仅作为本地观察窗口，保留收尾宽限。
     result = run_driver(_TURN_DRIVER, run_dir / _TURN_CONFIG, cfg,
                         None if timeout_s is None else timeout_s + 60)
     result = _qoder_receipt(result, cfg)

@@ -24,7 +24,7 @@ from .journal import (RECONCILABLE_STATES, DuplicateSendError, SendJournal,
                       duplicate_guard, is_terminal)
 from .lifecycle_models import (
     STATUS_BLOCKED, STATUS_FAILED, STATUS_FINISHED, STATUS_INTERRUPTED,
-    STATUS_OBSERVATION_UNKNOWN, AttachmentUnsupportedError, LifecycleAdapter,
+    STATUS_OBSERVATION_UNKNOWN,
     LifecycleResult, _FrameRecorder, _has,
 )
 from .reply_contract import Binding, collect_reply
@@ -80,8 +80,8 @@ class ChatLifecycle:
         self.stable_samples = stable_samples
         self.probe_timeout_s = probe_timeout_s
         self._on_bound = on_bound
-  # Local safety cap for attachments; a site adapter may declare a smaller
-  # known limit via upload_capability["max_file_size"].
+        # Local safety cap for attachments; a site adapter may declare a smaller
+        # known limit via upload_capability["max_file_size"].
         self._attachments = _att.AttachmentContext(
             adapter, self._result, self._log, clock, sleeper,
             attachment_max_bytes, upload_timeout_s, upload_interval_s,
@@ -112,8 +112,8 @@ class ChatLifecycle:
                 return self._unknown(journal, "E_INTERNAL",
                                      "%s: %s" % (type(exc).__name__, exc), request_id=request_id)
             if isinstance(exc, ConditionContractError):
-  # 页面契约未满足（未登录/弹窗/DOM 未就绪）= 页面状态阻挡，不是内部
-  # bug：如实 not_sent + 可操作提示，不误导用户"重试内部错误"。
+                # 页面契约未满足（未登录/弹窗/DOM 未就绪）= 页面状态阻挡，不是内部
+                # bug：如实 not_sent + 可操作提示，不误导用户"重试内部错误"。
                 return self._result(STATUS_BLOCKED, "E_BROWSER_BLOCKED",
                                     "%s: %s" % (type(exc).__name__, exc), request_id=request_id)
             return self._result(STATUS_BLOCKED, "E_INTERNAL",
@@ -253,7 +253,7 @@ class ChatLifecycle:
                                             "editor content mismatch (verbatim verify failed)",
                                             request_id=request_id, journal=journal)
 
-  # CLICK前写 submitting：崩溃窗口只对账，不重发
+        # CLICK前写 submitting：崩溃窗口只对账，不重发
         journal.transition("submitting", submittingAt=self._clock())
         self._log(journal, "submitting persisted BEFORE click")
         try:
@@ -273,11 +273,11 @@ class ChatLifecycle:
         user_ref, accept_err = await self._await_acceptance(journal, prompt)
         if user_ref is None:
             if accept_err is not None and accept_err[0] == "E_CHAT_MISMATCH":
-  # 会话切换已被页面证实：补 click 可能把消息发进错误会话，绝不重试。
+                # 会话切换已被页面证实：补 click 可能把消息发进错误会话，绝不重试。
                 return None, None, self._unknown(journal, accept_err[0], accept_err[1],
                                                  request_id=request_id)
-  # 确认失败不立即落 unknown：先做"有门补 click"（同一次发送尝试内的确认
-  # 重试，journal 停留在 submitted；任一门不满足立即放弃，绝不盲发）。
+            # 确认失败不立即落 unknown：先做"有门补 click"（同一次发送尝试内的确认
+            # 重试，journal 停留在 submitted；任一门不满足立即放弃，绝不盲发）。
             user_ref, accept_err, send_evidence = await self._gated_retry_acceptance(
                 journal, prompt, carry_err=accept_err)
             if user_ref is None:
@@ -298,15 +298,15 @@ class ChatLifecycle:
                                              "adapter lacks bind_turn; cannot observe without sending",
                                              request_id=request_id)
         binding = await adapter.bind_turn(user_ref, prompt=prompt, request_id=request_id, baseline=baseline)
-  # native observed key first; the association token only fills sites
-  # without a native user key (record_identity merges into userMessage)
+        # native observed key first; the association token only fills sites
+        # without a native user key (record_identity merges into userMessage)
         self._record_identity(journal, user_msg_id=user_ref.get("key") or binding.user_message_id)
         return binding, user_ref, None
 
     async def _send_coarse(self, journal: SendJournal, prompt: str, request_id: str,
                            baseline: dict) -> Tuple[Optional[Binding], Optional[Dict], Optional[LifecycleResult]]:
         adapter = self.adapter
-  # submitting BEFORE send_and_confirm (the click happens inside it)
+        # submitting BEFORE send_and_confirm (the click happens inside it)
         journal.transition("submitting", submittingAt=self._clock())
         self._log(journal, "submitting persisted BEFORE send_and_confirm")
         try:
@@ -318,9 +318,9 @@ class ChatLifecycle:
                                              request_id=request_id)
         except Exception as exc:
             if getattr(exc, "not_sent", False) or isinstance(exc, ConditionContractError):
-  # Existing adapters raise ConditionContractError only for pre-click
-  # page-contract failures (editor mismatch / button not enabled /
-  # not clickable) — page-side proof of NOT submitted.
+                # Existing adapters raise ConditionContractError only for pre-click
+                # page-contract failures (editor mismatch / button not enabled /
+                # not clickable) — page-side proof of NOT submitted.
                 journal.transition("not_sent", lastError="E_SEND_NOT_SUBMITTED",
                                    sendError="%s: %s" % (type(exc).__name__, exc))
                 return None, None, self._result(STATUS_BLOCKED, "E_SEND_NOT_SUBMITTED", str(exc),
@@ -330,8 +330,8 @@ class ChatLifecycle:
                                              % (type(exc).__name__, exc, self._delivery_unknown_note(journal)),
                                              request_id=request_id)
         journal.transition("submitted", clickedAt=self._clock())
-  # The returned Binding IS the native-acceptance proof: existing adapters
-  # confirm this turn's user message in the DOM before returning it.
+        # The returned Binding IS the native-acceptance proof: existing adapters
+        # confirm this turn's user message in the DOM before returning it.
         user_ref = {"key": binding.user_message_id, "index": None,
                     "textSha256": sha256_text(prompt), "via": "send_and_confirm"}
         journal.transition("native_accepted", acceptedAt=self._clock(), userMessage=user_ref)
@@ -345,8 +345,8 @@ class ChatLifecycle:
     INLINE_TEXT_MAX_FILES = _att.INLINE_TEXT_MAX_FILES
 
     def _record_identity(self, journal: SendJournal, **fields: Any) -> None:
-  # SendJournal.record_identity is the authority; the fallback keeps
-  # the same identity fields in the journal for journals without the method.
+        # SendJournal.record_identity is the authority; the fallback keeps
+        # the same identity fields in the journal for journals without the method.
         fields = {k: v for k, v in fields.items() if v is not None}
         if not fields:
             return
@@ -376,8 +376,8 @@ class ChatLifecycle:
             try:
                 snap = await self._snapshot()
             except Exception as exc:
-  # 探针异常必须就地 fail-closed：继续等 deadline，由上层落
-  # observation_unknown；绝不因一次探测失败就重发消息。
+                # 探针异常必须就地 fail-closed：继续等 deadline，由上层落
+                # observation_unknown；绝不因一次探测失败就重发消息。
                 self._log(journal, "acceptance probe error (fail closed): %r" % (exc,))
             if snap is not None:
                 mismatch = self._chat_mismatch(journal, snap.get("href"))
@@ -387,8 +387,8 @@ class ChatLifecycle:
                 if ref is not None:
                     ref["observedAt"] = self._clock()
                     return ref, None
-  # 文本身份匹配失败（站点截断/加标签/重组 DOM）后，用"编辑器已清空 +
-  # 面板/助手节点新增"双条件兜底；单条件或未增长一律不成立。
+                # 文本身份匹配失败（站点截断/加标签/重组 DOM）后，用"编辑器已清空 +
+                # 面板/助手节点新增"双条件兜底；单条件或未增长一律不成立。
                 base = (journal.data.get("baseline") or {}).get("adapter") or {}
                 effect = _page_effect_ref(base, snap, sha256_text(prompt))
                 if effect is not None:
@@ -396,9 +396,9 @@ class ChatLifecycle:
                     self._log(journal, "native acceptance via page effect (index=%s)"
                               % (effect["index"],))
                     return effect, None
-  # 第三信号回退：前两路未命中时，"会话标题较点击前基线变化
-  # 且 编辑器已清空"同时成立才认定送达。标题变化也可能来自无关 UI，双条件缺一
-  # 不可，绝不放宽为单条件；旧 journal/旧适配器无 title 字段时本信号自然不成立。
+                # 第三信号回退：前两路未命中时，"会话标题较点击前基线变化
+                # 且 编辑器已清空"同时成立才认定送达。标题变化也可能来自无关 UI，双条件缺一
+                # 不可，绝不放宽为单条件；旧 journal/旧适配器无 title 字段时本信号自然不成立。
                 title_ref = _title_change_ref(base, snap, sha256_text(prompt))
                 if title_ref is not None:
                     title_ref["observedAt"] = self._clock()
@@ -463,8 +463,8 @@ class ChatLifecycle:
             if not verdict["allowed"]:
                 decision = "gate_blocked"
                 break
-  # 门过零延迟立即点击：这里绝不能再有任何 sleep——门刚看过页面，越快点
-  # 越能保证门数据与点击瞬间一致。
+            # 门过零延迟立即点击：这里绝不能再有任何 sleep——门刚看过页面，越快点
+            # 越能保证门数据与点击瞬间一致。
             try:
                 click = await self.adapter.click_send()
             except Exception as exc:
@@ -548,7 +548,7 @@ class ChatLifecycle:
                                      "chatId": new_id or ident_now.get("chatId")})
         status = getattr(result, "status", "")
         if cancel_clicked and status == "completed":
-  # 站点终态由用户取消点击触发：按取消落账（部分内容保留），不冒充完成。
+            # 站点终态由用户取消点击触发：按取消落账（部分内容保留），不冒充完成。
             journal.transition("interrupted", lastError="E_CANCEL_REQUESTED",
                                terminal=self._frame_terminal(recorder))
             return self._result(STATUS_INTERRUPTED, "E_CANCEL_REQUESTED",
@@ -578,9 +578,9 @@ class ChatLifecycle:
                                 request_id=request_id, journal=journal, recovered=recovered,
                                 reply_text=getattr(result, "text", ""), raw_html=getattr(result, "raw_html", ""),
                                 site_terminal=self._frame_terminal(recorder))
-  # incomplete: local observation budget exhausted — NOT a site failure.
-  # 先做一次只读回读补证（不点取消、不重发）：回答常常恰好在预算边界完成，
-  # 直接判 unknown 会把"已生成"误报成失败。回读仍不成立才落 delivery_uncertain。
+        # incomplete: local observation budget exhausted — NOT a site failure.
+        # 先做一次只读回读补证（不点取消、不重发）：回答常常恰好在预算边界完成，
+        # 直接判 unknown 会把"已生成"误报成失败。回读仍不成立才落 delivery_uncertain。
         readback = await self._readback_after_budget(sample, binding, journal)
         rb_status = getattr(readback, "status", "") if readback is not None else ""
         best_text = getattr(readback, "text", "") if readback is not None else ""
@@ -589,8 +589,8 @@ class ChatLifecycle:
         best_html = getattr(readback, "raw_html", "") if readback is not None else ""
         if not best_html:
             best_html = getattr(result, "raw_html", "")
-  # 用户取消后不能落 delivery_uncertain（远端已按请求停）；保留已生成内容，
-  # 明确按 interrupted 收口。回读只读，绝不再次点击取消。
+        # 用户取消后不能落 delivery_uncertain（远端已按请求停）；保留已生成内容，
+        # 明确按 interrupted 收口。回读只读，绝不再次点击取消。
         if cancel_clicked:
             journal.transition("interrupted", lastError="E_CANCEL_REQUESTED",
                                terminal=self._frame_terminal(recorder))
@@ -661,7 +661,7 @@ class ChatLifecycle:
         frame = recorder.last
         ident = (MessageIdentity.from_frame(frame, chat_id) if frame is not None
                  else MessageIdentity(chat_id, str(getattr(result, "reply_id", "") or ""), reply_sha))
-  # extended ReplyResult carries the verified native identity; prefer it
+        # extended ReplyResult carries the verified native identity; prefer it
         result_key = getattr(result, "assistant_key", None)
         result_sha = getattr(result, "text_sha256", None)
         if result_key or result_sha:
@@ -695,7 +695,7 @@ class ChatLifecycle:
                 data_for_evidence, status=STATUS_FINISHED, reply_sha256=reply_sha,
                 reply_length=len(text), content_preserved=bool(content_preserved),
                 terminal=terminal, identity=ident.to_dict()))
-  # journal only claims observed AFTER evidence is persisted + verified
+        # journal only claims observed AFTER evidence is persisted + verified
         journal.transition("observed", observedAt=observed_at, assistantMessage=assistant_message,
                            terminal=terminal, replyPath=reply_path, replySha256=reply_sha,
                            contentPreserved=bool(content_preserved), warnings=warnings)
@@ -711,7 +711,7 @@ class ChatLifecycle:
                             warnings=warnings,
                             observation={"polls": recorder.polls, "cursor": self._cursor(journal, recorder)})
 
-  # -- recovery (NEVER sends) ----------------------------------------------
+    # recovery (NEVER sends)
 
     def _normalize_journal(self, journal: Union[SendJournal, str, Path, Dict, None]) -> Optional[SendJournal]:
         if journal is None:
@@ -742,9 +742,9 @@ class ChatLifecycle:
                                 "journal state 'prepared' proves nothing was submitted; a fresh run may send",
                                 request_id=rid, journal=journal, recovered=True, resend_allowed=True)
         if state == "not_sent":
-  # not_sent 是"已证明未提交"的终态，但它的 lastError 才是用户需要看到的
-  # 真因（如 E_ATTACHMENT_DROPPED）。恢复只对账，绝不能把原始附件错误覆盖成
-  # 泛化的 E_RESUME_NOT_APPLICABLE，让用户误以为只是"不能续跑"。
+            # not_sent 是"已证明未提交"的终态，但它的 lastError 才是用户需要看到的
+            # 真因（如 E_ATTACHMENT_DROPPED）。恢复只对账，绝不能把原始附件错误覆盖成
+            # 泛化的 E_RESUME_NOT_APPLICABLE，让用户误以为只是"不能续跑"。
             original = str(journal.data.get("lastError") or "E_RESUME_NOT_APPLICABLE")
             detail = str(journal.data.get("attachmentError")
                          or "该轮未提交（not_sent）；可重新派工")
@@ -758,7 +758,7 @@ class ChatLifecycle:
                                 "journal state %r cannot be reconciled" % state,
                                 request_id=rid, journal=journal, recovered=True)
 
-  # state >= submitting: reconcile the ORIGINAL chat by identity, never resend.
+        # state >= submitting: reconcile the ORIGINAL chat by identity, never resend.
         snap = await self._snapshot()
         if snap is not None:
             mismatch = self._chat_mismatch(journal, snap.get("href"))
@@ -779,7 +779,7 @@ class ChatLifecycle:
                                  request_id=rid, recovered=True)
         if state in ("submitting", "submitted", "observation_unknown"):
             if journal.state == "submitting":
-  # reconciliation PROVES the click landed (user message in DOM)
+                # reconciliation PROVES the click landed (user message in DOM)
                 journal.transition("submitted", reconciled=True,
                                    submittedAt=journal.data.get("submittedAt") or self._clock())
             journal.transition("native_accepted", acceptedAt=journal.data.get("acceptedAt") or self._clock(),
@@ -851,7 +851,7 @@ class ChatLifecycle:
         if chat_id and chat_id != ident.get("chatId"):
             ident["chatId"] = chat_id
         journal.update(identity=ident)
-  # home -> real conversation jump must update the persisted identity
+        # home -> real conversation jump must update the persisted identity
         self._record_identity(journal, url=ident.get("chatUrl"), chat_id=ident.get("chatId"),
                               target_id=ident.get("targetId"))
 
@@ -956,6 +956,6 @@ async def recover(journal: Union[SendJournal, str, Path, Dict, None], adapter: A
 
 __all__ = [
     "STATUS_FINISHED", "STATUS_OBSERVATION_UNKNOWN", "STATUS_BLOCKED", "STATUS_FAILED", "STATUS_INTERRUPTED",
-    "AttachmentUnsupportedError", "AttachmentUploadError",
-    "LifecycleAdapter", "LifecycleResult", "ChatLifecycle", "recover",
+    "AttachmentUploadError",
+    "LifecycleResult", "ChatLifecycle", "recover",
 ]

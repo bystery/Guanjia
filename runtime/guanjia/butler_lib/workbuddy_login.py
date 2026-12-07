@@ -10,7 +10,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
-from .account_login import BrowserLogin, LoginFailure, report_failure, reported_failure
+from .account_login import BrowserLogin, LoginFailure, reported_failure, retry_transient_http
 from .storage import write_json
 from .workbuddy_credentials import NoRedirect, claims, identity, token_from_config
 
@@ -42,15 +42,11 @@ def _validated_session(region, state, data):
     if (not isinstance(token, str) or not token.isascii() or not token
             or any(char.isspace() for char in token) or data.get("domain") != host):
         raise ValueError("WorkBuddy authentication response did not match the requested product")
-    for attempt in range(3):
-        try:
-            profile = _request(region, "login/account", query={"state": state},
-                               headers={"Authorization": "Bearer " + token, "X-Domain": host})
-            break
-        except (URLError, TimeoutError) as exc:
-            if attempt == 2 or (isinstance(exc, HTTPError) and exc.code not in (408, 429) and exc.code < 500):
-                raise
-            time.sleep(1)
+    profile = retry_transient_http(
+        lambda: _request(region, "login/account", query={"state": state},
+                         headers={"Authorization": "Bearer " + token, "X-Domain": host}),
+        delay_s=1.0,
+    )
     account = profile.get("data") or {}
     uid = account.get("uid")
     if (profile.get("code") not in (0, 200) or account.get("domain") not in (None, "", host)
@@ -114,14 +110,6 @@ def run(region: str, directory: Path, template: Path) -> None:
     raise LoginFailure("expired")
 
 
-def _run_process(region: str, directory: Path, template: Path) -> None:
-    try:
-        run(region, directory, template)
-    except LoginFailure as exc:
-        report_failure(exc.code)
-        raise SystemExit(1) from None
-
-
 def browser_login(region, cli):
     def launch(directory):
         directory.chmod(0o700)
@@ -129,8 +117,9 @@ def browser_login(region, cli):
         root = str(Path(__file__).resolve().parents[1])
         entry = (
             "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
-            "from butler_lib.workbuddy_login import _run_process; "
-            "_run_process(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))"
+            "from butler_lib.account_login import run_login_process; "
+            "from butler_lib.workbuddy_login import run; "
+            "run_login_process(run, sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))"
         )
         return [sys.executable, "-u", "-c", entry, root, region, str(directory), str(template)], dict(os.environ)
 

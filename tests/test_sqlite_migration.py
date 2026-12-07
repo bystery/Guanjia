@@ -54,7 +54,7 @@ class SqliteStorageTests(unittest.TestCase):
         self.assertEqual(pool[0]["account"], "acct-a")
 
         dispatch_queue.set_config({"maxConcurrency": 6, "scaffolds": {"codex": {"maxAccountInFlight": 3}}})
-        cfg = dispatch_queue.config_read()
+        cfg = dispatch_queue.snapshot()["config"]
         self.assertEqual(cfg["maxConcurrency"], 6)
         self.assertEqual(cfg["scaffolds"]["codex"]["maxAccountInFlight"], 3)
 

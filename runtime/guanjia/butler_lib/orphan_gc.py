@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import stat
+import sys
 import time
+import traceback
 from pathlib import Path
 
 from . import db, fs_safety, process_usage
@@ -41,9 +44,7 @@ _PATH_KEYS = frozenset({
 })
 
 
-# ---------------------------------------------------------------------------
 # 基础判定
-# ---------------------------------------------------------------------------
 
 def _tree_stats(path: Path, latest: float) -> tuple[int, float, str]:
     total = 0
@@ -63,9 +64,7 @@ def _tree_stats(path: Path, latest: float) -> tuple[int, float, str]:
     return total, latest, kind
 
 
-# ---------------------------------------------------------------------------
 # 引用索引（账号池 / 登录登记 / run 证据）
-# ---------------------------------------------------------------------------
 
 class _References:
     """(backend, ref) 到引用来源的映射；backend 为 None 表示来源未标明执行者。"""
@@ -166,8 +165,11 @@ def _reference_index(data_dir: Path) -> _References:
                     ref = _ref(row["account"])
                     if ref:
                         refs.add(backend, ref, "run 证据")
-        except Exception as exc:
-            refs.failures.append(f"guanjia.db: {exc}")
+        except (sqlite3.Error, ValueError, OSError) as exc:
+            refs.failures.append(f"guanjia.db: {type(exc).__name__}: {exc}")
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            raise
     enrollments = data_dir / "login-enrollments"
     if enrollments.is_dir() and not _is_link(enrollments):
         try:
@@ -207,9 +209,7 @@ def _reference_index(data_dir: Path) -> _References:
     return refs
 
 
-# ---------------------------------------------------------------------------
 # 进程占用（psutil；pid_source 供测试注入）
-# ---------------------------------------------------------------------------
 
 class _LazyRecords:
     """单轮扫描只取一次进程快照（psutil 全表遍历是秒级开销）。"""
@@ -226,9 +226,7 @@ class _LazyRecords:
         return self._records
 
 
-# ---------------------------------------------------------------------------
 # 候选判定
-# ---------------------------------------------------------------------------
 
 def _evaluate(backend: str, ref: str, path: Path, backend_root: Path,
               refs: _References, cutoff: float, now: float,
@@ -269,9 +267,7 @@ def _evaluate(backend: str, ref: str, path: Path, backend_root: Path,
     return verdict
 
 
-# ---------------------------------------------------------------------------
 # 重试台账
-# ---------------------------------------------------------------------------
 
 def _read_retry(data_dir: Path) -> list[dict]:
     document = db.get_kv(RETRY_KEY, {"entries": []}, base_dir=data_dir)
@@ -300,9 +296,7 @@ def _write_retry(data_dir: Path, entries: list[dict]) -> None:
     db.set_kv(RETRY_KEY, {"schema": RETRY_SCHEMA, "entries": entries}, base_dir=data_dir)
 
 
-# ---------------------------------------------------------------------------
 # 主入口
-# ---------------------------------------------------------------------------
 
 def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = False,
                   now: float | None = None, pid_source=None) -> dict:

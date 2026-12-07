@@ -246,9 +246,9 @@ def _execution_profile(adapter, options: dict, account) -> dict:
                        managedPreviousRunId=options.get("managedPreviousRunId"),
                        round=options.get("round"))
     elif adapter.reply_only:
-  # 网页继续对话不是 managed CLI 会话（reply_only 无 managed_run，
-  # continueFrom/managedSession 不适用）：order 携带 conversationId/targetId
-  # 直接透传。conversationId 即已记录的会话 URL（nativeSessionId 语义）。
+        # 网页继续对话不是 managed CLI 会话（reply_only 无 managed_run，
+        # continueFrom/managedSession 不适用）：order 携带 conversationId/targetId
+        # 直接透传。conversationId 即已记录的会话 URL（nativeSessionId 语义）。
         conversation = options.get("conversationId") or options.get("nativeSessionId")
         if conversation:
             profile["nativeSessionId"] = conversation
@@ -581,8 +581,8 @@ def orchestrate_order(
                 run_control.check()
                 decision = dispatch_queue.repick_slot(
                     run_id, excluded_accounts=excluded, excluded_backends=excluded_backends, acquire_if_absent=True,
-                    pinned_backend=pinned_backend, pinned_account=bound, poll=poll,
-                    prepared_backends=prepared_backends,
+                    pinned_backend=pinned_backend, pinned_account=bound, preferred_account=next_model_account,
+                    poll=poll, prepared_backends=prepared_backends,
                 )
                 state = decision["state"]
                 if state == "prepare":
@@ -597,14 +597,11 @@ def orchestrate_order(
                     prepared_backends.add(candidate)
                     dispatch_queue.resume_prepared(run_id)
                     continue
-                prepared_backends.clear()
                 if state == "evicted":
                     queue_event("evicted", errorCode=decision["error_code"],
+                                error=decision.get("error"),
+                                diagnostics=decision.get("diagnostics"),
                                 excludedAccounts=sorted(excluded), excludedBackends=sorted(excluded_backends))
-                    if next_model_account is not None and not bound:
-                        excluded.add(next_model_account)
-                        next_model_account = None
-                        continue
                     if attempts:
                         return _final(attempts[-1], accepted=False)
                     if missing_models:
@@ -627,6 +624,7 @@ def orchestrate_order(
                     continue
                 if state != "launch":
                     raise ValueError(f"E_BAD_REPICK_STATE: repick_slot 返回非法 state: {state!r}")
+                prepared_backends.clear()
                 new_backend, account = decision["backend"], decision["account"]
                 next_model_account = last_wait = None
                 if opt_err := _sync_order_for_backend(new_backend, account):
@@ -661,7 +659,7 @@ def orchestrate_order(
                             errorCode=attempts[-1].get("error_code") if attempts else None)
                 if kind == "next_model":
                     next_model_account = (backend, account)
-                    dispatch_queue.defer_slot(run_id, 0, pinned_backend=backend, pinned_account=account)
+                    dispatch_queue.defer_slot(run_id, 0, pinned_backend=pinned_backend, pinned_account=bound)
                     continue
                 if kind == "defer":
                     queue_defers += 1

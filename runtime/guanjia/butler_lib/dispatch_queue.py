@@ -12,7 +12,7 @@ import random
 import time
 from dataclasses import dataclass
 
-from . import db, executor_policy, session_access
+from . import catalog, db, executor_policy, session_access
 from .accounts import credential_ok
 from .backends import REGISTRY, account_pool, backend_name, get_backend
 from . import dispatch_contract as contract
@@ -39,6 +39,7 @@ STATUS_SKIPPED_12H = store.STATUS_SKIPPED_12H
 STATUS_DISABLED = store.STATUS_DISABLED
 CATEGORIES = ALL_CATEGORIES
 CONTINUE_UNAVAILABLE_TEXT = "原续聊账号当前不可用（冷却/跳过中），请新开非续聊任务由队列重新分配"
+
 
 def _config_view(config: dict) -> dict:
     return {
@@ -128,8 +129,9 @@ def capture_admission() -> AdmissionSnapshot:
         policy = executor_policy.read(backend)
         if session_access.denial(backend) is not None:
             disabled.add(backend)
-        models[backend] = tuple(contract.normalize_model_id(model) for model in
-                                executor_policy.configured_models(policy))
+        configured = executor_policy.configured_models(policy)
+        candidate_models = configured or catalog.dispatch_models(backend, policy, cache_only=True)
+        models[backend] = tuple(contract.normalize_model_id(model) for model in candidate_models)
         entries = _pool_entries(backend, include_disabled=True)
         denial = _backend_denial(backend, policy) if any(entry.get("enabled") is not False for entry in entries) else None
         accounts[backend] = {
@@ -176,19 +178,30 @@ def _pool_availability(conn, admission: AdmissionSnapshot, *, now: float | None 
     now = time.time() if now is None else now
     enabled = serviceable = busy = denied = 0
     refusals = set()
+    diagnostics = []
     busy_earliest = None
-    backends = [backend_filter] if backend_filter else admission.accounts
+    backends = [backend_filter] if backend_filter else sorted(admission.accounts)
     for backend in backends:
-        for account, (is_enabled, refusal) in admission.accounts[backend].items():
+        entries = admission.accounts.get(backend) or {}
+        if not entries:
+            diagnostics.append({
+                "backend": backend,
+                "reason": "执行者已在面板全局关闭" if backend in admission.disabled_backends else "无已配置账号",
+            })
+            continue
+        for account, (is_enabled, refusal) in entries.items():
             if not is_enabled:
+                diagnostics.append({"backend": backend, "account": account, "reason": "账号已停用"})
                 continue
             if backend in admission.disabled_backends:
                 denied += 1
+                diagnostics.append({"backend": backend, "account": account, "reason": "执行者已在面板全局关闭"})
                 continue
             enabled += 1
             astate = store.normalize_state(store.account_state(conn, backend, account), now)
             if refusal := refusal or _cooldown_refusal(astate, admission.models[backend], now):
                 refusals.add(refusal)
+                diagnostics.append({"backend": backend, "account": account, "reason": refusal})
                 continue
             until = store.as_float(astate.get("busyUntil"))
             if until > now:
@@ -201,6 +214,7 @@ def _pool_availability(conn, admission: AdmissionSnapshot, *, now: float | None 
         "serviceable": serviceable,
         "busyAccounts": busy,
         "refusals": sorted(refusals),
+        "diagnostics": diagnostics[:20],
         "deniedAccounts": denied,
         "busyEarliest": busy_earliest,
     }
@@ -223,7 +237,8 @@ def _availability_reason(avail: dict) -> tuple[bool, str | None]:
 def _candidates(conn, admission: AdmissionSnapshot, now: float, counts: dict, excluded: set, *,
                 backend_filter: str | None = None,
                 account_filter: str | None = None,
-                excluded_backends: frozenset[str] = frozenset()) -> tuple[list, float | None, bool]:
+                excluded_backends: frozenset[str] = frozenset(),
+                preferred_account: tuple[str, str] | None = None) -> tuple[list, float | None, bool]:
     cfg = store.read_config(conn)
     global_full = sum(counts.values()) >= store.max_concurrency(cfg)
     in_flight = {}
@@ -234,7 +249,7 @@ def _candidates(conn, admission: AdmissionSnapshot, now: float, counts: dict, ex
     capacity = {}
     busy_untils = []
     capacity_blocked = False
-    backends = [backend_filter] if backend_filter else admission.accounts
+    backends = (backend_filter,) if backend_filter else admission.accounts
     for backend in backends:
         if backend in excluded_backends or backend in admission.disabled_backends:
             continue
@@ -250,7 +265,10 @@ def _candidates(conn, admission: AdmissionSnapshot, now: float, counts: dict, ex
             key = (backend, account)
             if key in excluded:
                 continue
-            ready = max(state["busyUntil"], state["lastLaunchAt"] + LAUNCH_GAP_S if state["lastLaunchAt"] else 0)
+            gap_ready = 0.0 if key == preferred_account else (
+                state["lastLaunchAt"] + LAUNCH_GAP_S if state["lastLaunchAt"] else 0
+            )
+            ready = max(state["busyUntil"], gap_ready)
             if ready > now:
                 busy_untils.append(ready)
                 continue
@@ -268,15 +286,19 @@ def _candidates(conn, admission: AdmissionSnapshot, now: float, counts: dict, ex
     return candidates, min(busy_untils, default=None), capacity_blocked
 
 
-def _pick(entry, candidates, reserved):
+def _pick(entry, candidates, reserved, *, preferred_account: tuple[str, str] | None = None):
     backend, account = entry["pinned_backend"], entry["pinned_account"]
-    return next(
-        (candidate for candidate in candidates
-         if (backend is None or candidate[0][0] == backend)
-         and (account is None or candidate[0][1] == account)
-         and candidate[2] > reserved.get(candidate[0], 0)),
-        None,
-    )
+    eligible = [
+        candidate for candidate in candidates
+        if (backend is None or candidate[0][0] == backend)
+        and (account is None or candidate[0][1] == account)
+        and candidate[2] > reserved.get(candidate[0], 0)
+    ]
+    if preferred_account is not None and account is None:
+        for candidate in eligible:
+            if candidate[0] == preferred_account:
+                return candidate
+    return eligible[0] if eligible else None
 
 
 def _pinned_continue_issue(conn, admission: AdmissionSnapshot, backend, account, now: float) -> str | None:
@@ -293,8 +315,50 @@ def _launch_decision(backend, account, planned) -> dict:
     return {"state": "launch", "backend": backend, "account": account, "plannedLaunchAt": planned}
 
 
+def _rejection_diagnostics(
+    conn,
+    admission: AdmissionSnapshot,
+    now: float,
+    excluded: set,
+    excluded_backends: frozenset[str],
+    *,
+    backend_filter: str | None = None,
+    account_filter: str | None = None,
+) -> list[dict]:
+    diagnostics = []
+    backends = (backend_filter,) if backend_filter else sorted(admission.accounts)
+    for backend in backends:
+        if backend not in admission.accounts:
+            continue
+        if backend in excluded_backends:
+            diagnostics.append({"backend": backend, "reason": "本轮执行者已拒绝"})
+            continue
+        if backend in admission.disabled_backends:
+            diagnostics.append({"backend": backend, "reason": "执行者已在面板全局关闭"})
+            continue
+        entries = admission.accounts[backend]
+        if not entries:
+            diagnostics.append({"backend": backend, "reason": "无已配置账号"})
+            continue
+        for account, (enabled, denial) in entries.items():
+            if account_filter is not None and account != account_filter:
+                continue
+            if not enabled:
+                reason = "账号已停用"
+            elif (backend, account) in excluded:
+                reason = "本轮尝试中已排除"
+            elif denial:
+                reason = denial
+            else:
+                astate = store.normalize_state(store.account_state(conn, backend, account), now)
+                reason = _cooldown_refusal(astate, admission.models[backend], now) or "当前无可用配额/容量"
+            diagnostics.append({"backend": backend, "account": account, "reason": reason})
+    return diagnostics[:20]
+
+
 def _pending_decision(conn, admission: AdmissionSnapshot, entry, now, excluded: set,
-                      excluded_backends: frozenset[str]) -> dict:
+                      excluded_backends: frozenset[str], *,
+                      preferred_account: tuple[str, str] | None = None) -> dict:
     backend, account = entry["pinned_backend"], entry["pinned_account"]
     if backend and account:
         issue = _pinned_continue_issue(conn, admission, backend, account, now)
@@ -303,49 +367,76 @@ def _pending_decision(conn, admission: AdmissionSnapshot, entry, now, excluded: 
     earlier = store.pending_before(conn, entry, now)
     counts = store.slot_counts(conn)
     candidates, wait_until, capacity_blocked = _candidates(
-        conn, admission, now, counts, excluded, excluded_backends=excluded_backends
+        conn, admission, now, counts, excluded, excluded_backends=excluded_backends,
+        preferred_account=preferred_account,
     )
     earlier_candidates = (
         _candidates(conn, admission, now, counts, set())[0]
-        if earlier and (excluded or excluded_backends) else candidates
+        if earlier and (excluded or excluded_backends or preferred_account is not None)
+        else candidates
     )
+    cfg = store.read_config(conn)
+    global_free = max(0, store.max_concurrency(cfg) - sum(counts.values()))
     reserved = {}
+    reserved_total = 0
     for waiter in earlier:
+        if reserved_total >= global_free:
+            break
         hit = _pick(waiter, earlier_candidates, reserved)
         if hit is not None:
             key = hit[0]
             reserved[key] = reserved.get(key, 0) + 1
+            reserved_total += 1
     ready_at = entry["ready_at"]
-    hit = _pick(entry, candidates, reserved) if ready_at <= now else None
+    hit = (_pick(entry, candidates, reserved, preferred_account=preferred_account)
+           if ready_at <= now and reserved_total < global_free else None)
     if hit is None:
         if backend is not None:
             candidates, wait_until, capacity_blocked = _candidates(
                 conn, admission, now, counts, excluded, backend_filter=backend, account_filter=account,
-                excluded_backends=excluded_backends
+                excluded_backends=excluded_backends,
             )
         if candidates or wait_until is not None or capacity_blocked:
             if ready_at > now:
                 wait_until = max(ready_at, wait_until or ready_at)
             return {"state": "queued", "position": len(earlier), "waitUntil": wait_until}
-        return _repick_evicted()
+        return _repick_evicted(_rejection_diagnostics(
+            conn, admission, now, excluded, excluded_backends,
+            backend_filter=backend, account_filter=account,
+        ))
     return _launch_decision(*hit[0], now)
 
 
 def poll_slot(run_id: str, snapshot: AdmissionSnapshot, excluded: set,
-              excluded_backends: frozenset[str]) -> dict | None:
+              excluded_backends: frozenset[str], *,
+              preferred_account: tuple[str, str] | None = None) -> dict | None:
     """Return a blocked pending decision using SQLite and the last external observation."""
     with db.connect() as conn:
         conn.execute("BEGIN")
         entry = store.pending_entry(conn, run_id)
         if entry is None or entry["runner_pid"] != os.getpid():
             return None
-        decision = _pending_decision(conn, snapshot, entry, time.time(), excluded, excluded_backends)
+        decision = _pending_decision(
+            conn, snapshot, entry, time.time(), excluded, excluded_backends,
+            preferred_account=preferred_account,
+        )
     return decision if decision["state"] == "queued" else None
 
 
-def _repick_evicted() -> dict:
-    return {"state": "evicted", "error_code": "E_NO_AVAILABLE_ACCOUNT",
-            "error": "没有可承接的账号（候选均被排除或不可用）"}
+def _repick_evicted(diagnostics: list[dict] | None = None) -> dict:
+    summary = ""
+    if diagnostics:
+        parts = [
+            f"{d['backend']}/{d['account']}:{d['reason']}" if "account" in d else f"{d['backend']}:{d['reason']}"
+            for d in diagnostics[:5]
+        ]
+        summary = "（" + "；".join(parts) + ("…" if len(diagnostics) > 5 else "") + "）"
+    return {
+        "state": "evicted",
+        "error_code": "E_NO_AVAILABLE_ACCOUNT",
+        "error": f"没有可承接的账号（候选均被排除或不可用）{summary}",
+        **({"diagnostics": diagnostics} if diagnostics else {}),
+    }
 
 
 def defer_slot(run_id: str, delay: float, *, pinned_backend=None, pinned_account=None) -> None:
@@ -372,6 +463,7 @@ def repick_slot(
     acquire_if_absent: bool = False,
     pinned_backend: str | None = None,
     pinned_account: str | None = None,
+    preferred_account: tuple[str, str] | None = None,
     poll: AdmissionPoll | None = None,
     prepared_backends: set[str] | None = None,
 ) -> dict:
@@ -381,8 +473,10 @@ def repick_slot(
                 for backend, account in excluded_accounts or ()}
     blocked_backends = frozenset(_require_backend(backend) for backend in excluded_backends)
     backend_only = _require_backend(pinned_backend) if pinned_backend else None
+    preferred = (_require_backend(preferred_account[0]), store.require_str(preferred_account[1], "account")) \
+        if preferred_account else None
     if poll is not None and poll.snapshot is not None and time.monotonic() < poll.refresh_at:
-        if decision := poll_slot(run_id, poll.snapshot, excluded, blocked_backends):
+        if decision := poll_slot(run_id, poll.snapshot, excluded, blocked_backends, preferred_account=preferred):
             return decision
     created = create_time(pid)
     admission = capture_admission()
@@ -396,10 +490,11 @@ def repick_slot(
             counts = store.slot_counts(conn, excluding=run_id)
             candidates, wait_until, capacity_blocked = _candidates(
                 conn, admission, now, counts, excluded, backend_filter=backend_only, account_filter=pinned_account,
-                excluded_backends=blocked_backends
+                excluded_backends=blocked_backends, preferred_account=preferred,
             )
             if candidates:
-                hit = candidates[0]
+                hit = (next((c for c in candidates if c[0] == preferred), candidates[0])
+                       if preferred is not None and pinned_account is None else candidates[0])
                 backend, account = hit[0]
                 if prepared_backends is not None and backend not in prepared_backends:
                     store.remove_slot(conn, run_id)
@@ -414,7 +509,10 @@ def repick_slot(
                 store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created)
                 return {"state": "queued", "position": store.pending_position(conn, store.pending_entry(conn, run_id)),
                         "waitUntil": wait_until}
-            return _repick_evicted()
+            return _repick_evicted(_rejection_diagnostics(
+                conn, admission, now, excluded, blocked_backends,
+                backend_filter=backend_only, account_filter=pinned_account,
+            ))
 
         entry = store.pending_entry(conn, run_id)
         if entry is None:
@@ -423,7 +521,9 @@ def repick_slot(
             store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created)
             entry = store.pending_entry(conn, run_id)
         store.register_waiter(conn, run_id, pid, created)
-        decision = _pending_decision(conn, admission, entry, now, excluded, blocked_backends)
+        decision = _pending_decision(
+            conn, admission, entry, now, excluded, blocked_backends, preferred_account=preferred,
+        )
         if decision["state"] == "launch" and prepared_backends is not None:
             backend = decision["backend"]
             if backend not in prepared_backends:
@@ -468,11 +568,6 @@ def set_config(patch: dict) -> dict:
                 config["scaffolds"][backend] = {"maxAccountInFlight": row["maxAccountInFlight"]}
         store.save_config(conn, config)
         return _config_view(config)
-
-
-def config_read() -> dict:
-    with db.connect() as conn:
-        return _config_view(store.read_config(conn))
 
 
 def _account_doc(conn, backend, account, astate: dict, now: float) -> dict:
@@ -686,15 +781,6 @@ def _snapshot(conn, admission: AdmissionSnapshot) -> dict:
     }
 
 
-def admit(run_id: str, *, pinned_backend=None, pinned_account=None) -> dict:
-    if not isinstance(run_id, str) or not run_id.strip():
-        return {"accepted": False, "error_code": "E_QUEUE_BAD_RUN_ID", "error": "缺少有效 runId，无法入队"}
-
-    admission = capture_admission()
-    with db.transaction() as conn:
-        return admit_in_transaction(conn, admission, run_id, pinned_backend=pinned_backend, pinned_account=pinned_account)
-
-
 def admit_in_transaction(conn, admission: AdmissionSnapshot, run_id: str, *,
                          pinned_backend=None, pinned_account=None) -> dict:
     now = time.time()
@@ -738,6 +824,7 @@ def admit_in_transaction(conn, admission: AdmissionSnapshot, run_id: str, *,
             "accepted": False,
             "error_code": "E_QUEUE_ZERO_ACCOUNTS",
             "error": f"统一队列无可用账号：{detail}。请打开面板 {panel_url()} 完成配置后再派工",
+            **({"diagnostics": avail["diagnostics"]} if avail.get("diagnostics") else {}),
         }
     store.enqueue(conn, run_id, now, pinned_b, pinned_a)
     return {"accepted": True, "queued": True,
@@ -758,11 +845,6 @@ def is_pending(run_id: str) -> bool:
 def cancel(run_id: str) -> dict:
     with db.transaction() as conn:
         return {"removed": store.remove_pending(conn, run_id)}
-
-
-def release_slot(run_id: str) -> bool:
-    with db.transaction() as conn:
-        return store.remove_slot(conn, run_id)
 
 
 def _format_epoch(moment: float) -> str | None:

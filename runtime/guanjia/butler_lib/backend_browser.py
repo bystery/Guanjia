@@ -77,19 +77,18 @@ def _discover_web(_pool: list) -> ModelDiscovery:
                           0, "web_routing_default", [])
 
 
-# ---------------------------------------------------------------------------
 # Diagnostics with exception type, stage, sanitized cause, and log path
-# ---------------------------------------------------------------------------
+
 
 def _classify(exc: Exception) -> str:
     """Stable error_code for a transport/lifecycle exception (never a bare pass)."""
     if isinstance(exc, TimeoutError):
-  # builtin TimeoutError subclasses OSError (PEP 3151) — asyncio.timeout raises
-  # it, so this branch must precede the OSError branch to stay reachable;
-  # otherwise a page-load timeout is misreported as "executor unavailable".
+        # builtin TimeoutError subclasses OSError (PEP 3151) — asyncio.timeout raises
+        # it, so this branch must precede the OSError branch to stay reachable;
+        # otherwise a page-load timeout is misreported as "executor unavailable".
         return "E_BROWSER_TIMEOUT"
     if isinstance(exc, (OSError, HTTPException, ValueError)):
-  # transport debug_port/open_tab raise ValueError for an invalid port/target
+        # transport debug_port/open_tab raise ValueError for an invalid port/target
         return BACKEND_UNAVAILABLE
     if isinstance(exc, SessionClosed):
         return "E_BROWSER_SESSION_CLOSED"
@@ -123,9 +122,8 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
-# ---------------------------------------------------------------------------
 # Tab resolution and consultation lifecycle
-# ---------------------------------------------------------------------------
+
 
 async def _tab_alive(port: int, target_id: str, origin: str, evidence: EvidenceStore) -> bool:
     """Liveness probe for a RECORDED tab (resume/continue). A dead tab is not an
@@ -200,8 +198,8 @@ async def _consult_tab(adapter_class, port: int, conversation_url: str, recorded
     async with tab:
         await tab.wait_for_origin()
         adapter = adapter_class(tab, target_url=conversation_url, target_id=target_id)
-  # timeout_s=None -> completion-driven (math.inf inside the core); the
-  # per-probe CDP budgets still apply. No fixed blind sleep.
+        # timeout_s=None -> completion-driven (math.inf inside the core); the
+        # per-probe CDP budgets still apply. No fixed blind sleep.
         def finish_interaction(journal: SendJournal) -> None:
             identity = {**journal.data["identity"], "port": port, "targetId": target_id}
             journal.update(identity=identity)
@@ -214,10 +212,10 @@ async def _consult_tab(adapter_class, port: int, conversation_url: str, recorded
         if resume:
             # Reconcile the original chat by identity without resending the prompt.
             return await lc.recover(prompt=prompt, request_id=request_id)
-  # continue 模式的会话身份钉子：期望 chatId 由适配器从记录的会话 URL 解析；
-  # 新对话（基址 /app）解析为 None，生命周期层自然跳过该门。
-  # Authorized materials reach the lifecycle upload entry; empty keeps
-  # the plain call so the attachments=None default stays compatible.
+        # continue 模式的会话身份钉子：期望 chatId 由适配器从记录的会话 URL 解析；
+        # 新对话（基址 /app）解析为 None，生命周期层自然跳过该门。
+        # Authorized materials reach the lifecycle upload entry; empty keeps
+        # the plain call so the attachments=None default stays compatible.
         if attachments:
             return await lc.run(prompt, request_id=request_id,
                                 attachments=list(attachments),
@@ -305,9 +303,8 @@ def _previous_record(run_dir: Path, profile: ExecutionProfile):
     return ident.get("targetId") or None
 
 
-# ---------------------------------------------------------------------------
 # Verbatim prompt integrity
-# ---------------------------------------------------------------------------
+
 
 def _verbatim_error(evidence: EvidenceStore, journal_path: Path, prompt: str):
     """Prove the prompt was persisted byte-exact after a fresh send.
@@ -330,9 +327,8 @@ def _verbatim_error(evidence: EvidenceStore, journal_path: Path, prompt: str):
     return None
 
 
-# ---------------------------------------------------------------------------
 # Evidence persistence for unfinished runs
-# ---------------------------------------------------------------------------
+
 
 def _persist_outcome(evidence: EvidenceStore, result, journal_path: Path) -> None:
     """Ensure evidence.json always records the outcome. The core already writes
@@ -342,9 +338,9 @@ def _persist_outcome(evidence: EvidenceStore, result, journal_path: Path) -> Non
     journal = SendJournal.load(journal_path)
     data = journal.to_dict() if journal is not None else {}
     if result.status != STATUS_FINISHED:
-  # Partial reply (verbatim) for a non-finished outcome. Finished runs —
-  # fresh OR cached recovery — keep the core's artifacts untouched (a
-  # cached result carries no raw_html, so rewriting would erase reply.html).
+        # Partial reply (verbatim) for a non-finished outcome. Finished runs —
+        # fresh OR cached recovery — keep the core's artifacts untouched (a
+        # cached result carries no raw_html, so rewriting would erase reply.html).
         if result.reply_text or result.raw_html:
             evidence.write_reply(result.reply_text or "", result.raw_html or "")
         # Record the outcome and sanitized error in diagnostics.log. The lifecycle
@@ -358,9 +354,8 @@ def _persist_outcome(evidence: EvidenceStore, result, journal_path: Path) -> Non
             terminal=result.site_terminal or {}, identity=result.assistant_message or {}))
 
 
-# ---------------------------------------------------------------------------
 # Status mapping and tab cleanup
-# ---------------------------------------------------------------------------
+
 
 def _close_decision(status, opened: bool, journal) -> bool:
     """Only close a tab we opened once terminal or proven not sent."""
@@ -370,7 +365,7 @@ def _close_decision(status, opened: bool, journal) -> bool:
         return True  # completed / site-terminal -> release temp tab
     if status == STATUS_OBSERVATION_UNKNOWN:
         return False  # preserve tab + targetId + generation
-  # blocked: close only when the journal proves nothing was submitted
+    # blocked: close only when the journal proves nothing was submitted
     if journal is None or not journal.may_have_sent:
         return True
     return False
@@ -406,8 +401,8 @@ def _receipt(result, evidence: EvidenceStore, journal_path: Path) -> DispatchRec
                 "contentPreserved": bool(result.content_preserved), **common}
 
     if status == STATUS_OBSERVATION_UNKNOWN:
-  # incomplete / delivery unknown: remote may still be generating. Keep the
-  # tab; the cursor + journal allow a later resume that never resends.
+        # incomplete / delivery unknown: remote may still be generating. Keep the
+        # tab; the cursor + journal allow a later resume that never resends.
         uncertain = bool(getattr(result, "delivery_uncertain", False))
         code = ("E_DELIVERY_UNCERTAIN" if uncertain
                 else (result.error_code or LOCAL_WAIT_UNCONFIRMED))
@@ -418,7 +413,7 @@ def _receipt(result, evidence: EvidenceStore, journal_path: Path) -> DispatchRec
                    "error": result.error or LOCAL_WAIT_MESSAGE,
                    "diagnostics": str(evidence.path("diagnostics.log")), **common}
         if uncertain:
-        # 已发送但本地未能证实：不是站点失败，也绝不是可重派；只允许只读补证。
+            # 已发送但本地未能证实：不是站点失败，也绝不是可重派；只允许只读补证。
             receipt.update({"deliveryUncertain": True, "readOnlyRecovery": True,
                             "originalErrorCode": result.error_code or ""})
         return receipt
@@ -431,16 +426,16 @@ def _receipt(result, evidence: EvidenceStore, journal_path: Path) -> DispatchRec
                 "diagnostics": str(evidence.path("diagnostics.log")), **common}
 
     if status == STATUS_INTERRUPTED:
-  # 取消/中断的已生成内容如实随回执返回（reply 可能是部分文本）；
-  # 空文本（未及产出任何内容）不打进回执，交由 journal/evidence 对账。
+        # 取消/中断的已生成内容如实随回执返回（reply 可能是部分文本）；
+        # 空文本（未及产出任何内容）不打进回执，交由 journal/evidence 对账。
         return {"accepted": False, "dispatchState": CANCELLED, "requestAccepted": True,
                 **_reply_integrity(result.reply_text, complete=False),
                 "error_code": result.error_code or "E_GENERATION_INTERRUPTED",
                 "error": result.error or "网页生成被明确中断",
                 "diagnostics": str(evidence.path("diagnostics.log")), **common}
 
-  # blocked: proven-not-sent -> not_sent (a fresh run may send); otherwise the
-  # journal may already have reached the site -> unknown (needs recovery).
+    # blocked: proven-not-sent -> not_sent (a fresh run may send); otherwise the
+    # journal may already have reached the site -> unknown (needs recovery).
     journal = SendJournal.load(journal_path)
     sent = journal is not None and journal.may_have_sent
     if result.resend_allowed or not sent:
@@ -571,7 +566,7 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
 
         # The order supplies conversationId as profile nativeSessionId.
         # If targetId is absent, use the tab recorded by the previous run.
-  # continueFrom/managedSession never apply (reply_only, managed_run=None).
+        # continueFrom/managedSession never apply (reply_only, managed_run=None).
         recorded_target = None
         if resume:
             mode = "resume"
@@ -618,7 +613,7 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
                       "同一站点正处理另一轮页面输入，本轮未发送，可稍后重试",
             )
         final_status = result.status
-  # recovery reconnects by stored port/targetId (the tab actually used)
+        # recovery reconnects by stored port/targetId (the tab actually used)
         _record_port(journal_path, port, tab_info.get("target_id"))
 
         # Verify the prompt on a fresh send. Recovery reads the original prompt.
@@ -627,7 +622,7 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
             if verr:
                 evidence.log("prompt verbatim integrity mismatch (sha256/read-back)")
                 if result.status == STATUS_FINISHED or result.reply_text:
-  # 次要校验失败不得丢弃已观察到的回复：降级为 warning。
+                    # 次要校验失败不得丢弃已观察到的回复：降级为 warning。
                     result = replace(result, warnings=[*result.warnings,
                                                        {"stage": "verbatim",
                                                         "error_code": verr,
@@ -695,7 +690,7 @@ def _recover_locked(run_dir: Path, *, timeout_s, reconcile) -> DispatchReceipt:
     effective_timeout = _RECONCILE_OBSERVE_TIMEOUT_S if reconcile and timeout_s is None else timeout_s
     receipt = _reconcile_run(run_dir, journal, adapter_class, evidence, request_id,
                              effective_timeout)
-  # keep the dispatch identity the original receipt carried (never fabricate)
+    # keep the dispatch identity the original receipt carried (never fabricate)
     row = runs_store.get(run_dir.name)
     prior = (runs_store.decode(row["receipt_json"]) if row is not None else None) or {}
     for key in ("backend", "requestedBackend"):
@@ -703,7 +698,7 @@ def _recover_locked(run_dir: Path, *, timeout_s, reconcile) -> DispatchReceipt:
             receipt[key] = prior[key]
     if "backend" not in receipt and site:
         receipt["backend"] = site + "_web"
-  # The recovered outcome lands atomically in SQLite — never write divergent JSON terminals.
+    # The recovered outcome lands atomically in SQLite — never write divergent JSON terminals.
     _settle_recovered(run_dir, receipt)
     return receipt
 
@@ -719,8 +714,8 @@ def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
     stage = "recover"
     try:
         if journal.state not in RECONCILABLE_STATES:
-  # Final-on-disk or proven-not-sent: the core resolves these without
-  # touching any adapter — zero browser operations.
+            # Final-on-disk or proven-not-sent: the core resolves these without
+            # touching any adapter — zero browser operations.
             stage = "recover_cached"
             result = asyncio.run(_recover_no_tab(evidence, journal, request_id))
         else:
@@ -730,8 +725,8 @@ def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
             ident = journal.data.get("identity") or {}
             conversation_url = ident.get("chatUrl") or ""
             if not conversation_url:
-  # May have been sent but the conversation was never recorded:
-  # honest observation_unknown — nothing resent, nothing fabricated.
+                # May have been sent but the conversation was never recorded:
+                # honest observation_unknown — nothing resent, nothing fabricated.
                 evidence.log("recover_run: no recorded conversation URL; cannot locate the original chat")
                 return {"accepted": False, "dispatchState": UNKNOWN,
                         "requestAccepted": bool(journal.data.get("acceptedAt")),

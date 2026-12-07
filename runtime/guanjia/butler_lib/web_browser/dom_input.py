@@ -171,9 +171,9 @@ def _chip_match_key(text: str, keys: list):
         full = [k for k in keys if _is_full_filename(cand, k)]
         if full:
             return max(full, key=len)
-  # 中间省略：前缀+后缀都必须保留足够长度并唯一指向一个期望 key；两个长名
-  # 共享同一前后缀、或不同切法指向不同 key 时宁可不归属，绝不把卡算到错的文件。
-  # 卡文本可能带体积/移除提示，截断判定必须同时覆盖原始文本与首段文件名。
+    # 中间省略：前缀+后缀都必须保留足够长度并唯一指向一个期望 key；两个长名
+    # 共享同一前后缀、或不同切法指向不同 key 时宁可不归属，绝不把卡算到错的文件。
+    # 卡文本可能带体积/移除提示，截断判定必须同时覆盖原始文本与首段文件名。
     for cand in candidates:
         middle_keys = set()
         for prefix, suffix in _middle_truncation_splits(cand):

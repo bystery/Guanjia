@@ -195,7 +195,7 @@ async def upload_attachments(
     *,
     raise_on_recoverable: bool = False,
 ) -> Optional[Any]:
-    from .lifecycle import AttachmentUnsupportedError
+    from .lifecycle_models import AttachmentUnsupportedError
 
     try:
         evidence = await context.adapter.upload_attachments(

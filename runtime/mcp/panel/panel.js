@@ -49,7 +49,6 @@
     let accountBusy = false, rowFocus = null, accountEditorFocus = null;
     const refreshing = new Set();
 
-    // 队列状态：snapshot() 是唯一事实源
     let queueSnap = null;
     let queueMax = null;                 // 全局并发 MAX（默认 10）
     let queueScaffolds = {};             // {backend: {maxAccountInFlight}}
@@ -355,7 +354,6 @@
       renderModelOrder();
     }
 
-    // ---- 统一步进胶囊：全局 MAX 与单号并发共用同一套读写/校验行为 ----
     function readStepper(rootId) { return Number(document.querySelector(`#${rootId} .step-input`).value); }
     function writeStepper(rootId, value) { document.querySelector(`#${rootId} .step-input`).value = value; }
     function clampStep(value, fallback) {
@@ -826,7 +824,6 @@
     });
     cancelLogin.addEventListener("click", () => checkLoginProgress("cancel"));
 
-    // 只读测试：settings 单次即时探测（quotaAccount 触发 adapter.quota）；
     async function testAccount(account) {
       if (accountBusy || backend.disabled) return;
       const product = backend.value;
@@ -842,7 +839,6 @@
       } catch (error) { showToast(error.message, "error"); }
       finally { accountBusy = backend.disabled = false; renderAccounts(); }
     }
-    // 解除跳过：reset_account 语义，立即清空 12h 跳过与失败计数
     async function resetSkip(account, product = backend.value) {
       if (accountBusy || backend.disabled) return;
       accountBusy = backend.disabled = true; renderAccounts();
@@ -855,7 +851,6 @@
       finally { accountBusy = backend.disabled = false; renderAccounts(); }
     }
 
-    // 队列总览：snapshot() 是唯一事实源；写入在飞时只丢弃过期 config 回写
     let queueDeadlineTimer;
     function adoptQueueSnapshot(snap, updateConfig) {
       if (!Array.isArray(snap?.rows)) throw new Error("队列快照无效");

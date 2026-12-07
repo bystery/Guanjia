@@ -72,15 +72,19 @@ def watch_task(state_dir: str, task_id: str, previous_summary: str = "0", previo
 
 
 def _watch_task(watch, ident: dict, previous_status: str) -> int:
-    from watch_workflow import read_snapshot
+    from watch_workflow import SnapshotError, read_snapshot
 
     previous_run = ident["runId"]
     task_id = ident["taskId"]
     while True:
         summary = watch.summary()
         state = read_snapshot(watch.state_path)
-        task = state["tasks"][task_id] if state is not None else None
-        status = task["status"] if task is not None else "pending"
+        if state is not None and not isinstance(state.get("tasks"), dict):
+            raise SnapshotError(f"{watch.state_path}: 缺少 tasks 对象")
+        task = state["tasks"].get(task_id) if state is not None else None
+        if task is not None and not isinstance(task, dict):
+            raise SnapshotError(f"{watch.state_path}: tasks[{task_id}] 须为对象")
+        status = task.get("status", "pending") if task is not None else "pending"
         run_id = (task or {}).get("run_id") or previous_run
         ident["runId"] = run_id
         changed = run_id != previous_run or (previous_status and status != previous_status)
@@ -90,7 +94,13 @@ def _watch_task(watch, ident: dict, previous_status: str) -> int:
                    "accepted": status == "verified", "error": task.get("error") or None})
             return 0
         if summary is not None:
+            if task_id in (summary.get("in_flight") or ()):
+                _emit({"type": "guanjia.workflow.task.in_flight", **ident, "status": status,
+                       "summaryStatus": summary.get("status"),
+                       "summaryPath": str(watch.summary_path)})
+                return 0
             _emit({"type": "guanjia.workflow.task.incomplete", **ident, "status": status,
+                   "summaryStatus": summary.get("status"),
                    "summaryPath": str(watch.summary_path), "error": summary.get("error")})
             return 1
         error = watch.runner_error()

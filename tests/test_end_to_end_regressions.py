@@ -135,10 +135,10 @@ class WebDispatchTests(_Harness):
                 "accepted": True, "dispatchState": contract.COMPLETED, "reply": "smoke-ok",
             }) as send,
         ):
-            self.addCleanup(transport.clear_ready_cache)
+            self.addCleanup(setattr, transport, "_ready_cache", None)
             for backend in ("deepseek_web", "gemini_web"):
                 with self.subTest(backend=backend):
-                    transport.clear_ready_cache()
+                    transport._ready_cache = None
                     result = mcp_server._TOOL_HANDLERS["guanjia_dispatch"]({
                         "backend": backend, "cwd": str(self.project), "goal": goal,
                         "ownerSessionId": owner, "acceptance": [{"type": "reply_non_empty"}],
@@ -774,6 +774,39 @@ class ResultAndPanelContractTests(unittest.TestCase):
             out = mcp_tools_account._tool_picker(mcp_server._context, {"ownerSessionId": "another-session"})
         self.assertEqual(out["panelUrl"], "http://127.0.0.1:18765/")
         self.assertEqual(out["panelKey"], "panel-key-1")
+
+    def test_gemini_html_cleanup_preserves_content_svg_and_type_prompt_passes_data(self):
+        import asyncio
+        from butler_lib.web_browser import gemini
+
+        html = (
+            '<div><svg class="menu"><rect width="10" height="10"/></svg>'
+            '<button aria-label="Copy"><svg class="icon"><path/></svg></button>'
+            '<mat-icon><svg><path/></svg></mat-icon>'
+            '<div role="button"><svg class="diagram"><path/></svg></div></div>'
+        )
+        cleaned = gemini._clean_gemini_panel_html(html)
+        self.assertIn('<svg class="menu">', cleaned)
+        self.assertNotIn("<button", cleaned)
+        self.assertNotIn("mat-icon", cleaned)
+        self.assertNotIn('class="icon"', cleaned)
+        self.assertNotIn('class="diagram"', cleaned)
+
+        class _Session:
+            def __init__(self, expected):
+                self.scripts = []
+                self.expected = expected
+
+            async def eval_js(self, script, **_kwargs):
+                self.scripts.append(script)
+                return self.expected
+
+        prompt = 'hello "gemini"\nline2'
+        session = _Session(prompt)
+        adapter = gemini.GeminiAdapter(session, target_url="https://gemini.google.com/app", target_id="tab-1")
+        typed = asyncio.run(adapter.type_prompt(prompt))
+        self.assertTrue(typed["ok"], typed)
+        self.assertIn(f"inputType:'insertText',data:{json.dumps(prompt)}", session.scripts[0])
 
 
 if __name__ == "__main__":

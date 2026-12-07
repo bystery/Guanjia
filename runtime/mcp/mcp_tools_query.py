@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from butler_lib.backends import REGISTRY
+from butler_lib.path_security import canonical_display
 from butler_lib import readiness as executor_readiness
 from butler_lib import (
     dispatch_queue,
@@ -104,16 +105,24 @@ def _tool_status(ctx: McpContext, args: dict) -> dict:
 
 def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path) -> dict:
     cwd_raw = str(args.get("cwd") or "").strip()
-    cwd = Path(cwd_raw) if cwd_raw else None
+    cwd = Path(canonical_display(cwd_raw) or cwd_raw) if cwd_raw else None
     scope = ctx.session_scope(args)
     own_state = cwd is not None and ctx.workflow_scope_matches(cwd, scope)
     journal = []
     if cwd is not None:
         from butler_lib import db
         from butler_lib.orders import goal_summary
+
         with db.connect() as conn:
-            rows = conn.execute("SELECT * FROM runs WHERE cwd=? ORDER BY created_at DESC LIMIT ?",
-                                (str(cwd.resolve()), JOURNAL_RECENT)).fetchall()
+            rows = runs_store.query_by_paths(
+                conn,
+                "SELECT * FROM runs",
+                [("cwd", "cwd", cwd)],
+                order_by="created_at DESC",
+                limit=JOURNAL_RECENT,
+                row_key="run_id",
+                sort_key=lambda row: row["created_at"],
+            )
         journal = [{"runId": row["run_id"], "requestId": row["request_id"], "backend": row["backend"],
                     "recorded_at": datetime.fromtimestamp(row["created_at"]).astimezone().isoformat(),
                     "goalSummary": goal_summary(row["goal"])} for row in rows

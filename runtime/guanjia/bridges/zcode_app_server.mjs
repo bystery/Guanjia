@@ -46,11 +46,18 @@ function projectEdit(params, cwd) {
     const scoped = relative(realpathSync(cwd), resolved);
     return Boolean(scoped) && scoped !== '..' && !scoped.startsWith('../') && !scoped.startsWith('..\\')
       && !isAbsolute(scoped);
-  } catch {return false;}
+  } catch (error) {
+    if (error instanceof TypeError || error instanceof ReferenceError) {
+      process.stderr.write(`[zcode] projectEdit bug: ${error.stack || error}\n`);
+      throw error;
+    }
+    process.stderr.write(`[zcode] projectEdit path check failed: ${error?.message || error}\n`);
+    return false;
+  }
 }
 
 /** Discover both ZCODE_BUILTIN_PROVIDER_CONFIG_FILE and ZCODE_PERSONAL_PROVIDER_CONFIG_FILE for headless launch. */
-export function resolveZcodeProviderEnv(config = {}, env = process.env) {
+function resolveZcodeProviderEnv(config = {}, env = process.env) {
   if (env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE && env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE) {
     return {
       ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE,
@@ -91,7 +98,13 @@ export function resolveZcodeProviderEnv(config = {}, env = process.env) {
 export function lookupReasoningTiers({ modelId, builtinConfigFile } = {}) {
   if (!modelId || !builtinConfigFile || !existsSync(builtinConfigFile)) return null;
   let doc;
-  try { doc = JSON.parse(readFileSync(builtinConfigFile, 'utf8')); } catch { return null; }
+  try {
+    doc = JSON.parse(readFileSync(builtinConfigFile, 'utf8'));
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && !error?.code) throw error;
+    process.stderr.write(`[zcode] failed to read builtin provider config (${builtinConfigFile}): ${error?.message || error}\n`);
+    return null;
+  }
   const mc = (doc && doc.config && doc.config.modelConfigRules) || null;
   const rules = (mc && Array.isArray(mc.modelRules) && mc.modelRules)
     || (doc && doc.config && Array.isArray(doc.config.modelRules) && doc.config.modelRules)
@@ -101,7 +114,12 @@ export function lookupReasoningTiers({ modelId, builtinConfigFile } = {}) {
     const mm = rule && rule.modelMatch;
     if (!mm) continue;
     let hit = false;
-    try { hit = new RegExp(mm, 'i').test(modelId); } catch { hit = false; }
+    try {
+      hit = new RegExp(mm, 'i').test(modelId);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      hit = false;
+    }
     if (!hit) continue;
     const spec = rule.config && rule.config.optionSpecs && rule.config.optionSpecs.reasoningLevel;
     if (spec && Array.isArray(spec.values) && spec.values.length) {
@@ -112,7 +130,7 @@ export function lookupReasoningTiers({ modelId, builtinConfigFile } = {}) {
 }
 
 /** Cheapest tier first: never silently raise reasoning cost when the caller asked for nothing. */
-export function pickCheapestReasoningTier(values) {
+function pickCheapestReasoningTier(values) {
   if (!Array.isArray(values) || !values.length) return null;
   const ORDER = ['disabled', 'none', 'off', 'minimal', 'low', 'normal', 'medium', 'enabled', 'high', 'max'];
   const lower = new Map(values.map((v) => [String(v).toLowerCase(), v]));
@@ -428,7 +446,12 @@ export class ZCodeAppServerAdapter {
       const trimmed = line.trim();
       if (!trimmed) continue;
       let msg;
-      try { msg = JSON.parse(trimmed); } catch { continue; }
+      try {
+        msg = JSON.parse(trimmed);
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        continue;
+      }
       if (typeof this.onEvent === 'function') this.onEvent(msg);
 
       if (msg.method === 'startup/storageState') {
@@ -494,7 +517,12 @@ export class ZCodeAppServerAdapter {
       let result;
       try {
         result = this.providerRuntimeAuth(msg.params, this.sessionId);
-      } catch {
+      } catch (error) {
+        if (error instanceof TypeError || error instanceof ReferenceError) {
+          process.stderr.write(`[zcode] providerRuntimeAuth bug: ${redactSecrets(error.stack || error)}\n`);
+          throw error;
+        }
+        process.stderr.write(`[zcode] providerRuntimeAuth error: ${redactSecrets(error?.message || error)}\n`);
         result = {headersApplied: false, errorMessage: 'ZCode Start Plan 账号或权益无法重新核验'};
       }
       this._send({id: msg.id, result});
@@ -787,7 +815,13 @@ export class ZCodeAppServerAdapter {
     this._state = 'exited';
     this._exited = true;
     if (this.child) {
-      try { this.child.kill(); } catch {}
+      try {
+        this.child.kill();
+      } catch (error) {
+        if (error?.code !== 'ESRCH') {
+          process.stderr.write(`[zcode] child.kill() failed: ${error?.stack || error}\n`);
+        }
+      }
     }
   }
 

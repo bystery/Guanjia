@@ -17,9 +17,9 @@ class Dag:
     """plan 任务图。plan 结构见模块 docstring / __init__ 参数注释。"""
 
     def __init__(self, plan: dict) -> None:
-  # plan={"original_request":str, "plan_revision":int,
-  #       "tasks":[{"id":str,"goal":str,"deps":[str],"stage":int,
-  #                 "outputs":[str],"acceptance":[dict]}]}
+        # plan={"original_request":str, "plan_revision":int,
+        #       "tasks":[{"id":str,"goal":str,"deps":[str],"stage":int,
+        #                 "outputs":[str],"acceptance":[dict]}]}
         self.plan = plan or {}
         self._tasks = list(self.plan.get("tasks") or [])
         self._by_id: dict[str, dict] = {}
@@ -68,8 +68,8 @@ class Dag:
             for dep in t.get("deps") or []:
                 if dep not in self._by_id:
                     errs.append(f"E_MISSING_DEP:{dep}")
-  # stage 逆序依赖：依赖方的 stage 不得大于被依赖任务的 stage
-  # （否则该任务在本 stage 内永不 ready、stage 循环不回访 → 永挂 not_started）
+        # stage 逆序依赖：依赖方的 stage 不得大于被依赖任务的 stage
+        # （否则该任务在本 stage 内永不 ready、stage 循环不回访 → 永挂 not_started）
         for t in self._tasks:
             tid = t.get("id")
             if not isinstance(tid, str) or tid not in self._by_id:
@@ -85,7 +85,7 @@ class Dag:
                 if isinstance(ds, int) and not isinstance(ds, bool) and ds > stage:
                     errs.append(f"E_STAGE_INVERSION:{tid}")
                     break
-  # 环检测（仅在有缺失依赖无法判定时仍可做：用出现过的边）
+        # 环检测（仅在有缺失依赖无法判定时仍可做：用出现过的边）
         errs.extend(self._cycle_errors())
         self._errors_cache = errs
         return list(errs)
@@ -176,7 +176,6 @@ class Dag:
     def all_ids(self) -> list[str]:
         return [t.get("id") for t in self._tasks if isinstance(t.get("id"), str)]
 
-# ---------- 计划规范化 ----------
 
 def normalize_plan(plan: dict) -> dict:
     """将 stages 多阶段结构或简略 tasks 归一化为完整的 tasks/deps/stage 形态。"""

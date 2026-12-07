@@ -17,6 +17,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from . import antigravity_network
 from .antigravity_profile import TOKEN_FILE
 from .account_login import report_failure
+from .backend_runtime import NoRedirect as _NoRedirect, redact
 from .storage import write_json
 
 _AUTHORIZE = "https://accounts.google.com/o/oauth2/auth"
@@ -45,10 +46,13 @@ def client_material(executable: Path) -> tuple[str, str]:
     client = match(rb"[0-9]{8,16}-[A-Za-z0-9_-]{20,48}\.apps\.googleusercontent\.com", _CLIENT_HASH)
     pairing = match(rb"GOCSPX-[A-Za-z0-9_-]{28}", _PAIR_HASH)
     if not client or not pairing:
-        raise ValueError("本机 Antigravity 版本的浏览器授权配置未识别")
+        raise ValueError(
+            f"本机 Antigravity 版本的浏览器授权配置未识别 "
+            f"(executable={executable.name}, bytes={len(data)}, "
+            f"client_matched={bool(client)}, pairing_matched={bool(pairing)}, "
+            f"expected_client_sha256={_CLIENT_HASH[:12]}, expected_pair_sha256={_PAIR_HASH[:12]})"
+        )
     return client, pairing
-
-from .backend_runtime import NoRedirect as _NoRedirect
 
 def _json(request: Request) -> dict:
     if message := antigravity_network.proxy_error():
@@ -164,7 +168,13 @@ def browser_flow(directory: Path, client: str, pairing: str, *, timeout: int = 5
 def run(executable: str, directory: str) -> None:
     try:
         client, pairing = client_material(Path(executable))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        print(
+            f"antigravity_login: client material check failed for {redact(executable)}: "
+            f"{type(exc).__name__}: {redact(str(exc))}",
+            file=sys.stderr,
+            flush=True,
+        )
         report_failure("incompatible_version")
         sys.exit(1)
     sys.exit(0 if browser_flow(Path(directory), client, pairing) else 1)

@@ -6,7 +6,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 MIN_PREFIX_LEN = 20  # contract: >=20-char prefix/echo, never short-fragment matching
 
@@ -43,12 +43,6 @@ class MessageIdentity:
 
     def to_dict(self) -> Dict[str, str]:
         return {"chatId": self.chat_id, "assistantKey": self.assistant_key, "textSha256": self.text_sha256}
-
-    def is_new_relative_to(self, baseline: Iterable["MessageIdentity"]) -> bool:
-        """New-vs-old by MESSAGE identity: same key+chat+sha = the same (old)
-        message; a different node key is a NEW message even when the text sha
-        equals an old answer's (same-content legitimate new reply)."""
-        return not any(self == b for b in baseline)
 
     @classmethod
     def from_frame(cls, frame: Any, chat_id: str) -> "MessageIdentity":

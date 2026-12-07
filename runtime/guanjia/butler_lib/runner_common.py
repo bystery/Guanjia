@@ -12,8 +12,6 @@ from .backend_runtime import redact
 from .storage import now_iso, write_atomic_text, write_json
 
 
-
-
 def write_runner_pid(target_dir: Path) -> None:
     """Workflow coordinator identity in its project state directory."""
     pid = os.getpid()

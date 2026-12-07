@@ -96,7 +96,7 @@ def _spawn_driver(driver: str, cfg_path: Path, cfg: dict, run_dir: Path, timeout
             break
         if files.cancel_requested():
             observed = files.read_progress()
-  # The native turn can finish before the SDK driver drains its final receipt.
+            # The native turn can finish before the SDK driver drains its final receipt.
             if observed.get("state") != "completed" or not observed.get("nativeSessionId"):
                 cancel_at = now
                 break

@@ -15,13 +15,13 @@ import time
 import uuid
 from pathlib import Path
 
-from butler_lib import dag, orders, process_identity, runs_store, session_access, workflow_index
+from butler_lib import dag, orders, process_identity, runs_store, workflow_index
 from butler_lib.orchestrator import Orchestrator
 from butler_lib.workcopy import workflow_parallelism
 from butler_lib.backends import backend_name, get_backend
 from butler_lib.dag import Dag, normalize_plan
 from butler_lib.dispatch_queue import DIRECT_WEB_BACKENDS as _WEB_DIRECT_BACKENDS
-from butler_lib.path_security import anchor_path, realpath as _realpath, within as _within
+from butler_lib.path_security import anchor_path, canonical_display, realpath as _realpath, within as _within
 from butler_lib.storage import STATE_FILENAME, write_json
 from butler_lib.tool_errors import ToolError as _ToolError
 
@@ -29,7 +29,7 @@ from .mcp_context import McpContext, RUN_ID_RE, check_session_access, require_cw
 
 def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
     """校验允许根并将 plan.cwd、各 task.cwd 与 allowedPaths 归一化为真实绝对路径。"""
-    top_real = _realpath(cwd_raw)
+    top_real = canonical_display(cwd_raw)
     if top_real is None:
         return {"ok": False, "error": "E_CWD_OUTSIDE_ALLOWED_ROOTS",
                 "detail": "顶层 cwd 无法解析: %s" % cwd_raw}
@@ -56,27 +56,36 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
             return {"ok": False, "error": orders.PANEL_MODEL_SETTINGS_CODE,
                     "detail": f"task[{t['id']}]：{orders.PANEL_MODEL_SETTINGS_DETAIL}"}
         raw_backend = t.get("backend")
+        raw_pinned = t.get("pinnedBackend")
         if raw_backend is not None and not isinstance(raw_backend, str):
             return {"ok": False, "error": "E_BAD_BACKEND",
                     "detail": "task[%s].backend 必须是字符串；省略即由统一队列自动分配"
                               % t.get("id")}
-        backend = (backend_name(raw_backend)
-                   if isinstance(raw_backend, str) and raw_backend.strip() else None)
-        if raw_backend and raw_backend.strip() and backend is None:
+        if raw_pinned is not None and not isinstance(raw_pinned, str):
+            return {"ok": False, "error": "E_BAD_BACKEND",
+                    "detail": "task[%s].pinnedBackend 必须是字符串" % t.get("id")}
+        explicit_b = (backend_name(raw_backend)
+                      if isinstance(raw_backend, str) and raw_backend.strip() else None)
+        if isinstance(raw_backend, str) and raw_backend.strip() and explicit_b is None:
             return {"ok": False, "error": "E_BAD_BACKEND", "detail": t.get("id")}
+        pinned_b = (backend_name(raw_pinned)
+                    if isinstance(raw_pinned, str) and raw_pinned.strip() else None)
+        if isinstance(raw_pinned, str) and raw_pinned.strip() and pinned_b is None:
+            return {"ok": False, "error": "E_BAD_BACKEND", "detail": t.get("id")}
+        if explicit_b is not None and pinned_b is not None and explicit_b != pinned_b:
+            return {"ok": False, "error": "E_BAD_BACKEND", "detail": t.get("id")}
+        backend = explicit_b or pinned_b
         try:
             managed = orders.managed_session(t, backend)
         except _ToolError as exc:
             return {"ok": False, "error": exc.code, "detail": f"task[{t['id']}] {exc.detail}"}
-        if backend is not None and backend not in _WEB_DIRECT_BACKENDS:
+        if backend is None or backend not in _WEB_DIRECT_BACKENDS:
+            # 队列任务：执行者未定——validate_options/适配器能力校验移交 runner 出槽
+            # 后（execution.execute 复核全量契约）；backend 键从任务中移除，runner 以
+            # "无 backend" 识别队列订单（交付闸照常适用，统一队列只调度 CLI）。
             t.pop("backend", None)
-            t["pinnedBackend"] = backend
-            backend = None
-        if backend is None:
-          # 队列任务：执行者未定——validate_options/适配器能力校验移交 runner 出槽
-          # 后（execution.execute 复核全量契约）；backend 键从任务中移除，runner 以
-          # "无 backend" 识别队列订单（交付闸照常适用，统一队列只调度 CLI）。
-            t.pop("backend", None)
+            if backend is not None:
+                t["pinnedBackend"] = backend
         else:
             if error := orders.validate_options(t, backend):
                 return {"ok": False, "error": error, "detail": t.get("id")}
@@ -86,9 +95,9 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
                     return {"ok": False, "error": "E_MANAGED_OPTIONS", "detail": t.get("id")}
             t["backend"] = backend
         t_cwd = str(t.get("cwd") or "").strip()
-  # 生效 cwd：task 自带 cwd 优先（相对则以顶层真实 cwd 为基准），否则顶层
+        # 生效 cwd：task 自带 cwd 优先（相对则以顶层真实 cwd 为基准），否则顶层
         eff_raw = anchor_path(t_cwd, top_real) if t_cwd else top_real
-        effective = _realpath(eff_raw)
+        effective = canonical_display(eff_raw)
         if effective is None or (roots and not _within(effective, roots)):
             return {"ok": False, "error": "E_TASK_CWD_OUTSIDE_ALLOWED_ROOTS",
                     "detail": "task[%s].cwd 不在任何允许根内或无法解析: %s"
@@ -122,9 +131,9 @@ def _validate_resume_plan_paths(plan: dict, roots: list) -> str | None:
     if not plan_cwd:
         return "plan.cwd 缺失（不回退推断，状态不可信）"
     if not os.path.isabs(plan_cwd):
-  # 相对路径的校验锚点是服务器进程 cwd，而 runner 执行锚点是
-  # BASE_DIR——锚点不一致可被篡改绕到插件目录执行。合法 state 的 plan.cwd
-  # 在 submit 时已被改写为绝对真实路径，相对路径一律判不可信。
+        # 相对路径的校验锚点是服务器进程 cwd，而 runner 执行锚点是
+        # BASE_DIR——锚点不一致可被篡改绕到插件目录执行。合法 state 的 plan.cwd
+        # 在 submit 时已被改写为绝对真实路径，相对路径一律判不可信。
         return ("plan.cwd 不是绝对路径（submit 时本应改写为绝对真实路径）: %s"
                 % plan_cwd)
     if roots and not _within(plan_cwd, roots):
@@ -174,8 +183,8 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     if not isinstance(plan, dict):
         return {"accepted": False, "error": "E_BAD_PLAN",
                 "detail": "plan 必须是含非空 tasks 数组的 JSON object", "isError": True}
-  # 自然语言阶段结构（stages/depends）→ 现有 tasks/deps/stage 形态；
-  # 用户无需手写每任务依赖声明。非法结构如实拒绝。
+    # 自然语言阶段结构（stages/depends）→ 现有 tasks/deps/stage 形态；
+    # 用户无需手写每任务依赖声明。非法结构如实拒绝。
     try:
         plan = normalize_plan(plan)
     except (ValueError, TypeError) as exc:
@@ -189,15 +198,15 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     if roots_error is not None:
         return roots_error
 
-  # 逐任务 cwd/allowedPaths 允许根校验（真实路径口径）+ 绝对真实路径改写 +
-  # 顶层 cwd 注入（见 helper）
+    # 逐任务 cwd/allowedPaths 允许根校验（真实路径口径）+ 绝对真实路径改写 +
+    # 顶层 cwd 注入（见 helper）
     prep = _prepare_workflow_plan(plan, cwd_raw, roots)
     if not prep.get("ok"):
         return {"accepted": False, "error": prep["error"],
                 "detail": prep.get("detail"), "isError": True}
     plan = prep["plan"]
-  # 提交即用 dag.py 建真实依赖并校验（环/缺失依赖/stage 逆序 fail-closed），
-  # 不等 runner 异步才报 E_INVALID_PLAN。
+    # 提交即用 dag.py 建真实依赖并校验（环/缺失依赖/stage 逆序 fail-closed），
+    # 不等 runner 异步才报 E_INVALID_PLAN。
     dag_errors = Dag(plan).errors()
     if dag_errors:
         return {"accepted": False, "error": "E_BAD_PLAN",
@@ -215,18 +224,17 @@ def _tool_workflow(ctx: McpContext, args: dict) -> dict:
     if args.get("ownerSessionId"):
         plan["ownerSessionId"] = args["ownerSessionId"]
 
-
-  # stateDir 建在解析后的真实 cwd 下（与 plan.cwd/索引指针同口径）
-    cwd = Path(_realpath(cwd_raw) or cwd_raw)
-  # cwd fail-fast：绝不静默创建目录——打错字的工作目录会被自动建成空目录并把
-  # 整个 workflow 派进错误项目；目录必须真实存在才放行。
+    # stateDir 建在解析后的真实 cwd 下（与 plan.cwd/索引指针同口径）
+    cwd = Path(canonical_display(cwd_raw) or cwd_raw)
+    # cwd fail-fast：绝不静默创建目录——打错字的工作目录会被自动建成空目录并把
+    # 整个 workflow 派进错误项目；目录必须真实存在才放行。
     if not cwd.is_dir():
         return {"accepted": False, "error": "E_CWD_MISSING",
                 "detail": ("工作目录不存在：请提供真实存在的项目目录（管家不会自动创建目录）；"
                            "确认路径拼写与盘符"),
                 "cwd": str(cwd), "isError": True}
-  # stateDir 名追加短 uuid 且 exist_ok=False：同秒两次提交不会拿到同名目录
-  # 静默共用（编排状态互相覆盖）；冲突即失败，绝不共用。
+    # stateDir 名追加短 uuid 且 exist_ok=False：同秒两次提交不会拿到同名目录
+    # 静默共用（编排状态互相覆盖）；冲突即失败，绝不共用。
     state_dir = cwd / (".butler-workflow-%s-%s"
                        % (time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:6]))
     try:
@@ -272,7 +280,7 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
     roots, roots_error = _workflow_cwd_guard(ctx, cwd_raw)
     if roots_error is not None:
         return roots_error
-    cwd = Path(cwd_raw)
+    cwd = Path(canonical_display(cwd_raw) or cwd_raw)
     if not cwd.is_dir():
         return {"accepted": False, "error": "E_CWD_MISSING",
                 "detail": "工作目录不存在，请提供真实存在的项目目录",
@@ -304,9 +312,9 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
         return {"accepted": False, "error": "E_STATE_DIR_MISSING",
                 "detail": "索引指向的 stateDir 不存在: %s"
                           % entry.get("stateDir"), "isError": True}
-  # stateDir 必须真实位于该 cwd 之下（realpath 前缀校验）——索引
-  # 文件可被改指别处（同机其他目录甚至允许根外），编排状态与索引所指位置同源才
-  # 可信；_within 内部走 _realpath，junction/symlink 按真实目标判定。
+    # stateDir 必须真实位于该 cwd 之下（realpath 前缀校验）——索引
+    # 文件可被改指别处（同机其他目录甚至允许根外），编排状态与索引所指位置同源才
+    # 可信；_within 内部走 _realpath，junction/symlink 按真实目标判定。
     if not _within(state_dir, [str(cwd)]):
         return {"accepted": False, "error": "E_RESUME_STATE_UNTRUSTED",
                 "detail": ("stateDir 不在 cwd 之下（索引指针不可信）: %s（cwd=%s，"
@@ -319,8 +327,8 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
                 "isError": True}
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
-  # state 必须是 dict 且含 plan(dict) 与 tasks(dict)——
-  # 结构不可信即拒绝（无 plan 无法保真续跑；tasks 非 dict 非编排器落盘格式）。
+        # state 必须是 dict 且含 plan(dict) 与 tasks(dict)——
+        # 结构不可信即拒绝（无 plan 无法保真续跑；tasks 非 dict 非编排器落盘格式）。
         if (not isinstance(state, dict)
                 or not isinstance(state.get("plan"), dict)
                 or not isinstance(state.get("tasks"), dict)):
@@ -329,31 +337,30 @@ def _tool_workflow_resume(ctx: McpContext, args: dict) -> dict:
         return {"accepted": False, "error": "E_BAD_STATE",
                 "detail": "orchestrator-state.json 缺失/损坏: %s: %s"
                           % (type(exc).__name__, exc), "isError": True}
-  # plan.cwd / task.cwd / task.allowedPaths 逐项真实路径+允许根
-  # 再校验（state 文件可被篡改，submit 时的校验不作 resume 时的信任凭证）；
-  # 未授权/状态不可信 → 拒绝续跑，绝不 spawn（不自动重派）。
+    # plan.cwd / task.cwd / task.allowedPaths 逐项真实路径+允许根
+    # 再校验（state 文件可被篡改，submit 时的校验不作 resume 时的信任凭证）；
+    # 未授权/状态不可信 → 拒绝续跑，绝不 spawn（不自动重派）。
     untrusted = _validate_resume_plan_paths(state["plan"], roots)
     if untrusted is not None:
         return {"accepted": False, "error": "E_RESUME_STATE_UNTRUSTED",
                 "detail": untrusted, "isError": True}
     if not ctx.record_visible(state["plan"], scope):
         raise _ToolError("E_SESSION_SCOPE_MISMATCH", "请从原主对话恢复此工作流")
-    scope = session_access.recorded_scope(state["plan"])
     for task in state["plan"].get("tasks") or []:
         if not isinstance(task, dict):
             return {"accepted": False, "error": "E_BACKEND_ARCHIVED_OR_UNKNOWN",
                     "detail": "plan.tasks 条目必须是 object", "isError": True}
         raw_backend = task.get("backend") or task.get("pinnedBackend")
         if raw_backend is not None and backend_name(raw_backend) is None:
-          # 显式 backend 不在当前支持列表：历史计划照旧如实拒绝（不猜测改派）。
-          # 无 backend 的队列任务合法，续跑出槽时由队列分配执行者。
+            # 显式 backend 不在当前支持列表：历史计划照旧如实拒绝（不猜测改派）。
+            # 无 backend 的队列任务合法，续跑出槽时由队列分配执行者。
             return {"accepted": False, "error": "E_BACKEND_ARCHIVED_OR_UNKNOWN",
                     "detail": "task[%s] 的执行者不在当前支持列表: %s"
                               % (task.get("id"), raw_backend), "isError": True}
         _check_task_access(task)
-  # 索引里的 summaryFile 不作写入路径——索引可被允许根内
-  # 的会话篡改，照写等于任意路径建目录+覆写文件。summary 一律落在 stateDir 之下
-  # （write_summary 本就只写这一个文件），索引字段仅作展示回显。
+    # 索引里的 summaryFile 不作写入路径——索引可被允许根内
+    # 的会话篡改，照写等于任意路径建目录+覆写文件。summary 一律落在 stateDir 之下
+    # （write_summary 本就只写这一个文件），索引字段仅作展示回显。
     summary_file = state_dir / "workflow-summary.json"
     previous_summary = summary_file.stat().st_mtime_ns if summary_file.is_file() else 0
     summary_path = str(summary_file)
@@ -412,14 +419,35 @@ def _workflow_task(ctx: McpContext, args: dict, run_id: str) -> tuple[Path, str,
         state = json.loads(state_file.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return None
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise _ToolError(
+            "E_BAD_STATE",
+            f"orchestrator-state.json 缺失/损坏: {type(exc).__name__}: {exc}",
+        ) from exc
+    if (
+        not isinstance(state, dict)
+        or not isinstance(state.get("plan"), dict)
+        or not isinstance(state.get("tasks"), dict)
+    ):
+        raise _ToolError("E_BAD_STATE", "状态文件须含 plan(object) 与 tasks(object)")
     task = state["tasks"].get(tid)
     if task is None:
         return None
+    if not isinstance(task, dict):
+        raise _ToolError("E_BAD_STATE", f"tasks[{tid}] 必须是 object")
+    history = task.get("history")
+    if history is None:
+        history = []
+    elif not isinstance(history, list):
+        raise _ToolError("E_BAD_STATE", f"tasks[{tid}].history 必须是数组")
     snapshot = task if workflow_index.task_run_id(task) == run_id else next(
-        (old for old in task.get("history", []) if old.get("run_id") == run_id and "status" in old), None
+        (old for old in history if isinstance(old, dict) and old.get("run_id") == run_id and "status" in old),
+        None,
     )
     if snapshot is None:
         return None
+    if not isinstance(snapshot.get("status"), str):
+        raise _ToolError("E_BAD_STATE", f"tasks[{tid}].status 必须是字符串")
     if args.get("ownerSessionId") is not None and not ctx.record_visible(state["plan"], ctx.session_scope(args)):
         raise _ToolError("E_SESSION_SCOPE_MISMATCH", "当前主会话无权访问该工作流子任务")
     return directory, tid, snapshot

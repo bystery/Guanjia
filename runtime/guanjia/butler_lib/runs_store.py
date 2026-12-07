@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from . import db, dispatch_contract
+from .path_security import canonical_display, same_cwd
 from .run_outcome import RunOutcome
 from .storage import now_iso
 
@@ -99,6 +100,73 @@ def children(run_id: str):
                             (run_id,)).fetchall()
 
 
+def path_clause(column: str) -> str:
+    """Return a SQL equality predicate for a path column (case-insensitive on Windows)."""
+    return f"{column}=? COLLATE NOCASE" if os.name == "nt" else f"{column}=?"
+
+
+def query_by_paths(
+    conn,
+    select_from: str,
+    path_filters,
+    *,
+    where: tuple[str, ...] = (),
+    params: tuple = (),
+    order_by: str = "",
+    limit: int | None = None,
+    row_key: str | None = None,
+    sort_key=None,
+    predicate=None,
+) -> list:
+    """Run a path-filtered SELECT with Windows short-path/symlink fallback.
+
+    ``path_filters`` is a sequence of ``(sql_column, row_field, target_path)``.
+    """
+    resolved = [
+        (col, field, canonical_display(target) or str(Path(target).resolve()))
+        for col, field, target in path_filters
+    ]
+    fast_where = [*(path_clause(col) for col, _, _ in resolved), *where]
+    fast_params = [*(target for _, _, target in resolved), *params]
+    order_sql = f" ORDER BY {order_by}" if order_by else ""
+    limit_sql = " LIMIT ?" if limit is not None else ""
+    if limit is not None:
+        fast_params.append(limit)
+    rows = conn.execute(
+        f"{select_from} WHERE {' AND '.join(fast_where)}{order_sql}{limit_sql}",
+        fast_params,
+    ).fetchall()
+    if os.name != "nt":
+        return [row for row in rows if predicate(row)] if predicate else rows
+
+    def matches(row) -> bool:
+        return all(same_cwd(row[field], target) for _, field, target in resolved) and (
+            predicate is None or predicate(row)
+        )
+
+    rows = [row for row in rows if matches(row)]
+    if (limit is not None and len(rows) >= limit) or (limit is None and predicate is not None and rows):
+        return rows
+
+    fallback_where = [*(f"{col} IS NOT NULL" for col, _, _ in resolved), *where]
+    fallback = conn.execute(
+        f"{select_from} WHERE {' AND '.join(fallback_where)}{order_sql}",
+        params,
+    ).fetchall()
+    key_of = (lambda r: r[row_key]) if row_key is not None else tuple
+    seen = {key_of(row) for row in rows}
+    for row in fallback:
+        key = key_of(row)
+        if key not in seen and matches(row):
+            rows.append(row)
+            seen.add(key)
+            if limit is not None and len(rows) >= limit:
+                break
+    if sort_key is not None:
+        rows.sort(key=sort_key, reverse=True)
+    return rows
+
+
 def list_runs(*, states=(), finished_before=None, limit=None):
     conditions, params = [], []
     if states:
@@ -145,12 +213,14 @@ def workspace_runs(conn, workspace_id: str):
 
 
 def insert_session(conn, order: dict, *, at: float, status="active") -> None:
+    cwd = order.get("cwd")
+    resolved_cwd = canonical_display(cwd) or cwd
     conn.execute(
         """INSERT INTO sessions (session_key, backend, account, cwd, owner_session_id, native_session_id,
                                  credential_fingerprint, last_run_id, round, status, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (order["managedSessionId"], order.get("pinnedBackend") or order.get("backend"),
-         order.get("managedAccount"), order.get("cwd"), order.get("ownerSessionId"),
+         order.get("managedAccount"), resolved_cwd, order.get("ownerSessionId"),
          order.get("nativeSessionId"), order.get("managedCredentialFingerprint"), order["runId"],
          order["round"], status, at, at),
     )
@@ -159,13 +229,14 @@ def insert_session(conn, order: dict, *, at: float, status="active") -> None:
 def insert_run(conn, root: Path, order: dict, *, at=None, record_created=True) -> None:
     at = time.time() if at is None else at
     cwd = order.get("cwd")
-    resolved_cwd = str(Path(cwd).resolve()) if isinstance(cwd, str) and cwd.strip() else cwd
+    resolved_cwd = canonical_display(cwd) or cwd
+    resolved_root = canonical_display(root) or str(Path(root).resolve())
     conn.execute(
         """INSERT INTO runs (run_id, request_id, run_root, task_id, parent_run_id, session_key,
                  round, owner_session_id, cwd, backend, account, model, goal, order_json,
                  state, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
-        (order["runId"], order["requestId"], str(Path(root).resolve()), order.get("taskId"),
+        (order["runId"], order["requestId"], resolved_root, order.get("taskId"),
          order.get("parentRunId"), order.get("managedSessionId"), order.get("round"), order.get("ownerSessionId"),
          resolved_cwd, order.get("backend"), order.get("account"), order.get("model"), order.get("goal"),
          encode(order), at, at),

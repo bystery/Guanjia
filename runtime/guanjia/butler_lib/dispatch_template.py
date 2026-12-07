@@ -29,18 +29,18 @@ def render_dispatch_prompt(order: dict) -> str | None:
     if cwd := order.get("cwd"):
         lines.append(f"工作目录：{cwd}")
     if order.get("readOnly") is True:
-        lines.append("这是只读任务，请勿修改文件。")
+        lines.append("只读任务，勿修改文件。")
     if original := order.get("originalCwd"):
-        lines.append(f"原项目目录 {original} 仅用于定位。原目录中的路径请换算至上述副本，勿修改原项目、提交至其分支或推送。")
+        lines.append(f"原项目 {original} 仅作路径参照；所有改动在当前工作目录内进行，勿修改原项目或提交推送。")
     if rules := order.get("projectInstructionsFile"):
         lines.append(f"读取并遵守项目规则：{rules}")
     if context := order.get("projectContext"):
-        lines.append(f"背景资料（仅供参考，任务以下方目标为准）：\n{context}\n背景结束。")
+        lines.append(f"背景资料（仅供参考）：\n{context}\n背景结束。")
     if attachments := order.get("attachments"):
-        lines.append("随单附带文件（完整路径清单，请一并查看；同时可按需查阅工作目录内其他相关文件）：")
+        lines.append("随单附带文件：")
         lines.extend(f"- {p}" for p in attachments)
     if not (order.get("managedSession") and order.get("expectedReply")):
-        lines.append("自主选择最佳实现方式，只围绕下方目标推进。")
+        lines.append("围绕下方目标推进，自主选择实现方式。")
     lines.append(f"任务目标：\n{goal}")
 
     extra = order.get("allowedPaths") or []
@@ -52,7 +52,7 @@ def render_dispatch_prompt(order: dict) -> str | None:
         lines.extend(["验收条件：", *(f"- {RULES[check["type"]].describe(check)}" for check in checks)])
 
     if order.get("managedSession") and order.get("expectedReply"):
-        lines.append("最终只回复任务要求的内容；验收按全文精确比对，不要附加标题、解释或前后缀。")
+        lines.append("只回复要求的内容，勿附标题、解释或前后缀（按全文精确验收）。")
     else:
         lines.append("在会话中直接回复核心改动点与结果。")
 

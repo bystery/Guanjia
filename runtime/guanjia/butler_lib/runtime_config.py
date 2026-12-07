@@ -13,6 +13,9 @@ _CLIENT_NAMES = {
     "workbuddy ai": "workbuddy_ai",
     "antigravity": "antigravity",
     "zcode": "zcode",
+    "miaoshou": "miaoshou",
+    "catpaw": "miaoshou",
+    "catpaw cli": "miaoshou",
 }
 _reported_host: str | None = None
 

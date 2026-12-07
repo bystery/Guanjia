@@ -236,7 +236,7 @@ class McpAndWorkflowTests(unittest.TestCase):
         from contextlib import ExitStack
         from butler_lib import accounts, backend_runtime, catalog, dispatch_runner
 
-        config = dispatch_queue.config_read()
+        config = dispatch_queue.snapshot()["config"]
         self.addCleanup(dispatch_queue.set_config, config)
         dispatch_queue.set_config({"maxConcurrency": 5, "scaffolds": {"zcode": {"maxAccountInFlight": 5}}})
         for i in range(3):
@@ -582,7 +582,7 @@ class McpAndWorkflowTests(unittest.TestCase):
         print(proc.stdout.strip())
 
     def test_resume_notifies_same_run_before_summary_after_transient_state_read(self):
-        from butler_lib import db, orders, runs_store, workflow_index
+        from butler_lib import db, orders, process_identity, runs_store, workflow_index
         from butler_lib.orchestrator import Orchestrator
         from butler_lib.storage import write_json
         from runtime.mcp import mcp_tools_workflow, watch_workflow
@@ -871,6 +871,197 @@ class McpAndWorkflowTests(unittest.TestCase):
         ctx_ready = json.loads(hook_ready.stdout)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("test-sess-ready", ctx_ready)
         self.assertNotIn("尚未完成执行账号配置", ctx_ready)
+
+    def test_runs_gc_survives_corrupt_workflow_state_and_cleans_other_runs(self):
+        from butler_lib import db, orders, runs_gc, runs_store, workflow_index
+
+        runs_root = self._base / "runs"
+        project = self._base / "gc-corrupt-wf"
+        project.mkdir()
+        wf_dir = project / ".butler-workflow-corrupt"
+        wf_dir.mkdir()
+        (wf_dir / "orchestrator-state.json").write_text('{"tasks":', encoding="utf-8")
+
+        cancelled_order = orders.build_order("zcode", "cancelled task", project)
+        cancelled_order["taskId"] = "t1"
+        cancelled_rid = cancelled_order["runId"]
+        expired_order = orders.build_order("zcode", "expired task", project)
+        expired_rid = expired_order["runId"]
+        (runs_root / expired_rid).mkdir(parents=True)
+        old = time.time() - 2 * 86400
+        os.utime(runs_root / expired_rid, (old, old))
+        with db.transaction() as conn:
+            runs_store.insert_run(conn, runs_root, cancelled_order, at=old)
+            runs_store.finish(
+                conn, cancelled_rid,
+                {"order": cancelled_order, "accepted": False,
+                 "receipt": {"accepted": False, "dispatchState": "cancelled"}},
+                at=old,
+            )
+            runs_store.insert_run(conn, runs_root, expired_order, at=old)
+            runs_store.finish(
+                conn, expired_rid,
+                {"order": expired_order, "accepted": True,
+                 "receipt": {"accepted": True, "dispatchState": "completed"}},
+                at=old,
+            )
+        workflow_index.add(project, {"workflowId": wf_dir.name, "stateDir": str(wf_dir)},
+                           {"t1": {"run_id": cancelled_rid}})
+
+        report = runs_gc.collect_garbage(runs_root, older_than_days=1, dry_run=False)
+        self.assertEqual(report["errors"], 1, report)
+        self.assertIsNotNone(runs_store.get(cancelled_rid))
+        self.assertIsNone(runs_store.get(expired_rid))
+        self.assertFalse((runs_root / expired_rid).exists())
+
+    def test_windows_case_insensitive_cwd_lookup_in_status_and_pending(self):
+        from butler_lib import db, managed_cli, orders, runs_store
+
+        runs_root = self._base / "runs"
+        repo = self._base / "MixedCaseRepo"
+        repo.mkdir()
+        owner = "case-owner"
+        order = orders.build_order("zcode", "case probe", repo)
+        order.update(ownerSessionId=owner, readOnly=True, managedSession=True)
+        rid = order["runId"]
+        with db.transaction() as conn:
+            managed_cli.reserve(conn, runs_root, order)
+            runs_store.insert_run(conn, runs_root, order)
+            runs_store.finish(conn, rid, {"accepted": True, "receipt": {"dispatchState": "completed"}})
+            if os.name == "nt":
+                conn.execute("UPDATE runs SET cwd=? WHERE run_id=?", (str(repo).lower(), rid))
+
+        query_cwd = str(repo).upper() if os.name == "nt" else str(repo)
+        status = mcp_tools_query._tool_status(
+            mcp_server._context, {"detail": "full", "cwd": query_cwd, "ownerSessionId": owner},
+        )
+        self.assertIn(rid, [row["runId"] for row in status["recent_dispatch_journal"]])
+        with db.connect() as conn:
+            pending = managed_cli.pending_for_project(conn, runs_root, Path(query_cwd), owner)
+        self.assertEqual([item["runId"] for item in pending], [rid])
+
+    def test_workflow_summary_status_and_watchers_forward_real_fields(self):
+        from butler_lib import db, orders, process_identity, runs_store, workflow_index
+        from butler_lib.orchestrator import Orchestrator
+        from butler_lib.storage import write_json
+        from butler_lib.tool_errors import ToolError
+        from runtime.mcp import mcp_tools_workflow
+
+        # 1) workflow_runner summary status: completed / failed / in_flight / needs_attention
+        cwd = self._base / "summary-contract"
+        cwd.mkdir()
+
+        def run_case(name: str, tasks: list, prep_fn):
+            state_dir = cwd / f".butler-workflow-{name}"
+            plan = {"cwd": str(cwd), "tasks": tasks}
+            orch = Orchestrator(plan, state_dir, runs_root=self._base / "runs")
+            state = orch.initialize()
+            prep_fn(orch, state)
+            summary_path = state_dir / "workflow-summary.json"
+            with patch.object(mcp_server._context, "allowed_roots", return_value=([str(self._base)], "test")):
+                summary = workflow_runner.run_resume(state_dir, summary_path)
+            written = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], written["status"])
+            return state_dir, summary, written
+
+        # 1a) in_flight + downstream not_started
+        def prep_in_flight(orch, state):
+            rid_a = state["tasks"]["A"]["run_id"]
+            state["tasks"]["A"]["status"] = "dispatched"
+            order = orders.build_order("zcode", "A", cwd, run_id=rid_a)
+            order["taskId"] = "A"
+            with db.transaction() as conn:
+                runs_store.insert_run(conn, self._base / "runs", order)
+            self.assertTrue(runs_store.claim(rid_a, os.getpid(), process_identity.create_time(os.getpid())))
+            write_json(orch.state_path, state)
+
+        in_flight_dir, _, in_flight_summary = run_case(
+            "inflight",
+            [{"id": "A", "goal": "A", "stage": 1}, {"id": "B", "goal": "B", "stage": 2, "deps": ["A"]}],
+            prep_in_flight,
+        )
+        self.assertEqual(in_flight_summary["status"], "in_flight")
+        self.assertEqual(in_flight_summary["in_flight"], ["A"])
+        self.assertEqual(in_flight_summary["not_started"], ["B"])
+        self.assertEqual(in_flight_summary["incomplete"], ["B"])
+
+        # watch_workflow.py emits guanjia.workflow.in_flight and forwards real summary keys
+        watched = subprocess.run(
+            [sys.executable, "-X", "utf8", str(_RUNTIME / "mcp" / "watch_workflow.py"), str(in_flight_dir)],
+            encoding="utf-8", capture_output=True, check=True, timeout=8,
+        )
+        wf_event = json.loads(watched.stdout)
+        self.assertEqual(wf_event["type"], "guanjia.workflow.in_flight")
+        self.assertEqual(wf_event["status"], "in_flight")
+        self.assertEqual(wf_event["in_flight"], ["A"])
+        self.assertEqual(wf_event["not_started"], ["B"])
+        self.assertEqual(wf_event["incomplete"], ["B"])
+        self.assertEqual(wf_event["verified"], [])
+
+        # watch_hidden.py emits task.in_flight (exit 0) for A, and task.incomplete (exit 1) for B
+        watch_a = subprocess.run(
+            [sys.executable, "-X", "utf8", str(_RUNTIME / "mcp" / "watch_hidden.py"),
+             "--workflow", str(in_flight_dir), "A", "0", "", "0", "0", "dispatched"],
+            encoding="utf-8", capture_output=True, timeout=8,
+        )
+        self.assertEqual(watch_a.returncode, 0, (watch_a.stdout, watch_a.stderr))
+        ev_a = json.loads(watch_a.stdout)
+        self.assertEqual(ev_a["type"], "guanjia.workflow.task.in_flight")
+        self.assertEqual(ev_a["summaryStatus"], "in_flight")
+
+        watch_b = subprocess.run(
+            [sys.executable, "-X", "utf8", str(_RUNTIME / "mcp" / "watch_hidden.py"),
+             "--workflow", str(in_flight_dir), "B", "0", "", "0", "0", "pending"],
+            encoding="utf-8", capture_output=True, timeout=8,
+        )
+        self.assertEqual(watch_b.returncode, 1, (watch_b.stdout, watch_b.stderr))
+        ev_b = json.loads(watch_b.stdout)
+        self.assertEqual(ev_b["type"], "guanjia.workflow.task.incomplete")
+        self.assertEqual(ev_b["summaryStatus"], "in_flight")
+
+        # 1b) needs_attention (needs_escalation when dispatched run is missing in SQLite)
+        def prep_escalation(orch, state):
+            state["tasks"]["A"]["status"] = "dispatched"
+            write_json(orch.state_path, state)
+
+        esc_dir, _, esc_summary = run_case("esc", [{"id": "A", "goal": "A", "stage": 1}], prep_escalation)
+        self.assertEqual(esc_summary["status"], "needs_attention")
+        self.assertEqual(esc_summary["needs_escalation"], ["A"])
+        watched_esc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(_RUNTIME / "mcp" / "watch_workflow.py"), str(esc_dir)],
+            encoding="utf-8", capture_output=True, check=True, timeout=8,
+        )
+        esc_event = json.loads(watched_esc.stdout)
+        self.assertEqual(esc_event["type"], "guanjia.workflow.completed")
+        self.assertEqual(esc_event["status"], "needs_attention")
+        self.assertEqual(esc_event["needs_escalation"], ["A"])
+
+        # 1c) completed / failed
+        completed_dir = cwd / ".butler-workflow-completed"
+        write_json(completed_dir / "workflow-summary.json", {
+            "status": "completed", "verified": ["A"], "failed": [], "blocked": [],
+            "cancelled": [], "not_started": [],
+        })
+        watched_done = subprocess.run(
+            [sys.executable, "-X", "utf8", str(_RUNTIME / "mcp" / "watch_workflow.py"), str(completed_dir)],
+            encoding="utf-8", capture_output=True, check=True, timeout=8,
+        )
+        done_event = json.loads(watched_done.stdout)
+        self.assertEqual(done_event["type"], "guanjia.workflow.completed")
+        self.assertEqual(done_event["status"], "completed")
+        self.assertEqual(done_event["verified"], ["A"])
+
+        # 2) _workflow_task validates state cleanly with _ToolError("E_BAD_STATE", ...)
+        bad_dir = cwd / ".butler-workflow-bad-state"
+        bad_dir.mkdir()
+        rid_bad = orders.new_run_id()
+        workflow_index.add(cwd, {"workflowId": bad_dir.name, "stateDir": str(bad_dir)},
+                           {"T1": {"run_id": rid_bad}})
+        for corrupt in ('{"tasks":', json.dumps({"tasks": {}}), json.dumps({"plan": {}, "tasks": []})):
+            (bad_dir / Orchestrator.STATE_FILENAME).write_text(corrupt, encoding="utf-8")
+            with self.assertRaises(ToolError) as exc_info:
+                mcp_tools_workflow._workflow_task(mcp_server._context, {}, rid_bad)
+            self.assertEqual(exc_info.exception.code, "E_BAD_STATE")
 
 
 if __name__ == "__main__":

@@ -2,9 +2,8 @@
 
 Protocol errors propagate; eval_js ALWAYS checks exceptionDetails (never silently
 swallowed); conditions must return bool; page mutations are never implicitly
-retried. Streaming toolkit: wait_for_condition / wait_for_change / stream_until_stable
-(conditional polling 100-200ms + cooldown second confirmation; a None probe resets
-stability; per-eval 15s, fallback 180s; no fixed blind sleep).
+retried. Polling helper: ``wait_for_condition`` (100ms conditional polling;
+per-eval 15s; no fixed blind sleep).
 """
 from __future__ import annotations
 
@@ -139,7 +138,7 @@ class CdpSession:
                 send_task = asyncio.create_task(socket.send(json.dumps({
                     "id": request_id, "method": method, "params": params,
                 })))
-  # A failed reader/close also interrupts a blocked send operation.
+                # A failed reader/close also interrupts a blocked send operation.
                 await asyncio.wait((send_task, future), return_when=asyncio.FIRST_COMPLETED)
                 if future.done():
                     message = await future
@@ -165,13 +164,17 @@ class CdpSession:
                         def finished(task):
                             self._detached_sends.discard(task)
                             if not task.cancelled():
-                                task.exception()
+                                exc = task.exception()
+                                if exc is not None:
+                                    self.log(f"detached send task failed ({method}): {type(exc).__name__}: {exc}")
                         send_task.add_done_callback(finished)
                 if send_task.done():
                     try:
                         send_task.result()
-                    except (asyncio.CancelledError, Exception):
+                    except asyncio.CancelledError:
                         pass
+                    except Exception as exc:
+                        self.log(f"send task cleanup error ({method}): {type(exc).__name__}: {exc}")
             if not future.done():
                 future.cancel()
             elif not future.cancelled():
@@ -207,9 +210,9 @@ class CdpSession:
             return remote.get("value")
 
     async def eval_js(self, expression, *, timeout_s=15, read_only=False, retries=0):
-  # Streaming: the Chromium main thread is busy, Runtime.evaluate queues 5-15s,
-  # so the default per-eval deadline is 15s. exceptionDetails is ALWAYS
-  # checked in _evaluate (never silently swallowed).
+        # Streaming: the Chromium main thread is busy, Runtime.evaluate queues 5-15s,
+        # so the default per-eval deadline is 15s. exceptionDetails is ALWAYS
+        # checked in _evaluate (never silently swallowed).
         return await self._evaluate(expression, await_promise=False, timeout_s=timeout_s,
                                     read_only=read_only, retries=retries)
 
@@ -226,53 +229,3 @@ class CdpSession:
                 return True, True
             await asyncio.sleep(min(interval_ms / 1000, max(0, deadline - time.monotonic())))
         return False, False
-
-    async def wait_for_change(self, expression, *, initial, timeout_s=30, interval_ms=100):
-        """The caller supplies the single baseline captured BEFORE sending."""
-        if initial is None:
-            raise ConditionContractError("an explicit pre-action baseline is required")
-        deadline = time.monotonic() + timeout_s
-        while (remaining := deadline - time.monotonic()) > 0:
-            value = await self.eval_js(expression, timeout_s=remaining, read_only=True)
-            if value is not None and value != initial:
-                return True, value
-            await asyncio.sleep(min(interval_ms / 1000, max(0, deadline - time.monotonic())))
-        return False, initial
-
-    async def stream_until_stable(self, expression, *, interval_ms=200, stable_count=3,
-                                  cooldown_s=2.5, timeout_s=180, probe_timeout_s=15,
-                                  clock=time.monotonic, sleeper=asyncio.sleep):
-        """Poll read-only ``expression`` until ``stable_count`` equal readings survive ``cooldown_s`` (None resets)."""
-        if stable_count < 1 or interval_ms <= 0 or timeout_s <= 0 or cooldown_s < 0 or probe_timeout_s <= 0:
-            raise ConditionContractError("positive budgets/interval and stable_count>=1 required")
-        deadline = clock() + timeout_s
-        last = None
-        stable = 0
-        while (remaining := deadline - clock()) > 0:
-            try:
-                value = await self.eval_js(expression, timeout_s=min(probe_timeout_s, remaining),
-                                           read_only=True, retries=0)
-            except CommandTimeout:
-                value = None
-            if value is None:
-                stable, last = 0, None  # unreadable probe != unchanged: reset
-            elif value == last:
-                stable += 1
-            else:
-                stable, last = 1, value
-            if stable >= stable_count:
-  # cooldown second confirmation against a thinking-pause false stable
-                await sleeper(min(cooldown_s, max(0, deadline - clock())))
-                remaining = deadline - clock()
-                if remaining <= 0:
-                    break
-                try:
-                    recheck = await self.eval_js(expression, timeout_s=min(probe_timeout_s, remaining),
-                                                 read_only=True, retries=0)
-                except CommandTimeout:
-                    recheck = None
-                if recheck is not None and recheck == last:
-                    return True, last
-                stable, last = 0, None  # changed/unreadable during cooldown -> false stable
-            await sleeper(min(interval_ms / 1000, max(0, deadline - clock())))
-        return False, last

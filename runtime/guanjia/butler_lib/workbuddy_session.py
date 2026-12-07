@@ -103,7 +103,7 @@ def _cancel_terminal(subtype) -> bool:
 
 
 def _message_text(message: dict) -> str:
-  # thinking/tool_use 块不是用户可见回复，只累计 text 块。
+    # thinking/tool_use 块不是用户可见回复，只累计 text 块。
     content = message.get("content")
     if isinstance(content, str):
         return content
@@ -251,7 +251,7 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
     def _drive_messages() -> None:
         nonlocal init, result, native, active, seen_model, last_report, error
         nonlocal cancel_at, cancel_ack, cancel_ack_subtype, cancel_result_subtype, tool_used
-  # None=完成驱动：只由 result 终态事件/进程退出/用户停止收尾，不设任务截止。
+        # None=完成驱动：只由 result 终态事件/进程退出/用户停止收尾，不设任务截止。
         while timeout_s is None or time.monotonic() - started < timeout_s:
             now = time.monotonic()
             if active and not cancel_at and files.cancel_requested():
@@ -278,9 +278,9 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
             if kind == "system" and event.get("subtype") == "init":
                 init, native = event, event.get("session_id")
                 active = bool(native)
-  # WB AI 等执行者可能只在 init 里回读 model（assistant 事件缺
-  # model 字段）；只看 assistant 会导致“已按请求模型执行”被误判
-  # 为模型未验证 → incomplete。两处都采，assistant 优先。
+                # WB AI 等执行者可能只在 init 里回读 model（assistant 事件缺
+                # model 字段）；只看 assistant 会导致“已按请求模型执行”被误判
+                # 为模型未验证 → incomplete。两处都采，assistant 优先。
                 if not seen_model:
                     seen_model = event.get("model")
             elif kind == "assistant":
@@ -296,13 +296,13 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
                 piece = delta.get("delta") if isinstance(delta, dict) else None
                 if isinstance(piece, dict) and piece.get("type") in (None, "text_delta") \
                         and isinstance(piece.get("text"), str):
-  # 无归属 message id 的 delta 归入同一流式槽位，连续 delta 才能拼成整段。
+                    # 无归属 message id 的 delta 归入同一流式槽位，连续 delta 才能拼成整段。
                     key = delta.get("message_id") or event.get("message_id") or "__stream__"
                     if stream.add(key, piece["text"], append=True):
                         persist_reply()
             elif kind == "control_response":
-  # 执行者对我们 control_request 的原生应答：interrupt 被受理的
-  # 回执（不等于终态，终态仍须等 result 事件证明）。
+                # 执行者对我们 control_request 的原生应答：interrupt 被受理的
+                # 回执（不等于终态，终态仍须等 result 事件证明）。
                 if cancel_at:
                     response = event.get("response") or {}
                     if response.get("request_id") == INTERRUPT_REQUEST_ID:
@@ -335,8 +335,8 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
         same_project = isinstance(project, str) and same_path(project, cwd)
         verified = bool(native and (not resume or resume == native)
                         and native == result.get("session_id") and same_project)
-      # 三事实分离：执行完成只认原生终态证据；模型/权限符合性单独报 config，
-      # 不用 seen_model == model 原始字符串相等否定已完成（hy4free≡hy4-free 归一比对）。
+        # 三事实分离：执行完成只认原生终态证据；模型/权限符合性单独报 config，
+        # 不用 seen_model == model 原始字符串相等否定已完成（hy4free≡hy4-free 归一比对）。
         accepted = verified and result.get("subtype") == "success" and result.get("is_error") is not True
         # 取消终态仅认明确取消类 subtype，或 interrupt 被受理后返回的非 success 终态
         result_session = result.get("session_id")
@@ -347,7 +347,7 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
         state = "completed" if accepted else "cancelled" if cancelled else "unknown" if transport else "not_sent"
         if not accepted and not cancelled and error is None:
             if not has_result and stream_text:
-      # 无原生终态但过程中已有产出：保留文本并明确"勿整单重派"，不许回执成空回复。
+                # 无原生终态但过程中已有产出：保留文本并明确"勿整单重派"，不许回执成空回复。
                 error = (f"原生终态未回执；已保留过程中文本 {len(stream_text)} 字"
                          "（replySource=stream），可核对已有产物，勿整单重派")
             else:
@@ -400,12 +400,10 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
             for key in ("retryAt", "retryAfterSeconds"):
                 if key in structured:
                     receipt[key] = structured[key]
-      # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable），
-      # 不再用全局正则文本层改写自由文本；上游给出的 retryAt 已在上方原样透传。
             if model_scoped_only(structured):
                 receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
                                modelScopedLimit=True)
-      # Only the provider's explicit refusal can establish that no work was accepted.
+            # Only the provider's explicit refusal can establish that no work was accepted.
             if result.get("requestAccepted") is False:
                 receipt["dispatchState"] = "not_sent"
         if not accepted and not cancelled and transport and (tail := transport.stderr_preview()):
@@ -418,7 +416,7 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
             if tool_used:
                 receipt["hasSideEffect"] = True
         state = receipt["dispatchState"]
-      # 非 success 且非取消的 result subtype 是已确认的原生失败终态，不是 unknown。
+        # 非 success 且非取消的 result subtype 是已确认的原生失败终态，不是 unknown。
         native_failed = bool(result.get("subtype") and result.get("subtype") != "success"
                              and not _cancel_terminal(result.get("subtype")))
         execution_status = ("completed" if accepted else "not_sent" if state == "not_sent"

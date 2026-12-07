@@ -25,7 +25,7 @@ _PERMISSION = "skip-permissions(auto)"
 
 def _agy_env() -> dict:
     env = dict(os.environ)
-  # socks 代理原样保留：OAuth 子进程据此给出清晰提示，不能被改写成无效的 http 代理。
+    # socks 代理原样保留：OAuth 子进程据此给出清晰提示，不能被改写成无效的 http 代理。
     if antigravity_network.proxy_error():
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         env.setdefault("NO_PROXY", AGY_NO_PROXY)

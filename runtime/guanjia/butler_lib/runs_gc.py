@@ -51,9 +51,7 @@ HOUSEKEEPING_MIN_INTERVAL_SECONDS = 86400
 _EXAMPLES_LIMIT = 10
 
 
-# ---------------------------------------------------------------------------
 # 安全判定（SQLite 单一事实源 + 进程探活 fail-closed）
-# ---------------------------------------------------------------------------
 
 def _norm_root(path: Path) -> str:
     return os.path.normcase(str(Path(path).resolve()))
@@ -100,7 +98,7 @@ def _failure_evidence(conn, row) -> str | None:
     return None
 
 
-def _workflow_cancellation_pending(row) -> bool:
+def _workflow_cancellation_pending(row, *, out: dict | None = None) -> bool:
     if row["task_id"] is None or row["started_at"] is not None:
         return False
     location = workflow_index.locate(row["run_id"])
@@ -110,15 +108,35 @@ def _workflow_cancellation_pending(row) -> bool:
     path = workflow_index.state_path(cwd, directory)
     if path is None or not path.is_file():
         return False
-    state = read_json_dict(path, strict=True)
-    task = state["tasks"].get(task_id)
-    return task is not None and task.get("run_id") == row["run_id"] and task["status"] in (
-        "pending", "ready", "dispatched",
-    )
+    try:
+        state = read_json_dict(path, strict=True)
+        tasks = state.get("tasks")
+        if not isinstance(tasks, dict):
+            raise ValueError(f"{path} 缺少 tasks 对象")
+        task = tasks.get(task_id)
+        if task is None:
+            return False
+        if not isinstance(task, dict):
+            raise ValueError(f"{path} 任务 {task_id!r} 格式无效")
+        if task.get("run_id") != row["run_id"]:
+            return False
+        status = task.get("status")
+        if not isinstance(status, str):
+            raise ValueError(f"{path} 任务 {task_id!r} 缺少 status")
+        return status in ("pending", "ready", "dispatched")
+    except (OSError, ValueError) as exc:
+        if out is not None:
+            out["errors"] += 1
+        print(
+            f"guanjia: runs gc retained {row['run_id']} after workflow state "
+            f"inspection failed ({path}): {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return True
 
 
 def _row_candidate(conn, row, cutoff: float, orphan_cutoff: float,
-                   now: float, pid_source) -> dict | None:
+                   now: float, pid_source, *, out: dict | None = None) -> dict | None:
     if _runner_alive(row, pid_source):
         return None
     state = row["state"]
@@ -143,7 +161,7 @@ def _row_candidate(conn, row, cutoff: float, orphan_cutoff: float,
             return None
         return {"dispatchState": "unknown", "ageEpoch": finished,
                 "backend": row["backend"], "evidence": evidence}
-    if finished > cutoff or (state == "cancelled" and _workflow_cancellation_pending(row)):
+    if finished > cutoff or (state == "cancelled" and _workflow_cancellation_pending(row, out=out)):
         return None
     return {"dispatchState": state or "unknown", "ageEpoch": finished,
             "backend": row["backend"], "evidence": None}
@@ -175,9 +193,7 @@ class _PidBatch:
         return self._pids
 
 
-# ---------------------------------------------------------------------------
 # collect_garbage：主入口
-# ---------------------------------------------------------------------------
 
 _rmtree_force = fs_safety.rmtree_force
 
@@ -230,7 +246,7 @@ def _collect_garbage(runs_root, older_than_days: float, dry_run: bool, force_tem
             out["examined"] += 1
             row = db_rows.get(run_id)
             run_dir = disk_dirs.get(run_id) or (runs_root / run_id)
-            verdict = (_row_candidate(conn, row, cutoff, orphan_cutoff, now, pid_source)
+            verdict = (_row_candidate(conn, row, cutoff, orphan_cutoff, now, pid_source, out=out)
                        if row is not None else _untracked_dir_candidate(run_dir, orphan_cutoff))
             if verdict is None:
                 out["kept"] += 1
@@ -348,9 +364,7 @@ def _gc_orphan_sessions(runs_root: Path, out: dict, dry_run: bool, *, now: float
         out["errors"] += 1
 
 
-# ---------------------------------------------------------------------------
 # 第一层回收：run 内临时产物 / 已确认事件 / 过期索引 / 可丢弃工作流副本
-# ---------------------------------------------------------------------------
 
 def _example_bucket(report: dict, payload: dict) -> None:
     if len(report["examples"]) < _EXAMPLES_LIMIT:
