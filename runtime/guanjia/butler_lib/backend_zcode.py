@@ -89,6 +89,33 @@ def ensure_isolated_telemetry(home: Path) -> Path:
     return path
 
 
+_ZCODE_VERSION_RE = re.compile(r"\d+(?:\.\d+){1,3}")
+
+
+def _zcode_version() -> str | None:
+    override = os.environ.get("GUANJIA_ZCODE_VERSION", "").strip()
+    if override:
+        match = _ZCODE_VERSION_RE.match(override)
+        return match[0] if match else None
+    if version := windows_file_version(ZCODE_ELECTRON.value()):
+        match = _ZCODE_VERSION_RE.match(version.strip())
+        if match:
+            return match[0]
+    if cli := ZCODE_CJS.value():
+        cli_path = Path(cli)
+        for root in (cli_path.parent, cli_path.parent.parent, cli_path.parent.parent.parent):
+            pkg = root / "package.json"
+            if not pkg.is_file():
+                continue
+            try:
+                raw = json.loads(pkg.read_text(encoding="utf-8")).get("version")
+            except (OSError, ValueError):
+                continue
+            if isinstance(raw, str) and (match := _ZCODE_VERSION_RE.match(raw.strip())):
+                return match[0]
+    return None
+
+
 def _builtin_config() -> Path | None:
     cli = Path(ZCODE_CJS.require())
     candidates = (cli.parent.parent / "config/provider/zcode-builtin.json",
@@ -115,13 +142,12 @@ def _login_launch(home: Path, *, family: str = "bigmodel") -> tuple[list[str], d
            "ELECTRON_RUN_AS_NODE": "1", "ZCODE_DATA_BASE_DIR": str(home),
            "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE": str(builtin),
            "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE": str(personal)}
-    electron = ZCODE_ELECTRON.require()
     if family == "zai":
-        version = windows_file_version(electron)
+        version = _zcode_version()
         if not version:
             raise LoginFailure("incompatible_version", "无法读取本机 ZCode 版本")
         return [NODE.require(), str(DRIVERS_DIR / "zcode_zai_login.mjs"), str(personal.parent), version], env
-    return [electron, str(cli), "login", family, "--no-browser", "--json"], env
+    return [ZCODE_ELECTRON.require(), str(cli), "login", family, "--no-browser", "--json"], env
 
 
 def _confirm_login(home: Path, output: str, *, family: str = "bigmodel") -> dict | None:
@@ -384,7 +410,7 @@ def _plan_preflight(profile: ExecutionProfile) -> tuple:
         if type(expires) not in (int, float) or expires <= time.time():
             return (not_sent_refusal("E_ACCOUNT_MODEL_UNAVAILABLE", error="Start Plan 权益过期或缺少截止时间"),
                     None, None, None, None)
-        version = windows_file_version(ZCODE_ELECTRON.value())
+        version = _zcode_version()
         if version is None:
             return (not_sent_refusal("E_BACKEND_UNAVAILABLE", error="无法读取 ZCode Start Plan 所需的本机版本"),
                     None, None, None, None)
@@ -708,7 +734,7 @@ def _quota(entry: dict, *, plan_only: bool = False) -> dict:
         return cached
     credentials = _credentials_path(entry)
     try:
-        version = windows_file_version(ZCODE_ELECTRON.value())
+        version = _zcode_version()
         if not version:
             return {"status": "unknown", "reason": "version_unknown"}
         payload = {"credentials": str(credentials),

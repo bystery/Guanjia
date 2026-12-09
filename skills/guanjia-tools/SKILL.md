@@ -19,9 +19,9 @@ description: 当准备调用管家 MCP 工具时使用，提供 8 个工具（pa
 
 ## 3. 后台监控、等待与停止
 - **完成监控**：派发回执包含 `completionMonitor`（单任务 `watch_hidden.py`，工作流 `watch_workflow.py`），按 `program` + `args` 挂为后台任务即可在完成时接收通知。
-- `guanjia_wait`：限时查询等待（`waitSeconds` 0–300，默认 0）。超时仅返回 `terminal=false`，**绝不会中止后台任务**。
+- `guanjia_wait`：限时等待任务状态（`waitSeconds` 0–300，默认 0）。超时仅返回 `terminal=false`，不影响后台任务运行。
 - `guanjia_stop(runId=...)`：请求停止在途任务或尚未执行的 DAG 子任务；提交停止后通过 `guanjia_result(runId=...)` 确认终态。
 
 ## 4. 结果查询与工作流续跑
-- `guanjia_result(runId)`：获取终态 `reply` / `artifacts` / `accepted`；`runId` 不存在直接返回 `E_RUN_NOT_FOUND`（勿重试），正在跑但未落回执返回 `observation_unknown` / `running`。`replyTruncated=true` 时读 `replyFile`。
+- `guanjia_result(runId)`：获取终态 `reply` / `artifacts` / `accepted`；不存在返回 `E_RUN_NOT_FOUND`，进行中返回 `observation_unknown` / `running`，`replyTruncated=true` 时读取 `replyFile`。
 - `guanjia_workflow_resume`：传入 `cwd`（可选 `workflowId`）从既有 `stateDir` 恢复未完成任务。

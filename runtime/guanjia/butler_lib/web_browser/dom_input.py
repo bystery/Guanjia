@@ -8,7 +8,7 @@ import re
 import time
 from pathlib import Path
 
-from .cdp_stream import CdpSession, CommandTimeout
+from .cdp_stream import CdpError, CdpSession, CommandTimeout, TRANSPORT_ERRORS
 
 
 class AttachmentUploadError(RuntimeError):
@@ -277,7 +277,7 @@ async def wait_card_increment(count_cards, *, baseline: dict, expected: dict,
             if texts_fn is not None:
                 try:
                     texts = await texts_fn() or []
-                except Exception as exc:
+                except TRANSPORT_ERRORS as exc:
                     detail["domTextsError"] = f"{type(exc).__name__}: {exc}"
                 else:
                     detail["domTexts"] = [str(t)[:120] for t in list(texts)[:20]]

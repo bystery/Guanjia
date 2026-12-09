@@ -193,8 +193,6 @@ class _PidBatch:
         return self._pids
 
 
-# collect_garbage：主入口
-
 _rmtree_force = fs_safety.rmtree_force
 
 
@@ -364,8 +362,6 @@ def _gc_orphan_sessions(runs_root: Path, out: dict, dry_run: bool, *, now: float
         print("guanjia: runs gc orphan sessions failed: %s" % exc, file=sys.stderr)
         out["errors"] += 1
 
-
-# 第一层回收：run 内临时产物 / 已确认事件 / 过期索引 / 可丢弃工作流副本
 
 def _example_bucket(report: dict, payload: dict) -> None:
     if len(report["examples"]) < _EXAMPLES_LIMIT:

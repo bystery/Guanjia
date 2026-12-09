@@ -24,7 +24,9 @@ from butler_lib import (
 from butler_lib.backend_browser import SITE_ADAPTERS
 from butler_lib.backends import backend_name, get_backend
 from butler_lib.fs_safety import rmtree_force
-from butler_lib.path_security import anchor_path, canonical_display, same_cwd, within as _within
+from butler_lib.path_security import (
+    anchor_path, canonical_display, check_allowed_paths, check_attachments, same_cwd, within as _within,
+)
 from butler_lib.runner_common import cancelled_chain, prepare_run_input, refused_chain
 from butler_lib.tool_errors import ToolError as _ToolError
 from .mcp_context import McpContext, check_session_access, require, require_cwd, require_run_scope, resolve_run_id, wait_budget, watch_command
@@ -280,17 +282,11 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             "detail": f"cwd 不在允许根内: {cwd_raw}（source={source}）",
             "isError": True,
         }
-    allowed_paths = args.get("allowedPaths") or []
-    for p in allowed_paths:
-        q = anchor_path(p, cwd_raw)
-        if roots and not _within(q, roots):
-            return {"accepted": False, "error": "E_ALLOWED_PATH_OUTSIDE_ROOTS", "detail": f"allowedPaths 项不在允许根内: {p}", "isError": True}
-    for att in (args.get("attachments") or []):
-        if not isinstance(att, str) or not att.strip():
-            return {"accepted": False, "error": "E_BAD_ATTACHMENT", "detail": f"attachments 项必须是非空路径: {att!r}", "isError": True}
-        q = anchor_path(att, cwd_raw)
-        if roots and not _within(q, roots):
-            return {"accepted": False, "error": "E_ATTACHMENT_OUTSIDE_ROOTS", "detail": f"attachments 项不在允许根内: {att}", "isError": True}
+    _, err = check_allowed_paths(args.get("allowedPaths"), cwd_raw, roots)
+    if err is not None:
+        return {"accepted": False, "error": err[0], "detail": err[1], "isError": True}
+    if err := check_attachments(args.get("attachments"), cwd_raw, roots):
+        return {"accepted": False, "error": err[0], "detail": err[1], "isError": True}
 
     resolved_cwd = canonical_display(cwd_raw)
     if resolved_cwd is None:

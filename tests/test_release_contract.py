@@ -71,6 +71,7 @@ for backend in ('qoder', 'qoder_cn', 'qoderwork_cn'):
     bridge, *_ = backends.get_backend(backend).required_paths
     assert Path(bridge).parent == backend_runtime.BRIDGES_DIR and Path(bridge).is_file()
 assert (backend_runtime.DRIVERS_DIR / 'qoder_turn.mjs').is_file()
+assert (backend_runtime.BRIDGES_DIR / 'hide_windows_preload.cjs').is_file()
 panel = mcp_server.PICKER_PAGE
 assert 'guanjia-model-picker' in panel_assets.render_panel_html(panel)
 for name in ('watch_hidden.py', 'watch_workflow.py'):

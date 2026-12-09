@@ -1,8 +1,4 @@
-"""WorkBuddy's native stream-json protocol for project-bound turns.
-
-The protocol usage follows dsh-connect-workbuddy's MIT CLI bridge. Its
-in-memory session mapping is replaced by Butler's existing durable mapping.
-"""
+"""WorkBuddy's native stream-json protocol for project-bound turns."""
 from __future__ import annotations
 
 import hashlib

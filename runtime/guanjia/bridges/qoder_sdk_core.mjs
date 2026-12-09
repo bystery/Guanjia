@@ -2,7 +2,7 @@ import { redactSecrets } from './native_turn_files.mjs';
 // qoder_sdk_core.mjs — Shared Qoder SDK NDJSON control-protocol core.
 
 import { spawn } from 'child_process';
-import { existsSync, appendFileSync } from 'fs';
+import { existsSync, appendFileSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { createInterface } from 'node:readline';
@@ -73,6 +73,7 @@ export class QoderSDKCore {
     this._lineBuffer = '';
     this._decoder = new StringDecoder('utf-8'); // UTF-8 safe chunk processing (multi-byte split across chunks)
     this._initReceived = false; // system/init arrival — sendTurn waits for this
+    this._nonJsonLines = 0;
     this._currentAssistantText = '';
     // Last turn's streamed assistant text, kept across clear/stop/kill so a turn
     // that never produced a result can still hand back what the model wrote.
@@ -158,7 +159,7 @@ export class QoderSDKCore {
         QODERCN_CONFIG_DIR: this.configDir, QODER_CONFIG_DIR: this.configDir,
         ...(this.product === 'qoder' ? {HOME: this.configDir, USERPROFILE: this.configDir} : {}),
         QODER_EXPOSE_TOKEN_USAGE: '1',
-        QODER_AGENT_SDK_VERSION: this._profile.sdkVersion,
+        QODER_AGENT_SDK_VERSION: this._resolveSdkVersion(),
         QODER_AGENT_SDK_LANGUAGE: this._profile.language || 'zh-CN',
       },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -231,6 +232,25 @@ export class QoderSDKCore {
     });
 
     return { ready: true, model: this.modelId };
+  }
+
+  _resolveSdkVersion() {
+    const fromEnv = process.env.QODER_AGENT_SDK_VERSION?.trim();
+    if (fromEnv) return fromEnv;
+    const entry = this.command[this.command.length - 1];
+    for (const dir of [dirname(entry), dirname(dirname(entry))]) {
+      const pkgPath = join(dir, 'package.json');
+      if (!existsSync(pkgPath)) continue;
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+        if (typeof pkg?.name === 'string' && /qoder/i.test(pkg.name) && typeof pkg?.version === 'string' && pkg.version.trim()) {
+          return pkg.version.trim();
+        }
+      } catch (err) {
+        if (!(err instanceof SyntaxError) && err?.code !== 'ENOENT') throw err;
+      }
+    }
+    return this._profile.sdkVersion;
   }
 
   _sendControl(subtype, extra = {}) {
@@ -314,8 +334,10 @@ export class QoderSDKCore {
       try {
         msg = JSON.parse(trimmed);
       } catch (err) {
-        if (process.env.QODER_DEBUG) {
-          console.error(`[qoder-stdout] non-JSON line (${err?.message || err}): ${redactSecrets(trimmed.slice(0, 240))}`);
+        if (!(err instanceof SyntaxError)) throw err;
+        this._nonJsonLines += 1;
+        if (this._nonJsonLines <= 5 || process.env.QODER_DEBUG) {
+          console.error(`[qoder-stdout] non-JSON line #${this._nonJsonLines}: ${redactSecrets(trimmed.slice(0, 240))}`);
         }
         continue;
       }
@@ -454,6 +476,7 @@ export class QoderSDKCore {
     // 目标模型与 spawn 模型不同时，先预热 get_models 再调用 set_model 切至目标原生 key
     if (this._spawnModelId !== this.modelId) {
       let models = [];
+      let lastCatalogErr = null;
       for (const strategy of ['cache', 'live']) {
         try {
           const resp = await this._controlOnce('get_models', { fetchStrategy: strategy }, 20000);
@@ -464,11 +487,11 @@ export class QoderSDKCore {
                 || models.some(m => this._matchesTarget(m, this.modelId))) break;
           }
         } catch (err) {
-          if (process.env.QODER_DEBUG) {
-            console.error(`[qoder-get_models] strategy=${strategy} failed: ${err?.message || err}`);
-          }
+          lastCatalogErr = err;
+          console.error(`[qoder-get_models] strategy=${strategy} failed: ${err?.message || err}`);
         }
       }
+      if (!models.length && lastCatalogErr) throw lastCatalogErr;
       const row = models.find(m => this._matchesTarget(m, this.modelId));
       if (models.length && !row) {
         throw this._workerError(
@@ -623,8 +646,8 @@ export class QoderSDKCore {
       this.lastAssistantText = this._currentAssistantText;
       reject(new Error('Adapter killed'));
     }
-    if (this._child) {
-      try { this._child.kill(); } catch {}
+    if (this._child && !this._child.killed) {
+      this._child.kill();
     }
     this._alive = false;
     this._state = 'exited';
@@ -639,6 +662,7 @@ export class QoderSDKCore {
       lastMsgAt: this._lastMsgAt,
       idleMs: this._lastMsgAt ? Date.now() - this._lastMsgAt : null,
       sessionId: this._sessionId,
+      nonJsonLines: this._nonJsonLines,
       turnIds: this.turnIds,
       resultSeq: this._resultSeq,
     };

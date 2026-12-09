@@ -18,7 +18,7 @@ jobs:
         run: |
           python -X utf8 -m pytest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $scripts = Get-ChildItem runtime/guanjia/bridges/*.mjs,runtime/guanjia/drivers/*.mjs,runtime/mcp/panel/panel.js
+          $scripts = Get-ChildItem runtime/guanjia/bridges/*.mjs,runtime/guanjia/bridges/*.cjs,runtime/guanjia/drivers/*.mjs,runtime/mcp/panel/*.js
           foreach ($script in $scripts) {
             node --check $script.FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

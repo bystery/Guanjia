@@ -5,13 +5,12 @@ import json
 import math
 import os
 import re
-import subprocess
 from functools import partial
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from . import workbuddy_account, workbuddy_login, workbuddy_session
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, not_sent_refusal
-from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, NODE, NO_WINDOW, ProfileSpec,
+from .backend_runtime import (Backend, CatalogPolicy, NODE, ProfileSpec,
                               ModelDiscovery, attach_facts, node_preload_args, redact)
 from .install_paths import InstallPath, windows_product_path
 
@@ -29,22 +28,6 @@ def _credential_env() -> dict:
                  "CODEBUDDY_AUTH_TOKEN", "CODEBUDDY_API_KEY", "CODEBUDDY_CODE_API_KEY",
                  "CODEBUDDY_BASE_URL", "CODEBUDDY_CUSTOM_HEADERS"}
     return {key: value for key, value in os.environ.items() if key.upper() not in overrides}
-
-
-def _optional_live_models(region: str, pool: list) -> list:
-    if os.environ.get("GUANJIA_DSH_WORKBUDDY_CATALOG") != "1":
-        return []
-    config_paths = [entry.get("configSrc") for entry in pool]
-    request = {"region": region,
-               "configPaths": config_paths}
-    proc = subprocess.run([NODE.require(), str(DRIVERS_DIR / "workbuddy_models.mjs")],
-                          input=json.dumps(request), capture_output=True, encoding="utf-8",
-                          timeout=15, check=True, creationflags=NO_WINDOW)
-    payload = json.loads(proc.stdout)
-    entries = payload.get("entries") if isinstance(payload, dict) else None
-    if not isinstance(entries, list) or len(entries) != len(pool) or not all(isinstance(row, dict) for row in entries):
-        raise ValueError(f"WorkBuddy DSH 目录响应必须与 {len(pool)} 个账号一一对应")
-    return entries
 
 
 def _cached_catalog(path: Path) -> dict:
@@ -140,29 +123,13 @@ def _models(region: str, pool: list) -> tuple:
     unknown = 0
     diagnostics = [{"account": entry["account"], **detail}
                    for entry, (_, issues) in zip(pool, fetched, strict=True) for detail in issues]
-    entries = []
-    if not all(live):
-        try:
-            entries = _optional_live_models(region, pool)
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            detail = getattr(exc, "stderr", None) or str(exc)
-            diagnostics.append({"scope": "catalog", "stage": "dsh", "reason": type(exc).__name__,
-                                "detail": redact(detail)})
     for index, entry in enumerate(pool):
-        result = entries[index] if entries else {}
-        if result.get("status") == "catalog_unavailable":
-            diagnostics.append({"account": entry["account"], "reason": "catalog_unavailable",
-                                "detail": redact(result["error"])})
         config = entry.get("configSrc")
         models = _cli_models(live[index])
-        verified = bool(models) or result.get("status") == "verified"
-        native = bool(models)
-        promotions = _promotions(live[index]) if native else {}
-        if not models and verified:
-            models = result.get("models") or []
+        verified = bool(models)
+        promotions = _promotions(live[index]) if verified else {}
         if not verified:
             unknown += 1
-            # 目录证据只取账号自有隔离 configSrc，不混入宿主安装缓存。
             if not isinstance(config, str) or not config.strip():
                 diagnostics.append({"account": entry["account"], "stage": "local_config",
                                     "reason": "E_MANAGED_ACCOUNT_CONFIG_REQUIRED",
@@ -183,11 +150,11 @@ def _models(region: str, pool: list) -> tuple:
             })
             record["offers"].append({
                 "account": str(entry["account"]),
-                "creditMultiplier": _multiplier(model.get("creditMultiplier" if verified and not native else "credits")),
+                "creditMultiplier": _multiplier(model.get("credits")),
                 "reasoning": model.get("reasoning"),
                 "efforts": _EFFORTS if model.get("reasoning") is not False else (),
                 "inputTokenLimit": model.get("maxInputTokens"),
-                **({"contextWindows": _context_choices(model)} if native else {}),
+                **({"contextWindows": _context_choices(model)} if verified else {}),
                 "promotions": promotions.get(model_id) or model.get("promotions") or [],
                 "evidence": "live" if verified else "local_config",
                 "selectable": True,

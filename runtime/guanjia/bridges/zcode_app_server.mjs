@@ -455,6 +455,10 @@ export class ZCodeAppServerAdapter {
         msg = JSON.parse(trimmed);
       } catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
+        this.nonJsonLines = (this.nonJsonLines || 0) + 1;
+        if (this.nonJsonLines <= 5 || process.env.ZCODE_DEBUG) {
+          console.error(`[zcode-stdout] non-JSON line #${this.nonJsonLines}: ${redactSecrets(trimmed.slice(0, 240))}`);
+        }
         continue;
       }
       if (typeof this.onEvent === 'function') this.onEvent(msg);

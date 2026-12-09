@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .cdp_stream import CdpError, TRANSPORT_ERRORS
 from .dom_input import AttachmentUploadError
 from .journal import SendJournal
 from .lifecycle_gates import RECOVERABLE_ATTACHMENT_ERRORS
@@ -227,7 +228,7 @@ async def upload_attachments(
         return context.result(
             STATUS_BLOCKED, exc.error_code, str(exc), request_id=request_id, journal=journal
         )
-    except Exception as exc:
+    except (*TRANSPORT_ERRORS, AttachmentUploadError) as exc:
         journal.transition(
             "not_sent",
             lastError="E_ATTACHMENT_FAILED",
@@ -322,7 +323,7 @@ async def inline_after_upload_failure(
     if callable(clear):
         try:
             cleared = bool(await clear())
-        except Exception as clear_exc:
+        except (CdpError, AttachmentUploadError, OSError, ValueError) as clear_exc:
             context.log(journal, "clear_attachments failed: %r" % (clear_exc,))
             cleared = False
     if (residual or callable(clear)) and not cleared:

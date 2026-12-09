@@ -57,14 +57,18 @@ const nonempty = value => typeof value === 'string' && value.trim() !== '';
 function nativeModelFromBuiltin(provider) {
   const file = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE;
   if (!file || !nonempty(provider)) return null;
+  let doc;
   try {
-    const rules = JSON.parse(readFileSync(file, 'utf8')).config.providerConfigRules.providerRules;
-    const target = `account:${provider}-individual-coding-plan`;
-    const ids = rules.find(rule => rule.providerId === target)?.config?.builtinModelIds;
-    return Array.isArray(ids) && nonempty(ids[0]) ? ids[0] : null;
-  } catch {
-    return null;
+    doc = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
   }
+  const rules = doc?.config?.providerConfigRules?.providerRules;
+  if (!Array.isArray(rules)) return null;
+  const target = `account:${provider}-individual-coding-plan`;
+  const ids = rules.find(rule => rule.providerId === target)?.config?.builtinModelIds;
+  return Array.isArray(ids) && nonempty(ids[0]) ? ids[0] : null;
 }
 
 export async function authorize({directory, version, publish, fetcher = fetch, wait = sleep}) {
@@ -161,7 +165,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   try {
     console.log(JSON.stringify(await authorize({directory, version, publish: url => console.log(url)})));
   } catch (error) {
-    console.error(error instanceof LoginError ? error.message : 'ZCODE_ZAI_LOGIN=profile:save_failed');
+    console.error(error instanceof LoginError ? error.message : (error?.stack || String(error)));
     process.exitCode = 1;
   }
 }

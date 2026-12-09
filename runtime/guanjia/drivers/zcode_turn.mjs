@@ -219,18 +219,17 @@ try {
   out.accepted = false;
   const message = typeof e?.message === 'string' ? e.message : 'ZCode 原生请求失败';
   out.error = redactSecrets(message);
-  if (e && typeof e === 'object' && ('code' in e || 'data' in e || 'providerCode' in e || 'providerBusinessCode' in e)) {
-    const obj = {};
-    for (const k of ['code', 'message', 'data', 'providerCode', 'providerBusinessCode']) {
-      if (e[k] !== undefined) obj[k] = e[k];
+  const nativeError = extractNativeError(e);
+  if (nativeError) out.nativeError = nativeError;
+  const bizCode = String(nativeError?.providerBusinessCode ?? nativeError?.providerCode ?? nativeError?.code ?? '');
+  if (out.dispatchState === 'not_sent') {
+    if (bizCode === 'MODEL_NOT_FOUND' || bizCode === 'PROVIDER_NOT_FOUND'
+        || /Provider Registry.*不存在.*(?:Model|Provider)/i.test(message)) {
+      out.error_code = 'E_ACCOUNT_MODEL_UNAVAILABLE';
+    } else if (bizCode === 'EFFORT_UNSUPPORTED'
+        || /Reasoning (?:level is required|effort .* is not supported)/i.test(message)) {
+      out.error_code = 'E_EFFORT_UNSUPPORTED';
     }
-    if (Object.keys(obj).length) out.nativeError = obj;
-  }
-  if (out.dispatchState === 'not_sent' && /Provider Registry.*不存在.*(?:Model|Provider)/i.test(message)) {
-    out.error_code = 'E_ACCOUNT_MODEL_UNAVAILABLE';
-  }
-  if (out.dispatchState === 'not_sent' && /Reasoning (?:level is required|effort .* is not supported)/i.test(message)) {
-    out.error_code = 'E_EFFORT_UNSUPPORTED';
   }
 }
 out.elapsed_ms = Date.now() - t0;

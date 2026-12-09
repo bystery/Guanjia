@@ -2,9 +2,6 @@ function accountState(account) {
   if (account.enabled === false) return "disabled";
   if (account.loginStatus === "authentication_required" ||
       ["validation_required", "banned"].includes(account.quota?.status)) return "invalid";
-  // 可用账号数取自队列对 account_states 的惰性判定，与派工负载比 capacity 同口径：
-  // enabled、无 denial、无 12h skip、无 model skip、无短喘息冷却。
-  // 只在用户点「刷新」或真实派工回执后变化，不随定时探测波动。
   if (typeof account.available === "boolean") return account.available ? "active" : "cooling";
   if (account.rateLimitedUntil && Date.parse(account.rateLimitedUntil) > Date.now()) return "cooling";
   if (account.quota?.exhausted === true || (account.exhaustedUntil && Date.parse(account.exhaustedUntil) > Date.now())) return "exhausted";

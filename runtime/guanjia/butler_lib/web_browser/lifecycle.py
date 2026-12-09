@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from .. import runs_store
 from . import attachments as _att
 from . import lifecycle_gates as _gates
-from .cdp_stream import CommandTimeout, ConditionContractError
+from .cdp_stream import CommandTimeout, ConditionContractError, TRANSPORT_ERRORS
 from .dom_input import AttachmentUploadError
 from .evidence import EvidenceStore, build_evidence_payload
 from .identity import (MessageIdentity, attribute_user_message, chat_id_from_url,
@@ -38,6 +38,7 @@ SEND_RETRY_ACCEPTANCE_TIMEOUT_S = _gates.SEND_RETRY_ACCEPTANCE_TIMEOUT_S
 
 _page_effect_ref = _gates.page_effect_ref
 _is_generic_title = _gates.is_generic_title
+_LIFECYCLE_ERRORS = (*TRANSPORT_ERRORS, AttachmentUploadError)
 _title_change_ref = _gates.title_change_ref
 _gate_round_summary = _gates.gate_round_summary
 _gates_summary = _gates.gates_summary
@@ -104,7 +105,7 @@ class ChatLifecycle:
                                          expected_chat_id=expected_chat_id)
         except DuplicateSendError as exc:
             return self._result(STATUS_BLOCKED, exc.error_code, str(exc), request_id=request_id)
-        except Exception as exc:  # never fabricate success; classify by journal truth
+        except _LIFECYCLE_ERRORS as exc:  # never fabricate success; classify by journal truth
             journal = SendJournal.load(self.journal_path, clock=self._clock)
             if self.evidence is not None:
                 self.evidence.log(f"[{request_id}] {traceback.format_exc()}")
@@ -241,7 +242,7 @@ class ChatLifecycle:
         adapter = self.adapter
         try:
             typed = await adapter.type_prompt(prompt)
-        except Exception as exc:
+        except _LIFECYCLE_ERRORS as exc:
             journal.transition("not_sent", lastError="E_TYPE_FAILED",
                                typeError="%s: %s" % (type(exc).__name__, exc))
             return None, None, self._result(STATUS_BLOCKED, "E_TYPE_FAILED",
@@ -258,7 +259,7 @@ class ChatLifecycle:
         self._log(journal, "submitting persisted BEFORE click")
         try:
             click = await adapter.click_send()
-        except Exception as exc:
+        except _LIFECYCLE_ERRORS as exc:
             return None, None, self._unknown(journal, "E_SEND_CLICK_UNKNOWN",
                                              "click delivery unknown (%s: %s); never resending"
                                              % (type(exc).__name__, exc), request_id=request_id)
@@ -316,7 +317,7 @@ class ChatLifecycle:
                                              "send delivery unknown (%s); never resending%s"
                                              % (type(exc).__name__, self._delivery_unknown_note(journal)),
                                              request_id=request_id)
-        except Exception as exc:
+        except _LIFECYCLE_ERRORS as exc:
             if getattr(exc, "not_sent", False) or isinstance(exc, ConditionContractError):
                 # Existing adapters raise ConditionContractError only for pre-click
                 # page-contract failures (editor mismatch / button not enabled /
@@ -375,7 +376,7 @@ class ChatLifecycle:
             snap = None
             try:
                 snap = await self._snapshot()
-            except Exception as exc:
+            except _LIFECYCLE_ERRORS as exc:
                 # 探针异常必须就地 fail-closed：继续等 deadline，由上层落
                 # observation_unknown；绝不因一次探测失败就重发消息。
                 self._log(journal, "acceptance probe error (fail closed): %r" % (exc,))
@@ -448,7 +449,7 @@ class ChatLifecycle:
             snap = None
             try:
                 snap = await self._snapshot()
-            except Exception as exc:
+            except _LIFECYCLE_ERRORS as exc:
                 self._log(journal, "send retry gate round=%d snapshot error (fail closed): %r"
                           % (round_no, exc))
             if not isinstance(snap, dict) or not snap:
@@ -472,7 +473,7 @@ class ChatLifecycle:
             # 越能保证门数据与点击瞬间一致。
             try:
                 click = await self.adapter.click_send()
-            except Exception as exc:
+            except _LIFECYCLE_ERRORS as exc:
                 entry["click"] = {"error": "%s: %s" % (type(exc).__name__, exc)}
                 entry["summary"] += " click=unknown"
                 self._log(journal, "retry click round=%d delivery unknown (%s: %s); never clicking again"
@@ -539,7 +540,7 @@ class ChatLifecycle:
                                          probe_timeout_s=self.probe_timeout_s,
                                          stable_samples=self.stable_samples,
                                          clock=self._clock, sleeper=self._sleeper)
-        except Exception as exc:
+        except _LIFECYCLE_ERRORS as exc:
             return self._unknown(journal, "E_OBSERVATION_TRANSPORT",
                                  "observation transport failed (%s: %s); remote generation left running, no resend"
                                  % (type(exc).__name__, exc), request_id=request_id, recorder=recorder,
@@ -643,7 +644,7 @@ class ChatLifecycle:
                                          probe_timeout_s=self.probe_timeout_s,
                                          stable_samples=self.stable_samples,
                                          clock=self._clock, sleeper=self._sleeper)
-        except Exception as exc:
+        except _LIFECYCLE_ERRORS as exc:
             self._log(journal, "budget-exhausted readback error (fail closed): %r" % (exc,))
             return None
         text = getattr(result, "text", "") or ""

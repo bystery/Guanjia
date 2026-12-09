@@ -223,7 +223,7 @@ class InstallPath:
             ]
             if pool:
                 arg = self.version_arg
-                best = max(
+                best = pool[0] if len(pool) == 1 else max(
                     enumerate(pool),
                     key=lambda item: (_executable_version_key(item[1], arg), -item[0]),
                 )[1]

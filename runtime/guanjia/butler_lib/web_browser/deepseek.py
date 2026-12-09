@@ -21,9 +21,11 @@ from .workflow import (SiteAdapterBase, bound_frame, completion_proof,
 
 SEND_SELECTOR = ".ds-button--primary"
 FILE_INPUT_SELECTOR = 'input[type="file"]'
-# Upfront extension refusals: .zip is filtered by accept; .jsonl passes accept but renders no card.
-KNOWN_REJECTED_EXTENSIONS = frozenset({".zip"})
-KNOWN_DROPPED_EXTENSIONS = frozenset({".jsonl"})
+_STOP_COUNT_JS = (
+    "Array.from(document.querySelectorAll('[role=\"button\"],button')).filter(function(e){"
+    "var a=(e.getAttribute('aria-label')||'')+' '+(typeof e.className==='string'?e.className:'');"
+    "return /停止|stop|Stop/.test(a) && vis(e);}).length"
+)
 CHIP_TEXT_SELECTORS_WIDE = CHIP_TEXT_SELECTORS + ", div, span, li, p"
 # 广选择器必须排除导航/侧栏/回复正文：这些区域的同名文本不是 composer 卡，
 # 计入基线或增量会制造假卡/假成功。
@@ -87,20 +89,19 @@ class DeepSeekAdapter(SiteAdapterBase):
     async def discover(self) -> dict:
         # 编辑器已清空 + 助手节点新增是"发送被接受"的页效应证据；发送确认的文本
         # 身份匹配失败时，lifecycle 用这对条件兜底（缺一不可）。
-        probe = r"""(function(){
-            function vis(e){return e.offsetParent !== null;}
-            var ta = document.querySelector('textarea');
-            var send = document.querySelector('.ds-button--primary');
-            var stop = Array.from(document.querySelectorAll('[role="button"],button')).filter(function(e){
-                var a=(e.getAttribute('aria-label')||'')+' '+(typeof e.className==='string'?e.className:'');
-                return /停止|stop|Stop/.test(a) && vis(e);
-            });
-            var editorEmpty = ta ? ta.value.trim() === '' : null;
-            var asst = document.querySelectorAll('.ds-markdown.ds-assistant-message-main-content');
-            return JSON.stringify({href:location.href, composerFound:!!ta, sendFound:!!send,
-                sendDisabled:send?send.className.indexOf('disabled')>=0:null,
-                stopVisible:stop.length, editorEmpty:editorEmpty, asstCount:asst.length});
-        })()"""
+        probe = (
+            "(function(){"
+            "function vis(e){return e.offsetParent !== null;}"
+            "var ta = document.querySelector('textarea');"
+            "var send = document.querySelector('.ds-button--primary');"
+            "var stop = " + _STOP_COUNT_JS + ";"
+            "var editorEmpty = ta ? ta.value.trim() === '' : null;"
+            "var asst = document.querySelectorAll('.ds-markdown.ds-assistant-message-main-content');"
+            "return JSON.stringify({href:location.href, composerFound:!!ta, sendFound:!!send,"
+            "sendDisabled:send?send.className.indexOf('disabled')>=0:null,"
+            "stopVisible:stop, editorEmpty:editorEmpty, asstCount:asst.length});"
+            "})()"
+        )
         return await self._probe_json(probe) or {}
 
     async def snapshot(self) -> dict:
@@ -108,7 +109,8 @@ class DeepSeekAdapter(SiteAdapterBase):
         stop/send state. Assistant detection = the item contains the reply
         selector; thinking text is carried separately (never mixed into the
         reply)."""
-        probe = r"""(function(){
+        probe = (
+            r"""(function(){
             function vis(e){return e.offsetParent !== null;}
             var items = [];
             Array.from(document.querySelectorAll('[data-virtual-list-item-key]')).forEach(function(e, i){
@@ -125,20 +127,18 @@ class DeepSeekAdapter(SiteAdapterBase):
                 });
             });
             var send = document.querySelector('.ds-button--primary');
-            var stop = Array.from(document.querySelectorAll('[role="button"],button')).filter(function(e){
-                var a=(e.getAttribute('aria-label')||'')+' '+(typeof e.className==='string'?e.className:'');
-                return /停止|stop|Stop/.test(a) && vis(e);
-            });
+            var stop = """
+            + _STOP_COUNT_JS
+            + """;
             var ta=document.querySelector('textarea');
             var editorEmpty=ta?ta.value.trim()==='':null;
             var asst=document.querySelectorAll('.ds-markdown.ds-assistant-message-main-content');
-            // title 供 lifecycle 第三验收信号（标题变化+编辑器已清空双条件）与
-            // 点击前基线（pre_send_baseline 同名 title 字段）比较。
             return JSON.stringify({href:location.href, items:items,
                 sendDisabled:send?send.className.indexOf('disabled')>=0:null,
-                stopVisible:stop.length, editorEmpty:editorEmpty, asstCount:asst.length,
+                stopVisible:stop, editorEmpty:editorEmpty, asstCount:asst.length,
                 title:document.title||''});
         })()"""
+        )
         return await self._probe_json(probe) or {}
 
     def terminal(self, snapshot: dict) -> dict:
@@ -153,17 +153,6 @@ class DeepSeekAdapter(SiteAdapterBase):
                                  interval_s: float = 0.5, clock=None, sleeper=None) -> dict:
         """Upload files via native file input and verify per-turn new attachment cards."""
         files, clock, sleeper = upload_defaults(files, clock, sleeper)
-        for f in files:
-            ext = Path(f["name"]).suffix.lower()
-            if ext in KNOWN_REJECTED_EXTENSIONS:
-                raise AttachmentUploadError(
-                    "%s: site accept list refuses %s files (observed); not disguised" % (f["name"], ext),
-                    error_code="E_ATTACHMENT_REJECTED", detail={"file": f["name"], "extension": ext})
-            if ext in KNOWN_DROPPED_EXTENSIONS:
-                raise AttachmentUploadError(
-                    "%s: site silently discards %s after upload (observed); refusing a fake success"
-                    % (f["name"], ext),
-                    error_code="E_ATTACHMENT_REJECTED", detail={"file": f["name"], "extension": ext})
         info = await self._file_input_info()
         if not info.get("found"):
             raise AttachmentUploadError("no native input[type=file] on the DeepSeek page",

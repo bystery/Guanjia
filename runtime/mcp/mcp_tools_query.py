@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from butler_lib.backends import REGISTRY
-from butler_lib.path_security import canonical_display
+from butler_lib.path_security import canonical_display, within as _within
 from butler_lib import readiness as executor_readiness
 from butler_lib import (
     dispatch_queue,
@@ -32,18 +32,6 @@ JOURNAL_RECENT = 5
 JOURNAL_SUMMARY_CHARS = 80
 WAIT_MAX_SECONDS = 300
 
-STATUS_MINIMAL_FIELDS = (
-    "available",
-    "maxConcurrency",
-    "idleSlots",
-    "queuedTasks",
-    "dispatchableBackends",
-    "blockedBackends",
-    "dataDir",
-    "panelUrl",
-    "reason",
-)
-
 
 def _process_started_at() -> str | None:
     try:
@@ -61,7 +49,7 @@ def _orch_summary(cwd: Path) -> dict:
         tasks = state["tasks"]
         if not isinstance(tasks, dict):
             raise ValueError("tasks 不是 dict")
-    except Exception as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         return {"present": True, "needs_review": True, "error": f"E_BAD_STATE: {exc}"}
     buckets = orchestrator.task_buckets(tasks)
     in_flight = sorted(
@@ -126,8 +114,6 @@ def _short_goal(text: str) -> str:
 def _account_counts(accounts_list: list) -> dict:
     enabled = sum(1 for a in accounts_list if isinstance(a, dict) and a.get("enabled") is not False)
     disabled = sum(1 for a in accounts_list if isinstance(a, dict) and a.get("enabled") is False)
-    # available 与派工负载比 capacity 共用惰性口径：enabled、无 denial、
-    # 无 12h skip、无 model skip、无短喘息冷却；不依赖任何主动探测。
     available = sum(1 for a in accounts_list if isinstance(a, dict) and a.get("available") is True)
     return {"total": len(accounts_list), "enabled": enabled, "disabled": disabled,
             "available": available}
@@ -267,13 +253,41 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, *, diag: 
     }
     if journal:
         out["recent_dispatch_journal"] = list(reversed(journal))
-    if own_state:
-        orch = _orch_summary(cwd)
+    wf_items = workflow_index.read(cwd) if cwd is not None else None
+    latest_wf_dir: Path | None = None
+    if wf_items is not None:
+        wf_rows = []
+        for entry in ctx.visible_workflows(cwd, wf_items, scope)[: workflow_index.MAX_ENTRIES]:
+            raw_dir = str(entry.get("stateDir") or "").strip()
+            sdir = Path(raw_dir) if raw_dir else None
+            exists = bool(sdir and (sdir / STATE_FILENAME).is_file())
+            if exists and latest_wf_dir is None and cwd is not None and _within(sdir, [str(cwd)]):
+                latest_wf_dir = sdir
+            row = {
+                "workflowId": str(entry.get("workflowId") or ""),
+                "stateDir": raw_dir,
+                "exists": exists,
+            }
+            if exists:
+                row["summary"] = _orch_summary(sdir)
+            wf_rows.append(row)
+        out["workflows"] = wf_rows
+    active_state_dir = latest_wf_dir or (cwd if own_state and cwd is not None and (cwd / STATE_FILENAME).is_file() else None)
+    if active_state_dir is not None:
+        orch = _orch_summary(active_state_dir)
+        orch["stateDir"] = str(active_state_dir)
         if orch.get("present") or diag:
             out["orchestrator"] = orch
-        out["reconcile"] = recovery.reconcile(
-            cwd, runs_root, can_read_run=lambda rid: ctx.run_visible(runs_root, rid, scope)
+        out["reconcile"] = (
+            orch if orch.get("needs_review")
+            else recovery.reconcile(
+                active_state_dir, runs_root, can_read_run=lambda rid: ctx.run_visible(runs_root, rid, scope)
+            )
         )
+    elif own_state:
+        if diag:
+            out["orchestrator"] = {"present": False, "state": "not_configured"}
+        out["reconcile"] = {"present": False, "state": "not_configured"}
     elif diag:
         out["orchestrator"] = {"present": False}
         out["reconcile"] = {"present": False, "state": "not_configured"}
@@ -283,17 +297,6 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, *, diag: 
         if cwd is None:
             out["scope"] = "runs_root"
             out["runsRoot"] = str(runs_root)
-    wf_items = workflow_index.read(cwd) if cwd is not None else None
-    if wf_items is not None:
-        out["workflows"] = [
-            {
-                "workflowId": str(e.get("workflowId") or ""),
-                "stateDir": str(e.get("stateDir") or ""),
-                "exists": bool(str(e.get("stateDir") or "").strip())
-                and (Path(str(e.get("stateDir"))) / STATE_FILENAME).is_file(),
-            }
-            for e in ctx.visible_workflows(cwd, wf_items, scope)[: workflow_index.MAX_ENTRIES]
-        ]
     return out
 
 

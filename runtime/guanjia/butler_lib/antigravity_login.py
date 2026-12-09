@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
 import sys
@@ -37,20 +38,34 @@ _CLIENT_HASH = "bf00c418024ba6bf606ccdc37120976e41bc429dd1d46ecf16a729aa532626ea
 _PAIR_HASH = "1d2f041093fd95aa8995a038c711d50a7960da09a505381c09a745d6ad0ecc60"
 
 def client_material(executable: Path) -> tuple[str, str]:
+    env_id = os.environ.get("GUANJIA_AGY_OAUTH_CLIENT_ID", "").strip()
+    env_secret = os.environ.get("GUANJIA_AGY_OAUTH_CLIENT_SECRET", "").strip()
+    if env_id or env_secret:
+        if not env_id or not env_secret:
+            raise ValueError("需同时设置 GUANJIA_AGY_OAUTH_CLIENT_ID 与 GUANJIA_AGY_OAUTH_CLIENT_SECRET")
+        return env_id, env_secret
+
     data = executable.read_bytes()
 
     def match(pattern, fingerprint):
-        return next((item.group().decode("ascii") for item in re.finditer(pattern, data)
-                     if hashlib.sha256(item.group()).hexdigest() == fingerprint), None)
+        found = list(dict.fromkeys(item.group().decode("ascii") for item in re.finditer(pattern, data)))
+        verified = next(
+            (val for val in found if hashlib.sha256(val.encode("ascii")).hexdigest() == fingerprint),
+            None,
+        )
+        if verified is not None:
+            return verified, found
+        return (found[0] if len(found) == 1 else None), found
 
-    client = match(rb"[0-9]{8,16}-[A-Za-z0-9_-]{20,48}\.apps\.googleusercontent\.com", _CLIENT_HASH)
-    pairing = match(rb"GOCSPX-[A-Za-z0-9_-]{28}", _PAIR_HASH)
+    client, client_candidates = match(
+        rb"[0-9]{8,16}-[A-Za-z0-9_-]{20,48}\.apps\.googleusercontent\.com", _CLIENT_HASH
+    )
+    pairing, pairing_candidates = match(rb"GOCSPX-[A-Za-z0-9_-]{28}", _PAIR_HASH)
     if not client or not pairing:
         raise ValueError(
             f"本机 Antigravity 版本的浏览器授权配置未识别 "
             f"(executable={executable.name}, bytes={len(data)}, "
-            f"client_matched={bool(client)}, pairing_matched={bool(pairing)}, "
-            f"expected_client_sha256={_CLIENT_HASH[:12]}, expected_pair_sha256={_PAIR_HASH[:12]})"
+            f"client_candidates={len(client_candidates)}, pairing_candidates={len(pairing_candidates)})"
         )
     return client, pairing
 

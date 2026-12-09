@@ -92,3 +92,29 @@ def within(path, roots) -> bool:
         except ValueError:
             continue
     return False
+
+
+def check_attachments(items, anchor, roots, *, prefix: str = "") -> tuple[str, str] | None:
+    """Validate attachment entries are non-empty strings anchored inside allowed roots."""
+    for att in items or ():
+        if not isinstance(att, str) or not att.strip():
+            return ("E_BAD_ATTACHMENT", f"{prefix}attachments 项必须是非空路径: {att!r}")
+        anchored = anchor_path(att, anchor)
+        if roots and not within(anchored, roots):
+            return ("E_ATTACHMENT_OUTSIDE_ROOTS", f"{prefix}attachments 项不在允许根内: {att}")
+    return None
+
+
+def check_allowed_paths(
+    items, anchor, roots, *, error_code: str = "E_ALLOWED_PATH_OUTSIDE_ROOTS",
+    prefix: str = "", resolve: bool = False,
+) -> tuple[list[str], tuple[str, str] | None]:
+    """Validate (and optionally realpath-resolve) allowedPaths inside allowed roots."""
+    resolved_items: list[str] = []
+    for item in items or ():
+        anchored = anchor_path(str(item), anchor)
+        target = realpath(anchored) if resolve else anchored
+        if (resolve and target is None) or (roots and not within(target, roots)):
+            return [], (error_code, f"{prefix}allowedPaths 项不在允许根内: {item}")
+        resolved_items.append(target)
+    return resolved_items, None

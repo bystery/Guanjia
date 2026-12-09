@@ -23,8 +23,9 @@ from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NODE,
 from .dispatch_contract import (BACKEND_UNAVAILABLE, CANCELLED, COMPLETED, NOT_SENT, UNKNOWN,
                                 DispatchReceipt, ExecutionProfile, dispatch_state)
 from .web_browser import deepseek, gemini, transport
-from .web_browser.cdp_stream import (CdpError, CommandTimeout, ConditionContractError,
-                                     SessionClosed)
+from .web_browser.cdp_stream import (TRANSPORT_ERRORS, CdpError, CommandTimeout,
+                                     ConditionContractError, SessionClosed)
+from .web_browser.dom_input import AttachmentUploadError
 from .web_browser.evidence import EvidenceStore, build_evidence_payload
 from .web_browser.identity import sha256_text
 from .web_browser.journal import RECONCILABLE_STATES, SCHEMA_JOURNAL, SendJournal
@@ -134,7 +135,7 @@ async def _tab_alive(port: int, target_id: str, origin: str, evidence: EvidenceS
         async with tab:
             await tab.wait_for_origin()
         return True
-    except Exception as exc:  # probe only: logged, then fall back to a fresh tab
+    except TRANSPORT_ERRORS as exc:  # probe only: logged, then fall back to a fresh tab
         evidence.log("recorded tab %s unreachable (%s: %s); reopening conversation URL"
                      % (target_id, type(exc).__name__, exc))
         return False
@@ -640,7 +641,7 @@ def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
     except run_control.RunTimedOut:
         _record_port(journal_path, port, tab_info.get("target_id"))
         raise
-    except Exception as exc:
+    except (*TRANSPORT_ERRORS, AttachmentUploadError) as exc:
         try:
             _record_port(journal_path, port, tab_info.get("target_id"))
         except OSError as port_exc:
@@ -755,7 +756,7 @@ def _reconcile_run(run_dir: Path, journal: SendJournal, adapter_class,
 
     except RecoverError:
         raise  # precondition failure stays an explicit error (never a receipt)
-    except Exception as exc:
+    except (*TRANSPORT_ERRORS, AttachmentUploadError) as exc:
         final_status, receipt = _exception_receipt(
             evidence, journal_path, stage, exc, recovered=True
         )

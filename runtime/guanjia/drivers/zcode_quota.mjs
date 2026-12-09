@@ -235,7 +235,9 @@ async function quota({ credentials, provider, identityDigest, version, planOnly,
     return observed({ status: 'unknown', reason: 'response_format', stage: 'coding_plan' });
   }
   if (data.code === 401) return observed({ status: 'authentication_required' });
-  if (data.code === 500 && /当前用户不存在\s*coding plan/i.test(data.msg || '')) return observed({ status: 'no_plan' });
+  if (data.code === 500 && /(?:当前用户不存在\s*coding\s*plan|no\s*coding\s*plan)/i.test(data.msg || '')) {
+    return observed({ status: 'no_plan' });
+  }
   if (!planKey || data.success === false || ![0, 200].includes(data.code)
       || !Array.isArray(data.data?.limits)) return observed({ status: 'unknown', reason: 'response_format', stage: 'coding_plan' });
   const limits = data.data.limits.flatMap(row => {

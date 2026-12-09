@@ -11,6 +11,7 @@ import asyncio
 import json
 import time
 from collections import deque
+from http.client import HTTPException
 
 class CdpError(RuntimeError):
     pass
@@ -31,6 +32,8 @@ class JavaScriptError(CdpError):
 
 class ConditionContractError(CdpError):
     pass
+
+TRANSPORT_ERRORS = (CdpError, OSError, HTTPException, ValueError)
 
 class CdpSession:
     def __init__(self, ws_url, verbose=False, *, connector, event_limit=200):
@@ -118,7 +121,7 @@ class CdpSession:
                     self._events.append(message)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except (*TRANSPORT_ERRORS, RuntimeError, EOFError) as exc:
             failure = SessionClosed(f"CDP reader failed: {type(exc).__name__}: {exc}")
         finally:
             if epoch == self._epoch:
@@ -173,7 +176,7 @@ class CdpSession:
                         send_task.result()
                     except asyncio.CancelledError:
                         pass
-                    except Exception as exc:
+                    except (*TRANSPORT_ERRORS, RuntimeError) as exc:
                         self.log(f"send task cleanup error ({method}): {type(exc).__name__}: {exc}")
             if not future.done():
                 future.cancel()

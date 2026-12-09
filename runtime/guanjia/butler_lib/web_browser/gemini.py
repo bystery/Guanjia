@@ -22,6 +22,16 @@ from .workflow import (SiteAdapterBase, bound_frame, completion_proof,
                        short_hash, turn_scoped_key)
 
 
+_STOP_BUTTONS_JS = (
+    "(function(){var out=[];var btns=document.querySelectorAll('button[aria-label]');"
+    "for(var i=0;i<btns.length;i++){var l=(btns[i].getAttribute('aria-label')||'').trim();"
+    "var ll=l.toLowerCase();"
+    "if(l.indexOf('停止')>=0||ll==='stop'||ll.indexOf('stop generating')>=0"
+    "||ll.indexOf('stop response')>=0||ll.indexOf('stop streaming')>=0)out.push(btns[i]);}"
+    "return out;})()"
+)
+
+
 class GeminiAdapter(SiteAdapterBase):
     """One Gemini chat tab. The shared workflow skeleton lives in workflow.py;
     the identity hierarchy below is Gemini-specific."""
@@ -200,14 +210,7 @@ class GeminiAdapter(SiteAdapterBase):
     async def cancel_generation(self) -> bool:
         """点击站点自身的停止按钮（仅生成中可见）。False = 按钮不在
         （已是终态），绝不伪造「已取消」。"""
-        stop_js = (
-            "(function(){var btns=document.querySelectorAll('button[aria-label]');"
-            "for(var i=0;i<btns.length;i++){var l=(btns[i].getAttribute('aria-label')||'').trim();"
-            "var ll=l.toLowerCase();"
-            "if(l.indexOf('停止')>=0||ll==='stop'||ll.indexOf('stop generating')>=0"
-            "||ll.indexOf('stop response')>=0||ll.indexOf('stop streaming')>=0)return btns[i];}"
-            "return null;})()")
-        return await cdp_click(self.s, stop_js)
+        return await cdp_click(self.s, "(" + _STOP_BUTTONS_JS + ")[0]||null")
 
     async def upload_attachments(self, files: list, *, timeout_s: float = 60.0,
                                  interval_s: float = 0.5, clock=None, sleeper=None) -> dict:
@@ -263,16 +266,15 @@ class GeminiAdapter(SiteAdapterBase):
                 self.log(f"[upload] reset file chooser intercept cleanup failed: {type(exc).__name__}: {exc}")
 
     async def discover(self) -> dict:
-        probe = r"""(function(){
-            var editor=document.querySelector('.ql-editor.textarea');
-            var send=document.querySelector('button[aria-label="发送"]')||document.querySelector('button[aria-label="Send"]');
-            var stop=0;var btns=document.querySelectorAll('button[aria-label]');
-            for(var i=0;i<btns.length;i++){var l=(btns[i].getAttribute('aria-label')||'').trim();
-                var ll=l.toLowerCase();
-                if(l.indexOf('停止')>=0||ll==='stop'||ll.indexOf('stop generating')>=0||ll.indexOf('stop response')>=0||ll.indexOf('stop streaming')>=0){stop++;}}
-            return JSON.stringify({href:location.href, composerFound:!!editor, sendFound:!!send,
-                stopVisible:stop});
-        })()"""
+        probe = (
+            "(function(){"
+            "var editor=document.querySelector('.ql-editor.textarea');"
+            "var send=document.querySelector('button[aria-label=\"发送\"]')||document.querySelector('button[aria-label=\"Send\"]');"
+            "var stop=" + _STOP_BUTTONS_JS + ".length;"
+            "return JSON.stringify({href:location.href, composerFound:!!editor, sendFound:!!send,"
+            "stopVisible:stop});"
+            "})()"
+        )
         return await self._probe_json(probe) or {}
 
     async def snapshot(self) -> dict:
@@ -290,10 +292,7 @@ class GeminiAdapter(SiteAdapterBase):
                  "nodes.sort(function(a,b){return top(a.e)-top(b.e);});"
                  "var items=nodes.map(function(n,i){var t=(n.e.textContent||'').trim();"
                  "return {key:keyOf(n.e),index:i,userIndex:n.userIndex,assistant:n.assistant,text:t,blockText:n.assistant?t:''};});"
-                 "var stop=0;var btns=document.querySelectorAll('button[aria-label]');"
-                 "for(var i=0;i<btns.length;i++){var l=(btns[i].getAttribute('aria-label')||'').trim();"
-                 "var ll=l.toLowerCase();"
-                 "if(l.indexOf('停止')>=0||ll==='stop'||ll.indexOf('stop generating')>=0||ll.indexOf('stop response')>=0||ll.indexOf('stop streaming')>=0){stop++;}}"
+                 "var stop=" + _STOP_BUTTONS_JS + ".length;"
                  # 编辑器已清空是发送被站点接受的最强页效应之一（编辑框内容被
                  # 站点取走），页效应兜底必须与面板增长同时成立。
                  # title 供 lifecycle 第三验收信号（标题变化+编辑器已清空双条件）
@@ -522,11 +521,7 @@ class GeminiAdapter(SiteAdapterBase):
                 if(!boundNode && panels.length>ourUqIdx) {{ boundNode=panels[ourUqIdx];boundPanelIdx=ourUqIdx; }}
                 if(!boundNode)return JSON.stringify({{absent:true, why:'no-panel-after-our-uq', ourUqIdx:ourUqIdx, panelCount:panels.length, url:location.href}});
                 // terminal: stop button present == generating; absent == done
-                var stopPresent=false;
-                var btns=document.querySelectorAll('button[aria-label]');
-                for(var i=0;i<btns.length;i++){{var l=(btns[i].getAttribute('aria-label')||'').trim();
-                    var ll=l.toLowerCase();
-                    if(l.indexOf('停止')>=0||ll==='stop'||ll.indexOf('stop generating')>=0||ll.indexOf('stop response')>=0||ll.indexOf('stop streaming')>=0){{stopPresent=true;break;}}}}
+                var stopPresent={_STOP_BUTTONS_JS}.length>0;
                 var html=boundNode.outerHTML;
                 var rawText=(boundNode.textContent||'').trim();
                 var panelKey=boundNode.getAttribute?(boundNode.getAttribute('data-message-id')||boundNode.getAttribute('data-id')||boundNode.getAttribute('id')||''):'';

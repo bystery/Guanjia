@@ -124,8 +124,6 @@ function adoptQueueSnapshot(snap, updateConfig) {
     if (row && row.account) next.set(`${row.backend}/${row.account}`, row);
   }
   queueAccounts = next;
-  // 真实派工回执写入 account_states 后，队列快照内联更新面板的可用账号口径：
-  // enabled、无 denial、无 12h skip、无 model skip、无短喘息冷却。纯本地惰性读取。
   for (const account of accountRows) {
     const row = next.get(`${backend.value}/${account.account}`);
     if (row) account.available = account.enabled !== false && row.admissible !== false && row.status === "ACTIVE";

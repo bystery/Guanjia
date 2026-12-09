@@ -44,8 +44,6 @@ _PATH_KEYS = frozenset({
 })
 
 
-# 基础判定
-
 def _tree_stats(path: Path, latest: float) -> tuple[int, float, str]:
     total = 0
     file_count = 0
@@ -63,8 +61,6 @@ def _tree_stats(path: Path, latest: float) -> tuple[int, float, str]:
     kind = "empty" if not file_count else "secret" if only_secrets else "bin" if only_bin else "profile"
     return total, latest, kind
 
-
-# 引用索引（账号池 / 登录登记 / run 证据）
 
 class _References:
     """(backend, ref) 到引用来源的映射；backend 为 None 表示来源未标明执行者。"""
@@ -226,8 +222,6 @@ class _LazyRecords:
         return self._records
 
 
-# 候选判定
-
 def _evaluate(backend: str, ref: str, path: Path, backend_root: Path,
               refs: _References, cutoff: float, now: float,
               records) -> dict:
@@ -267,8 +261,6 @@ def _evaluate(backend: str, ref: str, path: Path, backend_root: Path,
     return verdict
 
 
-# 重试台账
-
 def _read_retry(data_dir: Path) -> list[dict]:
     document = db.get_kv(RETRY_KEY, {"entries": []}, base_dir=data_dir)
     return [entry for entry in document["entries"] if isinstance(entry, dict)]
@@ -295,8 +287,6 @@ def _retry_target(entry: dict, root: Path) -> tuple[str, str, Path] | None:
 def _write_retry(data_dir: Path, entries: list[dict]) -> None:
     db.set_kv(RETRY_KEY, {"schema": RETRY_SCHEMA, "entries": entries}, base_dir=data_dir)
 
-
-# 主入口
 
 def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = False,
                   now: float | None = None, pid_source=None) -> dict:

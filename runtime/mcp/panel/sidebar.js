@@ -161,6 +161,7 @@ async function probeB(target = null) {
   }
 }
 
+let accessChain = Promise.resolve();
 for (const target of [webCards, cliCards]) {
   target.addEventListener("click", async e => {
     const item = e.target.closest("button[data-action]");
@@ -186,7 +187,6 @@ for (const target of [webCards, cliCards]) {
       void openExecutorFolder(id, item);
     }
   });
-  let accessChain = Promise.resolve();
   target.addEventListener("change", e => {
     if (!e.target.matches("input.allow-check")) return;
     const id = e.target.dataset.id;

@@ -172,9 +172,9 @@ TOOLS = [
     },
     {
         "name": "guanjia_wait",
-        "description": "限时查询等待派工或 DAG 子任务（0–300 秒）。到期仅返回 terminal=false，绝不中止后台任务；长任务建议挂回执中的 completionMonitor。",
+        "description": "查询或限时等待派工结果（0–300 秒）。超时仅返回 terminal=false，不影响后台任务；长任务可挂载回执中的 completionMonitor。",
         "inputSchema": _schema(
-            {"runId": {"type": "string"}, "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}, "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 0, "description": "本次查询等待秒数 0–300（默认 0 立即返回；绝不杀任务）"}},
+            {"runId": {"type": "string"}, "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}, "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 0, "description": "等待秒数（0–300，默认 0 立即返回；超时不中止任务）"}},
             ["runId"],
         ),
     },
