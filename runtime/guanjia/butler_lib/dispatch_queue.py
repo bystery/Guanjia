@@ -176,6 +176,9 @@ def _cooldown_refusal(astate: dict, ordered: tuple, now: float) -> str | None:
 def _pool_availability(conn, admission: AdmissionSnapshot, *, now: float | None = None,
                        backend_filter: str | None = None) -> dict:
     now = time.time() if now is None else now
+    # 可用账号口径：enabled 且无 denial（准入拒绝）且无 12h skip 且无 model skip
+    # 且无短喘息冷却。全部来自 account_states 的惰性读取（normalize_state 只做
+    # 惰性过期，不是探测），与 _candidates 的负载比 capacity 及面板/状态输出同口径。
     enabled = serviceable = busy = denied = 0
     refusals = set()
     diagnostics = []
@@ -261,14 +264,20 @@ def _candidates(conn, admission: AdmissionSnapshot, now: float, counts: dict, ex
             state = store.normalize_state(store.account_state(conn, backend, account), now)
             if not enabled or denial or _cooldown_refusal(state, admission.models[backend], now):
                 continue
-            capacity[backend] += limit
+            busy_until = store.as_float(state.get("busyUntil"))
+            # 负载比分母 capacity 采用与面板/状态输出相同的可用账号口径：
+            # enabled 且无 denial 且无 12h skip 且无 model skip 且无短喘息冷却。
+            # 短喘息中的账号不可接单，不能稀释分母；仅处于 launch gap 的账号
+            # 仍可接单，照常计入。全部为惰性读取，不触发任何上游探测。
+            if busy_until <= now:
+                capacity[backend] += limit
             key = (backend, account)
             if key in excluded:
                 continue
             gap_ready = 0.0 if key == preferred_account else (
                 state["lastLaunchAt"] + LAUNCH_GAP_S if state["lastLaunchAt"] else 0
             )
-            ready = max(state["busyUntil"], gap_ready)
+            ready = max(busy_until, gap_ready)
             if ready > now:
                 busy_untils.append(ready)
                 continue
@@ -776,7 +785,6 @@ def _snapshot(conn, admission: AdmissionSnapshot) -> dict:
         "coolingAccounts": sum(
             1 for row in rows if row["status"] in (STATUS_BUSY_PAUSE, STATUS_SKIPPED_12H)
         ),
-        "directWebBackends": sorted(DIRECT_WEB_BACKENDS),
         "rows": rows,
     }
 

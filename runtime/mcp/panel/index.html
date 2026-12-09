@@ -50,7 +50,7 @@
       </div>
     </div>
     <div id="page-heading" hidden><select id="backend" class="input" aria-label="当前执行者" style="width:180px"><option value="">请选择</option></select></div>
-    <p id="status" class="quiet" role="status"></p>
+    <p id="status" class="status-banner" role="status"></p>
     <div class="layout">
       <aside class="sidebar" aria-label="执行者">
         <h2>网页</h2><div id="web-cards" class="exec-list"></div>
@@ -77,7 +77,7 @@
               </button>
             </div>
           </div>
-          <button id="error-bar" class="error-bar" type="button" hidden></button>
+          <div id="error-bar" class="error-bar" role="alert" hidden></div>
           <div class="rule"></div>
           <div id="native-panel">
             <div class="section-head">
@@ -107,16 +107,20 @@
               <span class="web-session-icon" aria-hidden="true">◉</span>
               <div class="web-session-body"><strong id="web-browser-name">专用浏览器</strong><span id="web-login-state">浏览器已连接</span></div>
             </div>
+            <div id="web-command-box" class="web-command-box" hidden>
+              <div class="web-command-head"><span>手动启动命令</span><button id="copy-web-command" type="button" class="btn btn-small">复制命令</button></div>
+              <code id="web-command-text" class="mono"></code>
+            </div>
             <button id="browser-start" type="button" class="web-primary">打开浏览器</button>
           </div>
         </div>
         <dialog id="model-dialog" class="model-dialog" aria-labelledby="dialog-title">
           <div class="dialog-inner">
-            <div class="dialog-header"><h2 id="dialog-title">配置模型</h2><span id="save-state" class="save-state" role="status" hidden></span><button id="add-model" type="button" class="btn btn-small">＋ 添加</button></div>
+            <div class="dialog-header"><h2 id="dialog-title">配置模型</h2><span id="save-state" class="save-state" role="status" hidden></span><button id="refresh-models" type="button" class="btn btn-small" title="重新读取可用模型目录">↻ 刷新</button><button id="add-model" type="button" class="btn btn-small">＋ 添加</button></div>
             <div id="model-policy" hidden>
               <div id="model-add-list" class="model-add-list" hidden></div><select id="model" class="input" hidden disabled><option value="">添加模型</option></select>
               <ol id="model-order" class="model-order" aria-label="配置模型顺序"></ol>
-                <div id="executor-permissions" class="settings-row" hidden><label for="executor-access">执行权限（默认全自动）</label><select id="executor-access" class="input" aria-describedby="executor-access-hint"></select><p id="executor-access-hint" class="quiet">需要限制时，为当前执行者选择「允许编辑」。</p></div>
+                <div id="executor-permissions" class="settings-row" hidden><label for="executor-access">执行权限（默认全自动）</label><select id="executor-access" class="input"></select></div>
               <p id="model-status" class="quiet" role="status"></p>
             </div>
           </div>

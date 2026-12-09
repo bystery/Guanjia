@@ -109,6 +109,95 @@ class QueueAndRotationTests(unittest.TestCase):
                     self.assertEqual(dispatch_queue.snapshot()["activeSlots"], 0)
         self.assertEqual(selected, ["codex-a", "qoder-b", "zcode-c", "codex-a"])
 
+    def _load_order(self, make_unavailable):
+        """codex = 1 个在途可用账号 + 1 个不可用账号；qoder = 2 个在途可用账号。
+
+        codex 的可用账号 lastLaunchAt 晚于 qoder 的第一个账号，因此负载比一旦相等，
+        qoder 应排在前面。maxAccountInFlight 固定为 2，便于直接推算分母。
+        """
+        backend_a, backend_b = "codex", "qoder"
+        a1, a2 = "codex-a1", "codex-a2"
+        b1, b2 = "qoder-b1", "qoder-b2"
+        admission = dispatch_queue.AdmissionSnapshot(
+            accounts={
+                backend_a: {a1: (True, None), a2: (True, None)},
+                backend_b: {b1: (True, None), b2: (True, None)},
+            },
+            models={backend_a: ("m1",), backend_b: ("m1",)},
+            disabled_backends=frozenset(),
+            stale_waiters=(),
+        )
+
+        def base(last_launch_at):
+            state = queue_store.fresh_account_row()
+            state["lastLaunchAt"] = last_launch_at
+            return state
+
+        with db.transaction() as conn:
+            queue_store.save_config(conn, {
+                "maxConcurrency": 10,
+                "scaffolds": {b: {"maxAccountInFlight": 2} for b in (backend_a, backend_b)},
+            })
+            queue_store.save_account_state(conn, backend_a, a1, base(NOW - 100))
+            queue_store.save_account_state(conn, backend_a, a2, make_unavailable(base(NOW - 90)))
+            queue_store.save_account_state(conn, backend_b, b1, base(NOW - 200))
+            queue_store.save_account_state(conn, backend_b, b2, base(NOW - 50))
+            conn.execute("DELETE FROM active_slots")
+            for run_id, backend, account in (
+                ("slot-a1", backend_a, a1),
+                ("slot-b1", backend_b, b1),
+                ("slot-b2", backend_b, b2),
+            ):
+                queue_store.add_slot(conn, run_id, backend, account, os.getpid(), NOW, NOW, NOW)
+            return dispatch_queue._candidates(conn, admission, NOW, queue_store.slot_counts(conn), set())
+
+    def test_unavailable_accounts_shrink_load_ratio_denominator(self):
+        """12h skip / 模型 skip / 短喘息的账号都不应稀释负载比分母。"""
+        cases = {
+            "12h skip": lambda s: s.update(skippedUntil=NOW + TWELVE_H) or s,
+            "model skip": lambda s: s.update(modelSkippedUntil={"m1": NOW + TWELVE_H}) or s,
+            "short cooldown": lambda s: s.update(busyUntil=NOW + 30) or s,
+        }
+        for label, make_unavailable in cases.items():
+            with self.subTest(label=label):
+                candidates, wait_until, _ = self._load_order(make_unavailable)
+                # 修复前 codex 分母含不可用账号 1/4 < qoder 2/4，会错误地排在前面；
+                # 修复后 codex 分母只含可用账号 1/2 == qoder 2/4，按 lastLaunchAt 由 qoder 胜出。
+                self.assertEqual(candidates[0][0], ("qoder", "qoder-b1"))
+                # a1 有 1 个在途但仍未达上限，须计入分母且留在候选，否则 rank 会除零或漏选。
+                self.assertIn(("codex", "codex-a1"), [c[0] for c in candidates])
+                if label == "short cooldown":
+                    # 短喘息账号不计入分母，但保留 busyEarliest/waitUntil 语义。
+                    self.assertEqual(wait_until, NOW + 30)
+                else:
+                    self.assertIsNone(wait_until)
+
+    def test_all_accounts_unavailable_keeps_wait_until_without_fallback(self):
+        """全部账号短喘息时 capacity=0：不回退、不崩溃，仍按最早 busyUntil 排队。"""
+        backend = "codex"
+        a1, a2 = "codex-a1", "codex-a2"
+        admission = dispatch_queue.AdmissionSnapshot(
+            accounts={backend: {a1: (True, None), a2: (True, None)}},
+            models={backend: ("m1",)},
+            disabled_backends=frozenset(),
+            stale_waiters=(),
+        )
+        with db.transaction() as conn:
+            queue_store.save_config(conn, {
+                "maxConcurrency": 10,
+                "scaffolds": {backend: {"maxAccountInFlight": 2}},
+            })
+            for account, until in ((a1, NOW + 20), (a2, NOW + 40)):
+                state = queue_store.fresh_account_row()
+                state["busyUntil"] = until
+                queue_store.save_account_state(conn, backend, account, state)
+            candidates, wait_until, blocked = dispatch_queue._candidates(
+                conn, admission, NOW, {}, set())
+
+        self.assertEqual(candidates, [])
+        self.assertFalse(blocked)
+        self.assertEqual(wait_until, NOW + 20)
+
     def test_record_outcome_model_unavailable(self):
         backend, account, model = "codex", "acct-model", "M1"
         mid = contract.normalize_model_id(model)

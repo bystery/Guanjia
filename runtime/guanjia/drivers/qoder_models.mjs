@@ -2,13 +2,15 @@ import { redactSecrets } from '../bridges/native_turn_files.mjs';
 import { pathToFileURL } from 'node:url';
 import { QoderSDKCore } from '../bridges/qoder_sdk_core.mjs';
 
+const CATALOG_REQUEST_TIMEOUT_MS = 45000;
+
 function requestModels(adapter) {
   const id = adapter._sendControl('get_models', { fetchStrategy: 'live' });
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       adapter._pendingControlResolve.delete(id);
       reject(new Error('catalog_timeout'));
-    }, 8000);
+    }, CATALOG_REQUEST_TIMEOUT_MS);
     adapter._pendingControlResolve.set(id, response => {
       clearTimeout(timer);
       if (response?.subtype === 'success' && Array.isArray(response.response?.models)) {

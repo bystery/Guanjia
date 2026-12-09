@@ -3,9 +3,12 @@ import { redactSecrets } from './native_turn_files.mjs';
 
 import { spawn } from 'child_process';
 import { existsSync, appendFileSync } from 'fs';
-import { join } from 'path';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'string_decoder';
+
+const PRELOAD_PATH = join(dirname(fileURLToPath(import.meta.url)), 'hide_windows_preload.cjs');
 
 const PROFILES = {
   qoder: {
@@ -140,7 +143,8 @@ export class QoderSDKCore {
     }
     if (this.contextWindow) spawnArgs.push('--context-window', String(this.contextWindow));
     const [executable, ...prefix] = this.command;
-    const child = spawn(executable, [...prefix, ...spawnArgs], {
+    const preload = process.platform === 'win32' && prefix.length > 0 ? ['--require', PRELOAD_PATH] : [];
+    const child = spawn(executable, [...preload, ...prefix, ...spawnArgs], {
       windowsHide: true,
       cwd: this.cwd,
       env: {

@@ -327,7 +327,11 @@ def _resolve_reply_file(run_dir: Path, reply: str) -> str | None:
 
 
 def slim_result(payload: dict) -> dict:
+    if payload.get("isError") is True:
+        return payload
     status = payload.get("status")
+    if not status:
+        raise ValueError(f"result_presenter.slim_result: missing status in payload: {sorted(payload)}")
     if status == "ok":
         reply = payload.get("reply") or ""
         limit = _reply_preview_chars()
@@ -376,7 +380,7 @@ def slim_result(payload: dict) -> dict:
         if payload.get("childrenSummary"):
             out["childrenSummary"] = payload["childrenSummary"]
         return out
-    out = {"status": status or "observation_unknown"}
+    out = {"status": status}
     if payload.get("headline"):
         out["headline"] = payload["headline"]
     if payload.get("userAction"):

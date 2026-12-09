@@ -21,6 +21,8 @@ CODEX_EXE = InstallPath(
     candidates=(_DEFAULT,),
     candidate_globs=((_LOCAL / "OpenAI" / "Codex" / "bin", "*/codex.exe"),
                      (Path.home() / ".codex" / ".sandbox-bin", "codex.exe")),
+    msix_product=("OpenAI.Codex", "app/resources/codex.exe"),
+    version_arg="--version",
     commands=("codex",))
 _PERMISSION = "workspace-write"
 _EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
@@ -214,7 +216,11 @@ BACKENDS = {
         managed_account_selection=True,
         managed_efforts=_EFFORTS,
         native_accounts_only=True,
-        profile_spec=ProfileSpec(("codex",), ("auth.json",), cleanup_folders=(("logs", "log"), ("cache", "cache"))),
+        profile_spec=ProfileSpec(
+            ("codex",),
+            ("auth.json",),
+            cleanup_folders=(("logs", "log"), ("cache", "cache"), ("plugins/cache", "plugin-cache"), ("tmp", "tmp")),
+        ),
         catalog_policy=CatalogPolicy(offer_evidence="native_app_server"),
         quota=_quota,
         browser_login=_browser_login()),

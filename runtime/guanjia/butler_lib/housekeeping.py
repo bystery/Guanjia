@@ -37,7 +37,7 @@ _PROTECTED_SUFFIXES = (".dat",)
 
 
 def _new_report(dry_run: bool) -> dict:
-    return {"examined": 0, "removed": 0, "skipped": 0, "errors": 0,
+    return {"examined": 0, "removed": 0, "wouldRemove": 0, "skipped": 0, "errors": 0,
             "dryRun": bool(dry_run)}
 
 
@@ -72,7 +72,7 @@ def _unlink_stale(path: Path, root: Path, cutoff: float, out: dict,
         out["skipped"] += 1
         return
     if dry_run:
-        out["removed"] += 1
+        out["wouldRemove"] += 1
         return
     try:
         path.unlink()
@@ -162,7 +162,7 @@ def _prune_cache_dir(cache_dir: Path, root: Path, cutoff: float, out: dict,
             out["skipped"] += 1
             continue
         if dry_run:
-            out["removed"] += 1
+            out["wouldRemove"] += 1
             continue
         try:
             path.unlink()
@@ -187,7 +187,7 @@ def _prune_cache_dir(cache_dir: Path, root: Path, cutoff: float, out: dict,
             continue
         out["examined"] += 1
         if dry_run:
-            out["removed"] += 1
+            out["wouldRemove"] += 1
             continue
         try:
             path.rmdir()
@@ -227,7 +227,7 @@ def run_housekeeping(data_dir, runs_root, now=None, *, dry_run: bool = False) ->
     非预期编程错误打印完整堆栈并显式抛出。"""
     data_dir = Path(data_dir)
     runs_root = Path(runs_root)
-    report = {"dryRun": bool(dry_run), "errors": 0, "removed": 0}
+    report = {"dryRun": bool(dry_run), "errors": 0, "removed": 0, "wouldRemove": 0}
     sections = (
         ("locks", lambda: cleanup_stale_locks(
             data_dir, now=now, runs_root=runs_root, dry_run=dry_run)),
@@ -252,4 +252,5 @@ def run_housekeeping(data_dir, runs_root, now=None, *, dry_run: bool = False) ->
         report[key] = section
         report["errors"] += section["errors"]
         report["removed"] += section["removed"]
+        report["wouldRemove"] += section.get("wouldRemove", 0)
     return report

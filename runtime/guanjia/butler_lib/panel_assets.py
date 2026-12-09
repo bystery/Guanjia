@@ -8,6 +8,16 @@ from importlib.metadata import PackageNotFoundError, version
 from importlib.resources import files
 from pathlib import Path
 
+PANEL_JS_PARTS = (
+    "api.js",
+    "queue.js",
+    "models.js",
+    "accounts.js",
+    "login.js",
+    "sidebar.js",
+    "main.js",
+)
+
 
 def app_version() -> str:
     configured = os.environ.get("GUANJIA_PLUGIN_VERSION")
@@ -27,6 +37,14 @@ def default_panel_entry() -> Path:
     return Path(files("runtime.mcp").joinpath("panel").joinpath("index.html"))
 
 
+def panel_js_paths(entry: Path) -> list[Path]:
+    parts = [entry.with_name(name) for name in PANEL_JS_PARTS]
+    if all(path.is_file() for path in parts):
+        return parts
+    legacy = entry.with_name("panel.js")
+    return [legacy] if legacy.is_file() else parts
+
+
 def render_panel_html(
     page: Path | None = None,
     *,
@@ -39,11 +57,12 @@ def render_panel_html(
     html = entry.read_text(encoding="utf-8-sig")
     if entry.name == "index.html":
         css_path = entry.with_name("panel.css")
-        js_path = entry.with_name("panel.js")
         if css_path.is_file():
             html = html.replace("/* __GUANJIA_PANEL_CSS__ */", css_path.read_text(encoding="utf-8-sig"))
-        if js_path.is_file():
-            html = html.replace("/* __GUANJIA_PANEL_JS__ */", js_path.read_text(encoding="utf-8-sig"))
+        js_paths = panel_js_paths(entry)
+        if js_paths and all(path.is_file() for path in js_paths):
+            bundled_js = "\n".join(path.read_text(encoding="utf-8-sig") for path in js_paths)
+            html = html.replace("/* __GUANJIA_PANEL_JS__ */", bundled_js)
     ver = version if version is not None else app_version()
     html = html.replace('"__GUANJIA_APP_VERSION__"', json.dumps(ver))
     if key is not None:

@@ -38,8 +38,70 @@ DISPATCH_INPUT_SCHEMA = {
         "backend": {"type": "string", "description": "指定执行者；留空由队列自动分配"},
         "access": {"type": "string", "enum": ["full", "accept-edits"], "description": "执行权限档"},
         "continueFrom": {"type": "string", "description": "续接的上一轮 runId"},
-        "expectedArtifacts": {"type": "array", "items": {"type": "object"}, "description": "文件交付要求"},
-        "acceptance": {"type": "array", "items": {"type": "object"}, "description": "自动验收条件"},
+        "expectedArtifacts": {
+            "type": "array",
+            "description": "文件交付要求（逐个校验文件存在性与内容）",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对 cwd 或 allowedPaths 内的文件路径"},
+                    "contains": {"type": "string", "description": "文件须包含的子串（可选）"},
+                    "mustContain": {"type": "string", "description": "contains 的别名（可选）"},
+                },
+                "required": ["path"],
+            },
+        },
+        "acceptance": {
+            "type": "array",
+            "description": "自动验收条件（按顺序逐条校验）",
+            "items": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "type": {"const": "file_contains"},
+                            "path": {"type": "string", "description": "相对 cwd 或 allowedPaths 内的文件路径"},
+                            "value": {"type": "string", "description": "文件须包含的文本"},
+                        },
+                        "required": ["type", "path", "value"],
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "type": {"const": "file_not_empty"},
+                            "path": {"type": "string", "description": "相对 cwd 或 allowedPaths 内的文件路径"},
+                        },
+                        "required": ["type", "path"],
+                    },
+                    {
+                        "type": "object",
+                        "properties": {"type": {"const": "reply_non_empty"}},
+                        "required": ["type"],
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "type": {"const": "reply_contains"},
+                            "value": {"type": "string", "description": "完整原生回复须包含的非空文本"},
+                        },
+                        "required": ["type", "value"],
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "type": {"const": "script"},
+                            "cmd": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "命令与参数数组（仅允许 python/pytest/node/npm/git 等受支持命令）",
+                            },
+                            "path": {"type": "string", "description": "可选：限制在允许目录内的相关路径"},
+                        },
+                        "required": ["type", "cmd"],
+                    },
+                ],
+            },
+        },
         "projectContext": {"type": "string", "description": "背景；网页并入 goal"},
         "ownerSessionId": {"type": "string", "description": "会话标识"},
         "taskId": {"type": "string", "description": "外部任务 id"},
@@ -55,7 +117,7 @@ _CONTINUE_UNAVAILABLE_DETAIL = "该轮未确认终态或身份不匹配，无法
 _CONTINUE_IDENTITY_DETAIL = "原生会话续聊身份校验未通过，须从最新已确认回执续接"
 
 _CANCEL_GRACE_NOTE = "停止请求已记录，终态由执行者回执与进程状态决定。"
-_STOP_WAIT_MAX_SECONDS = 25
+_STOP_WAIT_MAX_SECONDS = 300
 _STOP_POLL_SECONDS = 0.1
 
 
@@ -355,7 +417,7 @@ def _completion_monitor(order: dict) -> dict:
 def _stop_wait_seconds(args: dict) -> int:
     value = args.get("waitSeconds", 0)
     if type(value) is not int or not 0 <= value <= _STOP_WAIT_MAX_SECONDS:
-        raise _ToolError("E_BAD_WAIT_SECONDS", "waitSeconds 必须为 0 到 25 的整数")
+        raise _ToolError("E_BAD_WAIT_SECONDS", f"waitSeconds 必须为 0 到 {_STOP_WAIT_MAX_SECONDS} 的整数")
     return value
 
 

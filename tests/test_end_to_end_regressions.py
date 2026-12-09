@@ -751,8 +751,7 @@ class ResultAndPanelContractTests(unittest.TestCase):
     def test_panel_failover_takes_over_when_reused_proxy_present(self):
         from butler_lib import picker_http
         proxy = picker_http._ReusedPicker("http://127.0.0.1:18765/")
-        with mock.patch.dict(mcp_server._context.local_pickers,
-                             {mcp_server._context.connection_scope: proxy}, clear=True), \
+        with mock.patch.object(mcp_server._context, "local_picker", proxy), \
                 mock.patch.object(mcp_server, "_last_panel_check_at", 0.0), \
                 mock.patch.object(mcp_server, "_start_fixed_panel",
                                   return_value="http://127.0.0.1:18765/") as start_mock:
@@ -766,9 +765,8 @@ class ResultAndPanelContractTests(unittest.TestCase):
             key = "panel-key-1"
             url = "http://127.0.0.1:18765/"
 
-        with mock.patch.dict(mcp_server._context.local_pickers,
-                             {mcp_server._context.connection_scope: _Panel()}, clear=True), \
-                mock.patch.object(mcp_tools_account, "_picker_state", lambda scope, backend=None: {}), \
+        with mock.patch.object(mcp_server._context, "local_picker", _Panel()), \
+                mock.patch.object(mcp_tools_account, "_picker_state", lambda backend=None: {}), \
                 mock.patch.object(mcp_tools_account.LocalPicker, "attach_or_create",
                                   side_effect=AssertionError("同进程面板存在时不应重新探测端口")):
             out = mcp_tools_account._tool_picker(mcp_server._context, {"ownerSessionId": "another-session"})

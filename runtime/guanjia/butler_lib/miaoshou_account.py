@@ -28,10 +28,24 @@ _CATALOG_TTL_S = 600
 _catalog_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
 _catalog_lock = threading.Lock()
 _USER_AGENT = "CatPaw/1.2.0-beta.79"
+_AUTH_UNIFY_CODES = frozenset({1003010001, 1003020001})
 
 
 def _diagnostic(exc: Exception, *, stage: str) -> dict:
     return {"stage": stage, "reason": type(exc).__name__, "error": redact(str(exc))}
+
+
+def _auth_diagnostic(payload: dict, stage: str) -> dict | None:
+    for key in ("status", "code"):
+        val = payload.get(key)
+        if type(val) is int and val in (401, 403):
+            return {"stage": stage, "reason": "authentication", "httpStatus": val}
+    if payload.get("unifyCode") in _AUTH_UNIFY_CODES:
+        return {"stage": stage, "reason": "authentication", "httpStatus": 401}
+    data = payload.get("data")
+    if isinstance(data, dict) and data.get("code") == 30002:
+        return {"stage": stage, "reason": "authentication", "httpStatus": 401}
+    return None
 
 
 def resolve_account_token(entry: dict) -> tuple[str | None, Path | None, str | None, dict | None]:
@@ -68,8 +82,8 @@ def _agent_headers(token: str) -> dict[str, str]:
     }
 
 
-def _fetch_model_types_meta(token: str) -> tuple[dict[str, dict], dict | None]:
-    """Optional display name & creditMultiplier enrichment from model-types."""
+def _fetch_model_types(token: str) -> tuple[list[dict], dict[str, dict], dict | None]:
+    """Fetch model catalog and display/rate metadata from /api/agent/maas/model-types."""
     stage = "/api/agent/maas/model-types"
     body = json.dumps({"tenant": "CatDesk", "scene": "CATX_APP", "env": "EXTERNAL"}).encode("utf-8")
     req = Request(
@@ -83,19 +97,22 @@ def _fetch_model_types_meta(token: str) -> tuple[dict[str, dict], dict | None]:
             payload = json.loads(resp.read(2_000_000))
     except HTTPError as exc:
         reason = "authentication" if exc.code in (401, 403) else "http"
-        return {}, {"stage": stage, "reason": reason, "httpStatus": exc.code}
+        return [], {}, {"stage": stage, "reason": reason, "httpStatus": exc.code}
     except (OSError, ValueError) as exc:
-        return {}, _diagnostic(exc, stage=stage)
-    if not isinstance(payload, dict) or payload.get("code") != 0 or not isinstance(payload.get("data"), list):
-        return {}, {"stage": stage, "reason": "response_format"}
+        return [], {}, _diagnostic(exc, stage=stage)
+    if not isinstance(payload, dict):
+        return [], {}, {"stage": stage, "reason": "response_format"}
+    if auth_diag := _auth_diagnostic(payload, stage):
+        return [], {}, auth_diag
+    if payload.get("code") != 0 or not isinstance(payload.get("data"), list):
+        return [], {}, {"stage": stage, "reason": "response_format"}
+    rows = [row for row in payload["data"] if isinstance(row, dict)]
     meta: dict[str, dict] = {}
-    for row in payload["data"]:
-        if not isinstance(row, dict):
-            continue
+    for row in rows:
         key = str(row.get("modelTypeName") or "").strip().casefold()
         if key:
             meta[key] = row
-    return meta, None
+    return rows, meta, None
 
 
 def _multiplier(raw) -> float | None:
@@ -113,53 +130,112 @@ def _multiplier(raw) -> float | None:
     return None
 
 
+def _parse_int_id(raw) -> int | None:
+    if type(raw) is int:
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return None
+
+
+def _display_name(model_name: str, meta: dict) -> str:
+    ext = meta.get("extendedInfo") if isinstance(meta.get("extendedInfo"), dict) else {}
+    return str(meta.get("description") or ext.get("shortName") or "").strip() or model_name
+
+
+def _supports_thinking(row: dict) -> bool:
+    if row.get("supportThinking") is True:
+        return True
+    params = row.get("parameterDefinitions")
+    return isinstance(params, list) and any(
+        isinstance(param, dict) and param.get("id") in ("thinking", "effort")
+        for param in params
+    )
+
+
+def _model_record(
+    model_name: str,
+    model_type: int,
+    *,
+    meta: dict,
+    selectable: bool,
+    support_image: bool,
+    support_thinking: bool,
+) -> dict:
+    ext = meta.get("extendedInfo") if isinstance(meta.get("extendedInfo"), dict) else {}
+    return {
+        "id": model_name,
+        "name": _display_name(model_name, meta),
+        "modelType": model_type,
+        "selectable": selectable,
+        "supportImage": support_image,
+        "supportThinking": support_thinking,
+        "creditMultiplier": _multiplier(ext.get("rateMultiplier")),
+    }
+
+
 def _fetch_models(token: str) -> tuple[list[dict], list[dict]]:
-    req = Request(f"{AGENT_BASE}/api/agent/models?mode=CLI", headers=_agent_headers(token))
+    stage = "/api/agent/models"
+    req = Request(f"{AGENT_BASE}{stage}?mode=CLI", headers=_agent_headers(token))
     try:
         with build_opener(NoRedirect()).open(req, timeout=8.0) as resp:
             payload = json.loads(resp.read(2_000_000))
     except HTTPError as exc:
         reason = "authentication" if exc.code in (401, 403) else "http"
-        return [], [{"stage": "/api/agent/models", "reason": reason, "httpStatus": exc.code}]
+        return [], [{"stage": stage, "reason": reason, "httpStatus": exc.code}]
     except (OSError, ValueError) as exc:
-        return [], [_diagnostic(exc, stage="/api/agent/models")]
+        return [], [_diagnostic(exc, stage=stage)]
 
     if not isinstance(payload, dict):
-        return [], [{"stage": "/api/agent/models", "reason": "response_format"}]
-    if payload.get("status") in (401, 403):
-        return [], [{"stage": "/api/agent/models", "reason": "authentication",
-                     "httpStatus": int(payload["status"])}]
+        return [], [{"stage": stage, "reason": "response_format"}]
+    if auth_diag := _auth_diagnostic(payload, stage):
+        return [], [auth_diag]
     rows = payload.get("data")
-    if isinstance(rows, dict) and rows.get("code") == 30002:
-        return [], [{"stage": "/api/agent/models", "reason": "authentication", "httpStatus": 401}]
     if not isinstance(rows, list):
-        return [], [{"stage": "/api/agent/models", "reason": "response_format"}]
+        return [], [{"stage": stage, "reason": "response_format"}]
 
-    meta_by_name, meta_diag = _fetch_model_types_meta(token)
+    type_rows, meta_by_name, meta_diag = _fetch_model_types(token)
     diagnostics = [meta_diag] if meta_diag is not None else []
     models = []
-    for item in rows:
-        if not isinstance(item, dict):
-            continue
+    if rows:
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            model_name = str(item.get("modelTypeName") or "").strip()
+            model_type = item.get("modelType")
+            if not model_name or type(model_type) is not int:
+                continue
+            models.append(_model_record(
+                model_name,
+                model_type,
+                meta=meta_by_name.get(model_name.casefold()) or {},
+                selectable=item.get("supportAgent") is not False,
+                support_image=bool(item.get("supportImage")),
+                support_thinking=bool(item.get("supportThinking")),
+            ))
+        if not models:
+            return [], [{"stage": stage, "reason": "empty"}, *diagnostics]
+        return models, diagnostics
+
+    if meta_diag is not None and not type_rows:
+        return [], [meta_diag]
+    for item in type_rows:
         model_name = str(item.get("modelTypeName") or "").strip()
-        model_type = item.get("modelType")
-        if not model_name or type(model_type) is not int:
+        model_type = _parse_int_id(item.get("catPawModelType"))
+        if model_type is None:
+            model_type = _parse_int_id(item.get("modelTypeId"))
+        if not model_name or model_type is None:
             continue
-        meta = meta_by_name.get(model_name.casefold()) or {}
-        ext = meta.get("extendedInfo") if isinstance(meta.get("extendedInfo"), dict) else {}
-        display = str(ext.get("shortName") or meta.get("description") or "").strip() or model_name
-        rate = _multiplier(ext.get("rateMultiplier"))
-        models.append({
-            "id": model_name,
-            "name": display,
-            "modelType": model_type,
-            "selectable": item.get("supportAgent") is not False,
-            "supportImage": bool(item.get("supportImage")),
-            "supportThinking": bool(item.get("supportThinking")),
-            "creditMultiplier": rate,
-        })
+        models.append(_model_record(
+            model_name,
+            model_type,
+            meta=item,
+            selectable=item.get("supportAgent") is not False,
+            support_image=bool(item.get("supportImage")),
+            support_thinking=_supports_thinking(item),
+        ))
     if not models:
-        return [], [{"stage": "/api/agent/models", "reason": "empty"}, *diagnostics]
+        return [], [{"stage": "/api/agent/maas/model-types", "reason": "empty"}, *diagnostics]
     return models, diagnostics
 
 

@@ -136,6 +136,9 @@ def _confirm_login(home: Path, output: str, *, family: str = "bigmodel") -> dict
                 digest = result.get("identityDigest")
                 if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
                     binding = {"nativeAuthFamily": family, "identityDigest": digest}
+                    name = result.get("identityName")
+                    if isinstance(name, str) and name.strip():
+                        binding["identityName"] = name.strip()
                     try:
                         config = json.loads(profile_file(home, "config.json").read_text(encoding="utf-8"))
                     except (OSError, ValueError, AttributeError):
@@ -146,7 +149,11 @@ def _confirm_login(home: Path, output: str, *, family: str = "bigmodel") -> dict
                         binding.update(nativeProvider=provider, nativeModel=model)
                     return binding
             provider, model = result["model"].split("/", 1)
-            identity = result["user"]["user_id"]
+            user = result["user"]
+            identity = user["user_id"]
+            name = user.get("name") or user.get("email") or identity
+            if not isinstance(name, str) or not name.strip():
+                name = identity
             if (result["status"] != "ready" or result["provider"] != family
                     or not all(isinstance(item, str) and item for item in (provider, model, identity))
                     or Path(result["credentialsPath"]).resolve() != profile_file(home, "credentials.json")
@@ -155,7 +162,8 @@ def _confirm_login(home: Path, output: str, *, family: str = "bigmodel") -> dict
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
         return {"nativeProvider": provider, "nativeModel": model,
-                "identityDigest": hashlib.sha256(identity.encode("utf-8")).hexdigest()}
+                "identityDigest": hashlib.sha256(identity.encode("utf-8")).hexdigest(),
+                "identityName": name.strip()}
     return None
 
 

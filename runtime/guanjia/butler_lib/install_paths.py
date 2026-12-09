@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -65,6 +66,65 @@ def save_detected_paths(updates: dict[str, str]) -> None:
             )
 
 
+def _version_sort_key(path: Path) -> tuple:
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in re.split(r"([0-9]+)", path.name)
+        if part
+    )
+
+
+@lru_cache(maxsize=32)
+def _cli_version_key(path: str, _modified: int, _size: int, arg: str) -> tuple:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            [path, arg],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=flags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    if proc.returncode != 0:
+        return ()
+    text = (proc.stdout or proc.stderr or "").strip()
+    match = re.search(r"(\d+(?:\.\d+)+)(?:-([A-Za-z0-9.]+))?", text)
+    if not match:
+        return ()
+    core = tuple(int(part) for part in match.group(1).split("."))
+    pre = match.group(2)
+    if not pre:
+        return (core, (1,))
+    pre_parts = tuple(
+        (0, int(tok)) if tok.isdigit() else (1, tok.casefold())
+        for tok in pre.split(".")
+    )
+    return (core, (0, pre_parts))
+
+
+def _executable_version_key(path: str, arg: str) -> tuple:
+    try:
+        info = Path(path).stat()
+        return _cli_version_key(path, info.st_mtime_ns, info.st_size, arg)
+    except OSError:
+        return ()
+
+
+def _versioned_product_path(root: Path, relative: str) -> str | None:
+    if path := _existing(str(root / relative)):
+        return path
+    versions_dir = root / "versions"
+    if versions_dir.is_dir():
+        for ver_dir in sorted((p for p in versions_dir.iterdir() if p.is_dir()), key=_version_sort_key, reverse=True):
+            if path := _existing(str(ver_dir / relative)):
+                return path
+    return None
+
+
 def _existing(value) -> str | None:
     if not isinstance(value, str) or not value:
         return None
@@ -101,6 +161,8 @@ class InstallPath:
     aliases: tuple[str, ...] = ()
     candidate_globs: tuple[tuple[Path, str], ...] = ()
     windows_product: tuple[str, str] | None = None
+    msix_product: tuple[str, str] | None = None
+    version_arg: str | None = None
 
     def explicit(self) -> str | None:
         for key in (self.key, *self.aliases):
@@ -118,12 +180,62 @@ class InstallPath:
             raise FileNotFoundError(f"{self.key}: {row['value']}")
         return row["value"]
 
+    def _auto_candidates(self) -> list[str]:
+        found: list[str] = []
+        seen: set[str] = set()
+
+        def add(raw: str | None) -> None:
+            if path := _existing(raw):
+                norm = os.path.normcase(path)
+                if norm not in seen:
+                    seen.add(norm)
+                    found.append(path)
+
+        if self.msix_product:
+            prefix, relative = self.msix_product
+            for root in _msix_package_roots(prefix):
+                add(str(root / relative))
+        for candidate in self.candidates:
+            add(str(candidate))
+        if self.windows_product:
+            product, relative = self.windows_product
+            for root in _registered_install_roots(product):
+                add(_versioned_product_path(root, relative))
+        for directory, pattern in self.candidate_globs:
+            for candidate in sorted(directory.glob(pattern), reverse=True):
+                add(str(candidate))
+        for command in self.commands:
+            add(command_on_path(command))
+        add(self.default)
+        return found
+
     def inspect(self, saved: dict) -> dict:
         if (explicit := self.explicit()) is not None:
             verified = _existing(explicit)
             return self._report(verified or explicit, "explicit", verified is not None)
-        if path := _existing(saved.get(self.key)):
-            return self._report(path, "saved", True)
+        saved_path = _existing(saved.get(self.key))
+        if self.version_arg:
+            auto = self._auto_candidates()
+            if saved_path and os.path.normcase(saved_path) not in {os.path.normcase(p) for p in auto}:
+                return self._report(saved_path, "saved", True)
+            pool = ([saved_path] if saved_path else []) + [
+                p for p in auto if not saved_path or os.path.normcase(p) != os.path.normcase(saved_path)
+            ]
+            if pool:
+                arg = self.version_arg
+                best = max(
+                    enumerate(pool),
+                    key=lambda item: (_executable_version_key(item[1], arg), -item[0]),
+                )[1]
+                default_norm = os.path.normcase(_existing(self.default) or "")
+                if saved_path and os.path.normcase(best) == os.path.normcase(saved_path):
+                    return self._report(best, "saved", True)
+                if default_norm and os.path.normcase(best) == default_norm:
+                    return self._report(best, "default", True)
+                return self._report(best, "detected", True)
+            return self._report(self.default, "default", False)
+        if saved_path:
+            return self._report(saved_path, "saved", True)
         if path := _existing(self.default):
             return self._report(path, "default", True)
         for candidate in self.candidates:
@@ -132,6 +244,11 @@ class InstallPath:
         if self.windows_product:
             product, relative = self.windows_product
             for root in _registered_install_roots(product):
+                if path := _versioned_product_path(root, relative):
+                    return self._report(path, "detected", True)
+        if self.msix_product:
+            prefix, relative = self.msix_product
+            for root in _msix_package_roots(prefix):
                 if path := _existing(str(root / relative)):
                     return self._report(path, "detected", True)
         for directory, pattern in self.candidate_globs:
@@ -149,6 +266,7 @@ class InstallPath:
 
 def probe(settings: tuple[InstallPath, ...], *, apply: bool = False) -> dict:
     _registered_install_roots.cache_clear()
+    _msix_package_roots.cache_clear()
     saved = saved_paths()
     rows = [setting.inspect(saved) for setting in settings]
     updates = {row["key"]: row["value"] for row in rows if row["source"] == "detected"}
@@ -167,6 +285,34 @@ def windows_install_candidates(product: str, relative: str) -> tuple[Path, ...]:
         if parent := os.environ.get(key):
             roots.append(Path(parent) / product)
     return tuple(root / relative for root in roots)
+
+
+@lru_cache
+def _msix_package_roots(package_prefix: str) -> tuple[Path, ...]:
+    if os.name != "nt":
+        return ()
+    import winreg
+
+    prefix = f"{package_prefix.casefold()}_"
+    subkey = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+    entries: list[tuple[str, Path]] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, access=winreg.KEY_READ) as parent:
+            for index in range(winreg.QueryInfoKey(parent)[0]):
+                try:
+                    name = winreg.EnumKey(parent, index)
+                    if not name.casefold().startswith(prefix):
+                        continue
+                    with winreg.OpenKey(parent, name) as item:
+                        root = str(winreg.QueryValueEx(item, "PackageRootFolder")[0]).strip()
+                    if root:
+                        entries.append((name, Path(root)))
+                except OSError:
+                    continue
+    except OSError:
+        return ()
+    entries.sort(key=lambda pair: _version_sort_key(Path(pair[0])), reverse=True)
+    return tuple(dict.fromkeys(root for _, root in entries))
 
 
 @lru_cache

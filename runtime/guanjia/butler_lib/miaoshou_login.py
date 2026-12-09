@@ -303,12 +303,12 @@ def browser_login() -> BrowserLogin:
         uid = uid_from_credentials(cred)
         if not token or not uid:
             return None
-        label = str((cred.get("account") or {}).get("userName") or "").strip() or f"妙手 {uid}"
+        name = str((cred.get("account") or {}).get("userName") or "").strip() or f"妙手 {uid}"
         auth_file = directory / "auth.json"
         return {
             "authSource": str(auth_file),
             "uid": uid,
-            "identityLabel": label,
+            "identityName": name,
             "identityDigest": identity_digest(token),
         }
 

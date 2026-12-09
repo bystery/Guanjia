@@ -30,9 +30,8 @@ def identity_digest(identity: str) -> str:
 
 
 def identity_fields(email: str) -> dict:
-    label = email.strip()
-    return {"identityDigest": identity_digest(label),
-            "identityLabel": label[:2] + "…" + label[-2:] if len(label) > 4 else label}
+    name = email.strip()
+    return {"identityDigest": identity_digest(name), "identityName": name}
 
 
 def has_credentials(home: Path) -> bool:

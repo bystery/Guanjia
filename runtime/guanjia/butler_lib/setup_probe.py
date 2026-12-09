@@ -10,6 +10,7 @@ from .backends import REGISTRY
 from .install_paths import (
     InstallPath,
     _existing,
+    _version_sort_key,
     probe,
     save_detected_paths,
     windows_install_candidates,
@@ -55,7 +56,12 @@ def manual_paths(overrides: dict) -> dict:
             if key == BROWSER_EXE.key:
                 relative.extend((Path("Application/chrome.exe"), Path("Application/msedge.exe")))
                 names = ["chrome.exe", "msedge.exe"]
-            subdirs = ("", "bin", "Application", "app", "current", "resources", "resources/bin", "dist", "versions/current")
+            subdirs = ["", "bin", "Application", "app", "current", "resources", "resources/bin", "dist", "versions/current"]
+            for vbase in ("versions", ".qoder-versions"):
+                vdir = root / vbase
+                if vdir.is_dir():
+                    for ver in sorted((p for p in vdir.iterdir() if p.is_dir()), key=_version_sort_key, reverse=True):
+                        subdirs.append(f"{vbase}/{ver.name}")
             paths = [*relative, *(Path(subdir) / name for subdir in subdirs for name in names)]
             resolved = next((found for path in dict.fromkeys(paths)
                              if (found := _existing(str(root / path)))), None)

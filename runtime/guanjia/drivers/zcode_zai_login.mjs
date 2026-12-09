@@ -152,6 +152,7 @@ export async function authorize({directory, version, publish, fetcher = fetch, w
     }
   }
   return {status: 'authorized', provider: 'zai', nativeProvider, nativeModel,
+    identityName: user.name || user.email || user.id,
     identityDigest: createHash('sha256').update(id.trim()).digest('hex')};
 }
 

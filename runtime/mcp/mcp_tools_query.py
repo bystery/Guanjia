@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -27,14 +28,19 @@ from .result_presenter import slim_result as _slim_result
 
 _MODULE_STARTED_AT = time.time()
 _INFLIGHT_ITEM_LIMIT = 50
-JOURNAL_RECENT = 10
+JOURNAL_RECENT = 5
+JOURNAL_SUMMARY_CHARS = 80
+WAIT_MAX_SECONDS = 300
 
 STATUS_MINIMAL_FIELDS = (
     "available",
     "maxConcurrency",
     "idleSlots",
     "queuedTasks",
-    "directWebBackends",
+    "dispatchableBackends",
+    "blockedBackends",
+    "dataDir",
+    "panelUrl",
     "reason",
 )
 
@@ -78,36 +84,88 @@ def _orch_summary(cwd: Path) -> dict:
     }
 
 
-def _inflight_view(runs_root: Path) -> dict:
+def _inflight_view(runs_root: Path, *, diag: bool = False) -> dict:
     now = time.time()
     rows = list(reversed(runs_store.list_runs(states=runs_store.LIVE_STATES)))
     running = sum(row["state"] == "running" for row in rows)
-    return {"count": len(rows), "slotCount": running, "pendingCount": len(rows) - running,
-            "items": [
-                {"runId": row["run_id"], "backend": row["backend"], "account": row["account"],
-                 "ageMinutes": max(0, int((now - row["created_at"]) // 60)),
-                 "stalled": runs_store.observation(row, now=now)["stalled"], "inFlight": True,
-                 "evidenceGrade": "slot" if row["state"] == "running" else "pending"}
-                for row in rows[:_INFLIGHT_ITEM_LIMIT]
-            ]}
+    view = {
+        "count": len(rows),
+        "items": [
+            {"runId": row["run_id"], "backend": row["backend"], "account": row["account"],
+             "ageMinutes": max(0, int((now - row["created_at"]) // 60)),
+             "stalled": runs_store.observation(row, now=now)["stalled"], "inFlight": True,
+             "evidenceGrade": "slot" if row["state"] == "running" else "pending"}
+            for row in rows[:_INFLIGHT_ITEM_LIMIT]
+        ],
+    }
+    if diag:
+        view["slotCount"] = running
+        view["pendingCount"] = len(rows) - running
+    return view
+
+
+def _backend_readiness_row(name: str, queue_snapshot: dict) -> tuple[str, dict, dict]:
+    denial = session_access.denial(name)
+    status = executor_readiness.backend_status(name, queue_snapshot=queue_snapshot)
+    readiness = executor_readiness.backend_readiness(name, status, session_denial=denial)
+    return name, status, readiness
+
+
+def _all_backend_readiness(queue_snapshot: dict) -> list[tuple[str, dict, dict]]:
+    with ThreadPoolExecutor(max_workers=max(1, len(REGISTRY))) as pool:
+        return list(pool.map(lambda name: _backend_readiness_row(name, queue_snapshot), sorted(REGISTRY)))
+
+
+def _short_goal(text: str) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= JOURNAL_SUMMARY_CHARS:
+        return clean
+    return clean[: JOURNAL_SUMMARY_CHARS - 1] + "…"
+
+
+def _account_counts(accounts_list: list) -> dict:
+    enabled = sum(1 for a in accounts_list if isinstance(a, dict) and a.get("enabled") is not False)
+    disabled = sum(1 for a in accounts_list if isinstance(a, dict) and a.get("enabled") is False)
+    # available 与派工负载比 capacity 共用惰性口径：enabled、无 denial、
+    # 无 12h skip、无 model skip、无短喘息冷却；不依赖任何主动探测。
+    available = sum(1 for a in accounts_list if isinstance(a, dict) and a.get("available") is True)
+    return {"total": len(accounts_list), "enabled": enabled, "disabled": disabled,
+            "available": available}
 
 
 def _tool_status(ctx: McpContext, args: dict) -> dict:
-    mode = str(args.get("detail") or "brief").strip().lower()
-    if mode != "full":
+    raw_detail = args.get("detail")
+    mode = "brief" if raw_detail is None else str(raw_detail).strip().lower()
+    if mode not in ("brief", "full", "diag"):
+        raise _ToolError("E_BAD_STATUS_DETAIL", "detail 必须为 brief、full 或 diag")
+    if mode == "brief":
         snap = dispatch_queue.snapshot()
-        minimal = {key: snap.get(key) for key in STATUS_MINIMAL_FIELDS}
-        if not snap.get("available"):
-            minimal["panelUrl"] = runtime_config.panel_url()
-        return {**minimal, "detail": mode}
-    return _full_status_payload(ctx, args, ctx.runs_root())
+        rows = _all_backend_readiness(snap)
+        dispatchable = [name for name, _, rd in rows if rd["state"] == "ready"]
+        blocked = [{"backend": name, "reason": rd["reason"]} for name, _, rd in rows if rd["state"] != "ready"]
+        return {
+            "available": snap.get("available"),
+            "maxConcurrency": snap.get("maxConcurrency"),
+            "idleSlots": snap.get("idleSlots"),
+            "queuedTasks": snap.get("queuedTasks"),
+            "dispatchableBackends": dispatchable,
+            "blockedBackends": blocked,
+            "dataDir": str(runtime_config.data_dir()),
+            "panelUrl": runtime_config.panel_url(),
+            **({"reason": snap["reason"]} if snap.get("reason") else {}),
+            "detail": mode,
+        }
+    return _full_status_payload(ctx, args, ctx.runs_root(), diag=(mode == "diag"))
 
 
-def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path) -> dict:
+def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, *, diag: bool = False) -> dict:
     cwd_raw = str(args.get("cwd") or "").strip()
     cwd = Path(canonical_display(cwd_raw) or cwd_raw) if cwd_raw else None
     scope = ctx.session_scope(args)
     own_state = cwd is not None and ctx.workflow_scope_matches(cwd, scope)
+    journal_limit = args.get("journalLimit", JOURNAL_RECENT)
+    if type(journal_limit) is not int or not 1 <= journal_limit <= 50:
+        raise _ToolError("E_BAD_JOURNAL_LIMIT", "journalLimit 必须为 1 到 50 的整数")
     journal = []
     if cwd is not None:
         from butler_lib import db
@@ -119,35 +177,52 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path) -> dict:
                 "SELECT * FROM runs",
                 [("cwd", "cwd", cwd)],
                 order_by="created_at DESC",
-                limit=JOURNAL_RECENT,
+                limit=journal_limit,
                 row_key="run_id",
                 sort_key=lambda row: row["created_at"],
             )
         journal = [{"runId": row["run_id"], "requestId": row["request_id"], "backend": row["backend"],
                     "recorded_at": datetime.fromtimestamp(row["created_at"]).astimezone().isoformat(),
-                    "goalSummary": goal_summary(row["goal"])} for row in rows
+                    "goalSummary": _short_goal(goal_summary(row["goal"]))} for row in rows
                    if ctx.record_visible(runs_store.order_of(row), scope)]
     queue_snapshot = dispatch_queue.snapshot()
     backends = []
-    for name in sorted(REGISTRY):
+    for name, status, rd in _all_backend_readiness(queue_snapshot):
         denial = session_access.denial(name)
-        status = executor_readiness.backend_status(name, queue_snapshot=queue_snapshot)
-        row = {"name": name, **status, "sessionPermitted": denial is None}
-        row["readiness"] = executor_readiness.backend_readiness(name, row, session_denial=denial)
-        if row.get("replyOnlyExecutor"):
-            rd = row["readiness"]
-            if rd.get("tier"):
-                cdp = {"tier": rd["tier"], "reason": rd["reason"], "userAction": rd["userAction"]}
-                if rd["tier"] in (executor_readiness.CDP_READY, executor_readiness.CDP_BLOCKED):
-                    cdp["evidence"] = "latest_dispatch_receipt"
-                row["cdp"] = cdp
-            else:
-                row["cdp"] = executor_readiness.cdp_readiness(bool(row.get("installed")), row.get("accounts") or [])
+        clean_rd = {k: v for k, v in rd.items() if v is not None and v != ""}
+        row = {
+            "name": name,
+            "installed": status.get("installed"),
+            "dispatchable": status.get("dispatchable"),
+            "sessionPermitted": denial is None,
+            "readiness": clean_rd,
+            "accounts": status["accounts"] if diag else _account_counts(status.get("accounts") or []),
+        }
+        if status.get("defaultModel") is not None:
+            row["defaultModel"] = status["defaultModel"]
+        if status.get("accountPoolError") is not None:
+            row["accountPoolError"] = status["accountPoolError"]
+        if status.get("replyOnlyExecutor"):
+            row["replyOnlyExecutor"] = True
+        if diag:
+            row.update({
+                "wired": status.get("wired"),
+                "managedSession": status.get("managedSession"),
+                "accountSelection": status.get("accountSelection"),
+                "managedEfforts": status.get("managedEfforts"),
+            })
         backends.append(row)
     ready_rows = [r for r in backends if r["readiness"]["state"] == "ready"]
     pending_rows = [r for r in backends if r["readiness"]["state"] in ("blocked", "unverified")]
     session_allowed = session_access.read_allowed()
-    next_action = pending_rows[0]["readiness"]["userAction"] if pending_rows else None
+    next_action = None
+    if pending_rows:
+        rd0 = pending_rows[0]["readiness"]
+        next_action = {
+            "backend": pending_rows[0]["name"],
+            **({"action": rd0["userAction"]} if rd0.get("userAction") else {}),
+            **({"command": rd0["command"]} if rd0.get("command") else {}),
+        }
     if isinstance(session_allowed, list) and not session_allowed:
         summary = {
             "usable": False,
@@ -158,49 +233,56 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path) -> dict:
         headline = f"{len(ready_rows)} 个执行者可直接派工"
         if pending_rows:
             headline += f"，{len(pending_rows)} 个待处理"
-        summary = {"usable": True, "headline": headline, "nextAction": next_action}
+        summary = {"usable": True, "headline": headline, **({"nextAction": next_action} if next_action else {})}
     else:
         summary = {
             "usable": False,
             "headline": "暂无可直接派工的执行者",
             "nextAction": next_action if pending_rows else f"打开 Web 配置台（{runtime_config.panel_url()}）完成执行者与账号配置",
         }
-    orchestrator_view = _orch_summary(cwd) if own_state else {"present": False}
-    reconcile_view = (
-        recovery.reconcile(cwd, runs_root, can_read_run=lambda rid: ctx.run_visible(runs_root, rid, scope))
-        if own_state
-        else {"present": False, "state": "not_configured"}
-    )
-    inflight_view = _inflight_view(runs_root)
     out = {
         "summary": summary,
-        "cwd": cwd_raw or None,
-        **({"scope": "runs_root", "runsRoot": str(runs_root)} if cwd is None else {}),
+        **({"cwd": cwd_raw} if cwd_raw else {}),
         "dataDir": str(runtime_config.data_dir()),
+        "panelUrl": runtime_config.panel_url(),
         "sessionAllowed": session_allowed,
         **runtime_config.host_identity(),
-        "runtime_source": ctx.runtime_source,
         "runtimeVersion": ctx.version,
-        "processStartedAt": _process_started_at(),
-        "orchestrator": orchestrator_view,
-        "recent_dispatch_journal": list(reversed(journal)),
-        "reconcile": reconcile_view,
-        "inflight": inflight_view,
+        "runtimeRoot": str(Path(runtime_config.__file__).resolve().parents[1]),
+        "inflight": _inflight_view(runs_root, diag=diag),
         "backends": backends,
         "readiness": {
             "ready": [r["name"] for r in backends if r["readiness"]["state"] == "ready"],
             "unverified": [
-                {"backend": r["name"], "reason": r["readiness"]["reason"], "userAction": r["readiness"]["userAction"]}
+                {"backend": r["name"], "reason": r["readiness"]["reason"]}
                 for r in backends
                 if r["readiness"]["state"] == "unverified"
             ],
             "blocked": [
-                {"backend": r["name"], "reason": r["readiness"]["reason"], "userAction": r["readiness"]["userAction"]}
+                {"backend": r["name"], "reason": r["readiness"]["reason"]}
                 for r in backends
                 if r["readiness"]["state"] == "blocked"
             ],
         },
     }
+    if journal:
+        out["recent_dispatch_journal"] = list(reversed(journal))
+    if own_state:
+        orch = _orch_summary(cwd)
+        if orch.get("present") or diag:
+            out["orchestrator"] = orch
+        out["reconcile"] = recovery.reconcile(
+            cwd, runs_root, can_read_run=lambda rid: ctx.run_visible(runs_root, rid, scope)
+        )
+    elif diag:
+        out["orchestrator"] = {"present": False}
+        out["reconcile"] = {"present": False, "state": "not_configured"}
+    if diag:
+        out["runtime_source"] = ctx.runtime_source
+        out["processStartedAt"] = _process_started_at()
+        if cwd is None:
+            out["scope"] = "runs_root"
+            out["runsRoot"] = str(runs_root)
     wf_items = workflow_index.read(cwd) if cwd is not None else None
     if wf_items is not None:
         out["workflows"] = [
@@ -243,8 +325,11 @@ def _tool_wait(ctx: McpContext, args: dict) -> dict:
     if not RUN_ID_RE.fullmatch(raw):
         raise _ToolError("E_BAD_RUN_ID", "runId 含非法字符")
     wait_seconds = args.get("waitSeconds", 0)
-    if type(wait_seconds) is not int or not 0 <= wait_seconds <= 25:
-        raise _ToolError("E_BAD_WAIT_SECONDS", "waitSeconds 必须为 0 到 25 的整数（查询等待，不是任务执行期限）")
+    if type(wait_seconds) is not int or not 0 <= wait_seconds <= WAIT_MAX_SECONDS:
+        raise _ToolError(
+            "E_BAD_WAIT_SECONDS",
+            f"waitSeconds 必须为 0 到 {WAIT_MAX_SECONDS} 的整数（仅限本次查询等待秒数，绝不中止后台任务）",
+        )
     from .mcp_tools_workflow import workflow_task_result
 
     root = ctx.runs_root()

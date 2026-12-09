@@ -9,7 +9,8 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
-from .storage import file_lock, write_json
+from .accounts import http_refresh_allowed
+from .storage import site_lock, write_json
 from .runtime_config import data_dir
 
 def token_from_config(raw: bytes) -> str | None:
@@ -65,26 +66,26 @@ def _source_signature(entry: dict) -> str:
         digest.update(source.read_bytes())
     return digest.hexdigest()
 
-# 联网刷新开关（账号条目里既有布尔也有字符串写法）：externalRefreshOnly 表示
-# token 轮转由外部登录器独占，autoRefresh:false 是同一语义的旧写法。两者都只
-# 禁 HTTP，不阻止从 authSource 只读同步。
-_TRUE_FLAGS = frozenset({"true", "1", "yes", "on"})
-_FALSE_FLAGS = frozenset({"false", "0", "no", "off"})
 
-def _flag(value, default: bool) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        text = value.strip().casefold()
-        if text in _TRUE_FLAGS:
-            return True
-        if text in _FALSE_FLAGS:
-            return False
-    return default
+def _sync_config_from_source(config_path: Path, current: str, source_path: Path, budget_s: float) -> dict:
+    try:
+        auth_lock = site_lock(config_path.with_suffix(".guanjia-auth.lock"),
+                              timeout_s=min(5.0, budget_s), poll_s=0.1)
+        with auth_lock:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            latest = token_from_config(json.dumps(config).encode())
+            source = json.loads(source_path.read_text(encoding="utf-8-sig"))
+            token = source["auth"]["accessToken"]
+            if not latest or identity(latest) != identity(current) or identity(token) != identity(current):
+                return {"status": "identity_mismatch"}
+            if _expired(token):
+                return {"status": "authentication_required"}
+            config["authentication"]["attributes"]["token"] = token
+            write_json(config_path, config)
+    except TimeoutError:
+        return {"status": "unavailable", "reason": "auth_write_busy", "stage": "credential_refresh"}
+    return {"status": "ready"}
 
-def _http_refresh_allowed(entry: dict) -> bool:
-    return not (_flag(entry.get("externalRefreshOnly"), False)
-                or not _flag(entry.get("autoRefresh"), True))
 
 def authentication_required(entry: dict) -> dict:
     """Remember an upstream auth denial until credentials change or retry time."""
@@ -95,12 +96,17 @@ def authentication_required(entry: dict) -> dict:
         pass
     return {"status": "authentication_required"}
 
-def ensure(entry: dict, region: str, *, force: bool = False) -> dict:
+def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | None = None) -> dict:
     """Return only credential status; tokens never leave this component.
 
     authSource is an existing, authorized JSON record with auth.accessToken and
     auth.refreshToken. Config and source retain all unrelated user fields.
     """
+    def _budget(default: float) -> float:
+        if deadline is None:
+            return default
+        return min(default, max(0.5, deadline - time.monotonic()))
+
     config = entry.get("configSrc")
     if not config:
         return {"status": "authentication_required"}
@@ -119,30 +125,56 @@ def ensure(entry: dict, region: str, *, force: bool = False) -> dict:
             except (OSError, ValueError, TypeError):
                 pass
         source_path = _source_path(entry)
+        allow_refresh = http_refresh_allowed(entry)
+        if not allow_refresh:
+            if source_path is None:
+                return ({"status": "ready", "refreshSupported": False}
+                        if not force and not _expired(current)
+                        else {"status": "authentication_required", "refreshSupported": False})
+            source = json.loads(source_path.read_text(encoding="utf-8-sig"))
+            auth = source.get("auth")
+            if not isinstance(auth, dict) or not isinstance(auth.get("accessToken"), str):
+                return {"status": "authentication_required", "refreshSupported": False}
+            token = auth["accessToken"]
+            if identity(current) != identity(token):
+                return {"status": "identity_mismatch"}
+            needs_sync = _expired(current) or force or (
+                token != current and not _expired(token)
+                and (claims(token).get("iat") or 0) >= (claims(current).get("iat") or 0)
+            )
+            if not needs_sync:
+                return {"status": "ready", "refreshSupported": False}
+            if _expired(token):
+                return {"status": "authentication_required", "refreshSupported": False}
+            synced = _sync_config_from_source(config_path, current, source_path, _budget(5.0))
+            if synced["status"] != "ready":
+                return synced
+            return {"status": "ready", "refreshed": False, "refreshSupported": False, "syncedFromSource": True}
         if not force and not _expired(current):
             return {"status": "ready", "refreshSupported": source_path is not None}
         if source_path is None:
             return {"status": "authentication_required", "refreshSupported": False}
-        with file_lock(source_path.with_suffix(".guanjia-refresh.lock")):
-            source = json.loads(source_path.read_text(encoding="utf-8-sig"))
-            auth = source.get("auth")
-            if not isinstance(auth, dict) or not isinstance(auth.get("accessToken"), str):
-                return {"status": "authentication_required"}
-            token = auth["accessToken"]
-            if identity(current) != identity(token):
-                return {"status": "identity_mismatch"}
-            refreshed = False
-            if _expired(token) or (force and token == current):
-                if not _http_refresh_allowed(entry):
-                    # 外部刷新独占时只同步 authSource：两者都过期就无法产出可用
-                    # token，如实要求重新登录，绝不自作主张联网。
-                    if _expired(token):
-                        return {"status": "authentication_required", "refreshSupported": False}
-                else:
+        if deadline is not None and time.monotonic() >= deadline:
+            return {"status": "unavailable", "reason": "timeout", "stage": "credential_refresh"}
+        try:
+            refresh_lock = site_lock(source_path.with_suffix(".guanjia-refresh.lock"),
+                                     timeout_s=min(8.0, _budget(8.0)), poll_s=0.1)
+            with refresh_lock:
+                source = json.loads(source_path.read_text(encoding="utf-8-sig"))
+                auth = source.get("auth")
+                if not isinstance(auth, dict) or not isinstance(auth.get("accessToken"), str):
+                    return {"status": "authentication_required"}
+                token = auth["accessToken"]
+                if identity(current) != identity(token):
+                    return {"status": "identity_mismatch"}
+                refreshed = False
+                if _expired(token) or (force and token == current):
                     refresh = auth.get("refreshToken")
                     if not isinstance(refresh, str) or not refresh or not refresh.isascii() or any(
                             char.isspace() for char in refresh):
                         return {"status": "authentication_required"}
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return {"status": "unavailable", "reason": "timeout", "stage": "credential_refresh"}
                     host = "https://www.workbuddy.ai" if region == "global" else "https://copilot.tencent.com"
                     origin = "https://www.workbuddy.ai" if region == "global" else "https://www.codebuddy.cn"
                     request = Request(host + "/v2/plugin/auth/token/refresh", data=b"", method="POST", headers={
@@ -150,7 +182,7 @@ def ensure(entry: dict, region: str, *, force: bool = False) -> dict:
                         "User-Agent": "CLI/2.63.2 CodeBuddy/2.63.2", "Content-Type": "application/json",
                         "Accept": "application/json, text/plain, */*", "X-Requested-With": "XMLHttpRequest",
                         "Origin": origin, "Referer": origin + "/"})
-                    with build_opener(NoRedirect()).open(request, timeout=8) as response:
+                    with build_opener(NoRedirect()).open(request, timeout=_budget(8.0)) as response:
                         envelope = json.loads(response.read(1_000_001))
                     data = envelope.get("data")
                     if envelope.get("code") != 0 or not isinstance(data, dict):
@@ -167,24 +199,21 @@ def ensure(entry: dict, region: str, *, force: bool = False) -> dict:
                     write_json(source_path, source)
                     token = refreshed_token
                     refreshed = True
-            if _expired(token):
-                return {"status": "authentication_required"}
-        with file_lock(config_path.with_suffix(".guanjia-auth.lock")):
-            config = json.loads(config_path.read_text(encoding="utf-8"))
-            latest = token_from_config(json.dumps(config).encode())
-            source = json.loads(source_path.read_text(encoding="utf-8-sig"))
-            token = source["auth"]["accessToken"]
-            if not latest or identity(latest) != identity(current) or identity(token) != identity(current):
-                return {"status": "identity_mismatch"}
-            if _expired(token):
-                return {"status": "authentication_required"}
-            config["authentication"]["attributes"]["token"] = token
-            write_json(config_path, config)
+                if _expired(token):
+                    return {"status": "authentication_required"}
+        except TimeoutError:
+            return {"status": "unavailable", "reason": "refresh_in_progress", "stage": "credential_refresh"}
+        synced = _sync_config_from_source(config_path, current, source_path, _budget(5.0))
+        if synced["status"] != "ready":
+            return synced
         return {"status": "ready", "refreshed": refreshed, "refreshSupported": True,
                 **({} if refreshed else {"syncedFromSource": True})}
     except HTTPError as exc:
         result = authentication_required(entry) if exc.code in (400, 401, 403) else {"status": "unavailable"}
         return {**result, "httpStatus": exc.code, "error": str(exc), "stage": "credential_refresh"}
-    except (OSError, URLError, KeyError, ValueError) as exc:
-        return {"status": "unavailable", "stage": "credential_refresh",
+    except TimeoutError as exc:
+        return {"status": "unavailable", "reason": "timeout", "stage": "credential_refresh",
                 "exception": type(exc).__name__, "error": str(exc)}
+    except (OSError, URLError, KeyError, ValueError) as exc:
+        return {"status": "unavailable", "reason": "network" if isinstance(exc, URLError) else type(exc).__name__,
+                "stage": "credential_refresh", "exception": type(exc).__name__, "error": str(exc)}

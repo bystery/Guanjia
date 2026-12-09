@@ -60,8 +60,7 @@ def _identity_fields(credential: dict) -> dict:
     digest = identity(credential)
     if not digest:
         raise ValueError("当前 Antigravity 登录缺少可保存的账号凭据")
-    name = credential["id_token_email"].split("@", 1)[0]
-    return {"identityDigest": digest, "identityLabel": name[:2] + "…"}
+    return {"identityDigest": digest, "identityName": credential["id_token_email"].strip()}
 
 
 def save_credentials(directory: Path, credential: dict) -> None:

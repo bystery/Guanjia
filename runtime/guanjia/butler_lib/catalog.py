@@ -13,6 +13,8 @@ from .backend_runtime import ModelDiscovery
 from .runtime_config import data_dir
 from .storage import site_lock
 
+# 900s TTL 只服务于派工 prepare（使用过程中的目录更新）。
+# 普通读取纯惰性消费已缓存的目录，不因时间流逝或指纹变化自动探测账号/模型可用性。
 _CATALOG_TTL_S = 900
 _FAILED_REFRESH_RETRY_S = 30
 
@@ -20,6 +22,17 @@ _FAILED_REFRESH_RETRY_S = 30
 def read(backend: str) -> dict:
     adapter = get_backend(backend)
     pool = account_pool(backend)
+    if adapter.native_accounts_only and not pool:
+        return {
+            "backend": backend,
+            "models": [],
+            "unknownAccounts": 0,
+            "source": adapter.display_name,
+            "emptyVerified": False,
+            "noAccounts": True,
+            "diagnostics": [],
+            "observedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
     result = adapter.discover(pool)
     rows, unknown, source = result[:3]
     diagnostics = result.diagnostics if isinstance(result, ModelDiscovery) else []
@@ -153,21 +166,28 @@ def account_model_offers(backend: str, model: str) -> dict[str, dict]:
     return result
 
 
-def _refresh_due(cached: dict, fingerprint: str, fresh_required: bool, requested_at: float | None) -> bool:
+def _refresh_due(cached: dict, fingerprint: str, *, fresh_required: bool,
+                 requested_at: float | None) -> bool:
+    """Only an explicit user probe or dispatch prepare may refresh the catalog.
+
+    requested_at 来自用户在面板手动点击「刷新」的显式探测；
+    fresh_required 只来自派工 prepare（使用过程中的目录更新）；
+    其余调用一律惰性读取缓存，TTL 与指纹变化都不再触发自动探测。
+    """
     last_probe = cached.get("lastProbeAt")
-    if cached.get("checkedFingerprint") != fingerprint:
-        return True
     if requested_at is not None:
         return last_probe is None or last_probe < requested_at
     if not fresh_required:
         return False
+    if cached.get("checkedFingerprint") != fingerprint:
+        return True
     if cached.get("refreshFailed"):
         return last_probe is None or time() - last_probe >= _FAILED_REFRESH_RETRY_S
     return _stale(cached)
 
 
 def prepare_dispatch(backend: str, *, inherited_model: str | None = None) -> dict | None:
-    """Refresh only backends that need model selection or current entitlement evidence."""
+    """派工使用过程中的目录更新：只在真实派工需要模型选择/权益证据时刷新。"""
     adapter = get_backend(backend)
     policy = executor_policy.read(backend)
     if policy.get("enabled") is False or policy.get("allowedModels") == []:
@@ -188,25 +208,50 @@ def snapshot(
     key = _cache_key(backend)
     adapter = get_backend(backend)
     pool = account_pool(backend)
+    if adapter.native_accounts_only and not pool:
+        # 没有账号时目录完全由本地账号池决定：惰性返回，不触发任何上游探测。
+        return {
+            "backend": backend,
+            "models": [],
+            "unknownAccounts": 0,
+            "source": adapter.display_name,
+            "emptyVerified": False,
+            "noAccounts": True,
+            "diagnostics": [],
+            "observedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "checkedFingerprint": _catalog_fingerprint(adapter, pool),
+            "stale": False,
+            "modelCompatibility": "no_accounts",
+        }
     fingerprint = _catalog_fingerprint(adapter, pool)
     cached = _cache_read(key)
     if cache_only and not cached:
         return {"backend": backend, "models": [], "stale": True, "needsProbe": True}
     requested_at = time() if refresh else None
-    if not cache_only and _refresh_due(cached, fingerprint, fresh_required, requested_at):
+    if not cache_only and _refresh_due(cached, fingerprint, fresh_required=fresh_required,
+                                       requested_at=requested_at):
         with site_lock(data_dir() / "locks" / f"model-catalog-{backend}.lock", poll_s=0.1):
             pool = account_pool(backend)
             fingerprint = _catalog_fingerprint(adapter, pool)
             cached = _cache_read(key)
-            if _refresh_due(cached, fingerprint, fresh_required, requested_at):
+            if _refresh_due(cached, fingerprint, fresh_required=fresh_required,
+                            requested_at=requested_at):
                 current = read(backend)
                 observed_at = time()
                 checked = {"checkedFingerprint": fingerprint, "lastProbeAt": observed_at}
-                if current["models"] or current["emptyVerified"]:
+                if current["models"] or current["emptyVerified"] or current.get("noAccounts"):
                     cached = {**current, **checked, "savedAt": observed_at, "verifiedFingerprint": fingerprint}
                 else:
-                    cached = {**(cached or current), **checked, "refreshFailed": True,
-                              "unknownAccounts": current["unknownAccounts"], "diagnostics": current["diagnostics"]}
+                    stale_base = dict(cached) if cached else dict(current)
+                    stale_base.pop("noAccounts", None)
+                    stale_base["emptyVerified"] = False
+                    cached = {
+                        **stale_base,
+                        **checked,
+                        "refreshFailed": True,
+                        "unknownAccounts": current["unknownAccounts"],
+                        "diagnostics": current["diagnostics"],
+                    }
                 _cache_write(key, cached, observed_at)
     needs_probe = cached.get("checkedFingerprint") != fingerprint
     stale = _stale(cached) or needs_probe
@@ -239,6 +284,8 @@ def snapshot(
         "modelCompatibility": (
             "site_default_unverified"
             if adapter.reply_only
+            else "no_accounts"
+            if cached.get("noAccounts") and not models
             else "unchecked"
             if needs_probe and cache_only
             else "degraded"
@@ -259,7 +306,8 @@ def dispatch_models(
     adapter = get_backend(backend)
     if adapter.reply_only:
         return (adapter.default_model,)
-    directory = snapshot(backend, cache_only=cache_only, fresh_required=not cache_only)
+    # 模型选择一律惰性读取目录；不会以 TTL/指纹变化为由自动探测。
+    directory = snapshot(backend, cache_only=cache_only)
     candidates = []
     for row in directory["models"]:
         if row.get("selectable") is not True:

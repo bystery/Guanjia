@@ -2,13 +2,36 @@
 """Authorized account pool discovery and SQLite persistence."""
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import time
 from datetime import datetime
 from pathlib import Path
 
 from . import db, queue_store
 from .runtime_config import data_dir
+
+_TRUE_FLAGS = frozenset({"true", "1", "yes", "on"})
+_FALSE_FLAGS = frozenset({"false", "0", "no", "off"})
+
+
+def _flag(value, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().casefold()
+        if text in _TRUE_FLAGS:
+            return True
+        if text in _FALSE_FLAGS:
+            return False
+    return default
+
+
+def http_refresh_allowed(entry: dict) -> bool:
+    """Whether guanjia may refresh this account's OAuth token over HTTP."""
+    return not (_flag(entry.get("externalRefreshOnly"), False)
+                or not _flag(entry.get("autoRefresh"), True))
 
 
 class AccountAlreadyConnected(ValueError):
@@ -38,9 +61,12 @@ def _normalize_entry(backend: str, entry: dict) -> dict:
     if not isinstance(profile, str) or not profile.strip():
         return row
     root = native_account_dir(backend, profile.strip())
+    external_only = not http_refresh_allowed(row)
     for key, filename in _NATIVE_CREDENTIAL_FILES:
         value = row.get(key)
         if not isinstance(value, str) or not value.strip():
+            continue
+        if key == "authSource" and external_only:
             continue
         if Path(value).name == filename:
             row[key] = str(root / filename)
@@ -134,6 +160,107 @@ def save_account(backend: str, defaults: list, account: str, changes: dict, *, a
             queue_store.reset_account_state(conn, backend, account)
 
 
+def _clear_negative_auth_cache(entry: dict) -> None:
+    cfg = entry.get("configSrc")
+    if not isinstance(cfg, str) or not cfg.strip():
+        return
+    try:
+        key = hashlib.sha256(str(Path(cfg).resolve()).encode()).hexdigest()
+        (data_dir() / "account-auth-status" / (key + ".json")).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _quota_kv_key(backend: str) -> str:
+    return f"quota.observations:{backend}"
+
+
+def record_quota_observation(backend: str, account: str, quota: dict) -> None:
+    if not isinstance(quota, dict) or not account:
+        return
+    key = _quota_kv_key(backend)
+    with db.transaction() as conn:
+        existing = db.read_kv(conn, key, {})
+        if not isinstance(existing, dict):
+            existing = {}
+        existing[str(account)] = dict(quota)
+        db.write_kv(conn, key, existing)
+
+
+def _clear_quota_observation(conn, backend: str, account: str) -> None:
+    key = _quota_kv_key(backend)
+    existing = db.read_kv(conn, key, {})
+    if isinstance(existing, dict) and account in existing:
+        existing.pop(account, None)
+        db.write_kv(conn, key, existing)
+
+
+def _read_quota_observations(backend: str) -> dict:
+    data = db.get_kv(_quota_kv_key(backend), {})
+    return data if isinstance(data, dict) else {}
+
+
+def upsert_login_account(
+    backend: str,
+    defaults: list,
+    reference: str,
+    entry: dict,
+    *,
+    custom_nickname: str = "",
+) -> tuple[str, bool]:
+    """Insert a new login account, or update an existing matching account's credentials in place."""
+    digest = entry.get("identityDigest")
+    uid = entry.get("uid")
+    old_profile = None
+    with db.transaction() as conn:
+        pool = _read_pool_rows(conn, backend, defaults)
+        existing = next(
+            (
+                row for row in pool
+                if row["account"] == reference
+                or (digest and row.get("identityDigest") == digest)
+                or (uid and row.get("uid") == uid)
+            ),
+            None,
+        )
+        if existing is None:
+            pool.append(_normalize_entry(backend, {"account": reference, **entry}))
+            _write_pool_rows(conn, backend, pool)
+            queue_store.reset_account_state(conn, backend, reference)
+            _clear_quota_observation(conn, backend, reference)
+            return reference, False
+
+        old_profile = existing.get("nativeProfile")
+        target_account = str(existing["account"])
+        updated = dict(existing)
+        for key, value in entry.items():
+            if key == "nickname":
+                if custom_nickname.strip():
+                    updated["nickname"] = custom_nickname.strip()
+                elif not updated.get("nickname"):
+                    updated["nickname"] = value
+            else:
+                updated[key] = value
+        updated["account"] = target_account
+        updated["enabled"] = True
+        updated["loginConfirmed"] = True
+        if "externalRefreshOnly" not in entry:
+            updated.pop("externalRefreshOnly", None)
+        if "autoRefresh" not in entry:
+            updated.pop("autoRefresh", None)
+        normalized = _normalize_entry(backend, updated)
+        new_pool = [normalized if row is existing else row for row in pool]
+        _write_pool_rows(conn, backend, new_pool)
+        queue_store.reset_account_state(conn, backend, target_account)
+        _clear_quota_observation(conn, backend, target_account)
+    _clear_negative_auth_cache(normalized)
+    if isinstance(old_profile, str) and old_profile and old_profile != reference:
+        old_dir = native_account_dir(backend, old_profile)
+        if old_dir.is_dir():
+            shutil.rmtree(old_dir, ignore_errors=True)
+    return target_account, True
+
+
 def remove_account(backend: str, defaults: list, account: str) -> None:
     with db.transaction() as conn:
         pool = _read_pool_rows(conn, backend, defaults)
@@ -153,6 +280,7 @@ def status_summary(backend: str, pool: list, *, queue_snapshot: dict | None = No
 
         queue_snapshot = dispatch_queue.snapshot()
     rows = {row["account"]: row for row in queue_snapshot["rows"] if row["backend"] == backend}
+    observations = _read_quota_observations(backend)
     now = time.time()
     out = []
     for entry in pool:
@@ -162,17 +290,47 @@ def status_summary(backend: str, pool: list, *, queue_snapshot: dict | None = No
         until = float(queue_row.get("untilMs") or 0) / 1000.0
         until_iso = format_time(until) if until > now else None
         last_launch = float(queue_row.get("lastLaunchAt") or 0)
-        out.append({
+        obs = observations.get(name) if isinstance(observations.get(name), dict) else None
+        obs_status = obs.get("status") if obs else None
+        login_status = (
+            "authentication_required" if obs_status == "authentication_required"
+            else "observed" if obs_status in ("observed", "authenticated")
+            else "browser_confirmed" if entry.get("loginConfirmed")
+            else "previously_used" if last_launch
+            else "unverified"
+        )
+        identity_name = entry.get("identityName")
+        row = {
             "account": name,
-            "nickname": entry.get("nickname") or name,
-            "note": entry.get("note") or "",
+            "nickname": entry.get("nickname") or identity_name or name,
             "enabled": entry.get("enabled") is not False,
             "source": ("desktop_snapshot" if entry.get("authSource") == "desktop_snapshot" else
                        "browser" if entry.get("nativeProfile") else "configured"),
-            "loginStatus": ("browser_confirmed" if entry.get("loginConfirmed") else
-                            "previously_used" if last_launch else "unverified"),
-            "quota": None,
-            "exhaustedUntil": until_iso if status == "SKIPPED_12H" else None,
-            "rateLimitedUntil": until_iso if status == "BUSY_PAUSE" else None,
-        })
+            "loginStatus": login_status,
+        }
+        if isinstance(identity_name, str) and identity_name:
+            row["identityName"] = identity_name
+        if entry.get("nativeProvider"):
+            row["nativeProvider"] = entry["nativeProvider"]
+        if obs is not None:
+            row["quota"] = obs
+        note = entry.get("note")
+        if isinstance(note, str) and note:
+            row["note"] = note
+        if queue_row:
+            # 可用 = enabled 且无 denial（admissible）且无 12h skip 且无 model skip
+            # 且无短喘息冷却（status == ACTIVE）。与派工负载比 capacity 同口径，
+            # 数据来自 account_states 的惰性读取：只在用户手动「刷新」或真实派工
+            # 回执（record_outcome）后变化，不做任何周期性/自动探测。
+            row["available"] = (
+                entry.get("enabled") is not False
+                and queue_row.get("admissible") is not False
+                and status == "ACTIVE"
+            )
+        if until_iso:
+            if status == "SKIPPED_12H":
+                row["exhaustedUntil"] = until_iso
+            elif status == "BUSY_PAUSE":
+                row["rateLimitedUntil"] = until_iso
+        out.append(row)
     return out

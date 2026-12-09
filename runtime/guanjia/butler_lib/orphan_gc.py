@@ -303,8 +303,8 @@ def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = Fal
     """回收 native-accounts 下无引用、已超保留窗且未被进程占用的整份档案（含 SQLite 重试台账）。"""
     data = Path(data_dir)
     root = data / NATIVE_ROOT
-    out = {"examined": 0, "removed": 0, "kept": 0, "errors": 0, "retryQueued": 0,
-           "removedBytes": 0, "examples": [], "dryRun": bool(dry_run)}
+    out = {"examined": 0, "removed": 0, "wouldRemove": 0, "kept": 0, "errors": 0, "retryQueued": 0,
+           "removedBytes": 0, "wouldRemoveBytes": 0, "examples": [], "dryRun": bool(dry_run)}
     current = time.time() if now is None else float(now)
     cutoff = current - float(older_than_days) * 86400
     records = _LazyRecords(pid_source if pid_source is not None else process_usage.usage_snapshot)
@@ -390,8 +390,8 @@ def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = Fal
         rows.append(verdict)
         if verdict["action"] == "remove":
             if dry_run:
-                out["removed"] += 1
-                out["removedBytes"] += verdict["sizeBytes"]
+                out["wouldRemove"] += 1
+                out["wouldRemoveBytes"] += verdict["sizeBytes"]
                 continue
             try:
                 _remove_tree(path)

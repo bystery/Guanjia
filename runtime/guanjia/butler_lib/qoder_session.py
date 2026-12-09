@@ -8,7 +8,8 @@ from pathlib import Path
 
 from . import managed_cli, runs_store
 from .backend_runtime import (DRIVERS_DIR, NODE, NO_WINDOW, NativeTurnFiles, driver_result_receipt,
-                              parse_driver_output, redact, same_path, timeout_receipt, verify_project)
+                              hidden_console_kwargs, parse_driver_output, redact, same_path,
+                              timeout_receipt, verify_project)
 from .storage import read_native_reply_preview, write_json
 from .process_identity import end_process
 from .run_control import popen
@@ -75,8 +76,9 @@ def _spawn_driver(driver: str, cfg_path: Path, cfg: dict, run_dir: Path, timeout
     files = NativeTurnFiles(run_dir)
     started = time.monotonic()
     try:
+        spawn_kwargs = hidden_console_kwargs() if driver == "qoder_turn.mjs" else {"creationflags": NO_WINDOW}
         proc = popen([NODE.require(), str(DRIVERS_DIR / driver), str(cfg_path)],
-                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, **spawn_kwargs)
     except OSError as exc:
         return {"accepted": False, "dispatchState": "not_sent",
                 "error": f"driver spawn failed: {redact(str(exc))}"}

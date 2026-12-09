@@ -89,7 +89,7 @@ class _Context:
 
     def stats(self, backend: str) -> dict:
         return self.report["backends"].setdefault(
-            backend, {"examined": 0, "removed": 0, "kept": 0, "errors": 0})
+            backend, {"examined": 0, "removed": 0, "wouldRemove": 0, "kept": 0, "errors": 0})
 
     def count(self, backend: str, field: str, value: int = 1) -> None:
         self.stats(backend)[field] += value
@@ -149,8 +149,8 @@ class _Context:
             self.example(candidate, "rejected", reason)
             return
         if self.dry_run:
-            self.count(backend, "removed")
-            self.example(candidate, "removed")
+            self.count(backend, "wouldRemove")
+            self.example(candidate, "wouldRemove")
             return
         try:
             if candidate.path.is_dir():
@@ -332,7 +332,7 @@ def _scan_references(runs_root: Path, data_dir: Path) -> _References:
 
 
 def _new_report(dry_run: bool) -> dict:
-    return {"examined": 0, "removed": 0, "kept": 0, "errors": 0, "retryQueued": 0,
+    return {"examined": 0, "removed": 0, "wouldRemove": 0, "kept": 0, "errors": 0, "retryQueued": 0,
             "examples": [], "backends": {}, "notes": [], "dryRun": bool(dry_run)}
 
 

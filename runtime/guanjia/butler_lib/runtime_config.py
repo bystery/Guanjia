@@ -8,15 +8,35 @@ from pathlib import Path
 
 _CLIENT_NAMES = {
     "qoder cn": "qoder_cn",
+    "qodercn": "qoder_cn",
     "qoderwork cn": "qoderwork_cn",
+    "qoderworkcn": "qoderwork_cn",
+    "qoderwork": "qoderwork_cn",
+    "qoderclicn": "qoderwork_cn",
     "workbuddy": "workbuddy",
     "workbuddy ai": "workbuddy_ai",
+    "workbuddyai": "workbuddy_ai",
+    "codebuddy": "workbuddy",
     "antigravity": "antigravity",
     "zcode": "zcode",
     "miaoshou": "miaoshou",
     "catpaw": "miaoshou",
     "catpaw cli": "miaoshou",
 }
+_CLIENT_PREFIXES = (
+    ("qoderwork", "qoderwork_cn"),
+    ("workbuddy ai", "workbuddy_ai"),
+    ("workbuddyai", "workbuddy_ai"),
+    ("workbuddy", "workbuddy"),
+    ("codebuddy", "workbuddy"),
+    ("qoder cn", "qoder_cn"),
+    ("qodercn", "qoder_cn"),
+    ("catpaw", "miaoshou"),
+    ("miaoshou", "miaoshou"),
+    ("antigravity", "antigravity"),
+    ("zcode", "zcode"),
+)
+_AMBIGUOUS_QODER_NAMES = frozenset({"qoder", "qodercli", "qodercli sdk bridge"})
 _reported_host: str | None = None
 
 HOST_CONTEXT_MAX_SESSIONS = 8
@@ -24,11 +44,57 @@ HOST_CONTEXT_FRESH_SECONDS = 300.0
 _HOST_CONTEXT_REFRESH_SECONDS = 20.0
 
 
+def _host_from_env() -> str | None:
+    for var in ("QODER_PRODUCT_ID", "QODER_BUSINESS_PRODUCT"):
+        raw = os.environ.get(var, "").strip().casefold()
+        if not raw:
+            continue
+        if "qoderwork" in raw:
+            return "qoderwork_cn"
+        if "cn" in raw:
+            return "qoder_cn"
+        if "qoder" in raw:
+            return "qoder"
+    for var in ("QODER_PLUGIN_ROOT", "QODER_PLUGIN_DATA", "CLAUDE_PLUGIN_ROOT", "CLAUDE_PLUGIN_DATA"):
+        raw = os.environ.get(var, "").strip().casefold()
+        if not raw:
+            continue
+        parts = {part.strip(".") for part in raw.replace("\\", "/").split("/") if part}
+        if "qoderwork-cn" in parts or "qoderwork" in parts:
+            return "qoderwork_cn"
+        if "qoder-cn" in parts or "qodercn" in parts:
+            return "qoder_cn"
+        if "qoder" in parts:
+            return "qoder"
+        if "workbuddy" in parts:
+            return "workbuddy"
+        if "zcode" in parts:
+            return "zcode"
+        if "catpaw" in parts or "miaoshou" in parts:
+            return "miaoshou"
+    if os.environ.get("ZCODE_PLUGIN_ROOT", "").strip():
+        return "zcode"
+    return None
+
+
+def _match_client_name(key: str) -> str | None:
+    if not key:
+        return None
+    if exact := _CLIENT_NAMES.get(key):
+        return exact
+    for prefix, host in _CLIENT_PREFIXES:
+        if key == prefix or key.startswith(prefix + " "):
+            return host
+    if key in _AMBIGUOUS_QODER_NAMES or key.startswith("qodercli "):
+        return _host_from_env() or ("qoder_cn" if "cli" in key else "qoder")
+    return None
+
+
 def observe_client(info) -> None:
     global _reported_host
     name = info.get("name") if isinstance(info, dict) else None
     key = " ".join(name.casefold().replace("-", " ").replace("_", " ").split()) if isinstance(name, str) else ""
-    _reported_host = _CLIENT_NAMES.get(key)
+    _reported_host = _match_client_name(key)
 
 
 def host_identity() -> dict:
@@ -37,6 +103,8 @@ def host_identity() -> dict:
         return {"host": configured, "hostSource": "launcher"}
     if _reported_host:
         return {"host": _reported_host, "hostSource": "mcp_client"}
+    if env_host := _host_from_env():
+        return {"host": env_host, "hostSource": "launcher_env"}
     return {"host": "standalone", "hostSource": "unknown"}
 
 

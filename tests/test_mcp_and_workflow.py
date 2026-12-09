@@ -28,12 +28,12 @@ for _entry in (str(_RUNTIME / "guanjia"), str(_REPO_ROOT)):
 _ENV_KEYS = ("GUANJIA_DATA_DIR", "GUANJIA_RUNS_ROOT", "GUANJIA_RUNTIME_ROOT")
 
 _VISIBLE_TOOLS = {
-    "guanjia_status", "guanjia_dispatch", "guanjia_result", "guanjia_wait",
+    "guanjia_status", "guanjia_panel", "guanjia_dispatch", "guanjia_result", "guanjia_wait",
     "guanjia_stop", "guanjia_workflow", "guanjia_workflow_resume",
 }
 _STATUS_MINIMAL_FIELDS = {
     "available", "maxConcurrency", "idleSlots", "queuedTasks",
-    "directWebBackends", "reason",
+    "dispatchableBackends", "blockedBackends", "dataDir", "panelUrl", "detail",
 }
 
 
@@ -74,16 +74,15 @@ class McpAndWorkflowTests(unittest.TestCase):
 
     def test_tools_list_visible_set(self):
         tools = mcp_server._tools_for_host()
-        self.assertEqual(len(tools), 7)
+        self.assertEqual(len(tools), 8)
         self.assertEqual({tool["name"] for tool in tools}, _VISIBLE_TOOLS)
 
     def test_status_brief_minimal(self):
         payload = mcp_server._tool_status_visible({"detail": "brief"})
         self.assertIsInstance(payload["available"], bool)
-        if payload["available"]:
-            self.assertEqual(set(payload), _STATUS_MINIMAL_FIELDS)
-        else:
-            self.assertEqual(set(payload), _STATUS_MINIMAL_FIELDS | {"panelUrl"})
+        self.assertTrue(_STATUS_MINIMAL_FIELDS <= set(payload), payload)
+        self.assertTrue(set(payload) <= _STATUS_MINIMAL_FIELDS | {"reason"}, payload)
+        self.assertIn("panelUrl", payload)
 
     def test_dispatch_accepts_explicit_cli_backend_and_rejects_unknown(self):
         bad = mcp_tools_dispatch._tool_dispatch(mcp_server._context,
@@ -523,9 +522,12 @@ class McpAndWorkflowTests(unittest.TestCase):
         residual.prepare()
         old = time.time() - 3 * 86400
         os.utime(residual.directory, (old, old))
-        self.assertEqual(runs_gc.collect_garbage(self._base / "runs", dry_run=True)["workspaces"]["removed"], 1)
+        dry = runs_gc.collect_garbage(self._base / "runs", dry_run=True)
+        self.assertEqual(dry["workspaces"]["wouldRemove"], 1)
+        self.assertEqual(dry["workspaces"]["removed"], 0)
         self.assertTrue(residual.task.is_dir())
-        self.assertEqual(runs_gc.collect_garbage(self._base / "runs")["workspaces"], {"removed": 1, "errors": []})
+        self.assertEqual(runs_gc.collect_garbage(self._base / "runs")["workspaces"],
+                         {"removed": 1, "wouldRemove": 0, "errors": []})
         self.assertFalse(residual.directory.exists())
         for delivery in result["final_delivery"].values():
             self.assertTrue(Path(delivery["taskDiffFile"]).is_file())
@@ -1062,6 +1064,45 @@ class McpAndWorkflowTests(unittest.TestCase):
             with self.assertRaises(ToolError) as exc_info:
                 mcp_tools_workflow._workflow_task(mcp_server._context, {}, rid_bad)
             self.assertEqual(exc_info.exception.code, "E_BAD_STATE")
+
+    def test_host_identity_empty_pool_catalog_and_cli_version_sort(self):
+        from butler_lib import catalog, install_paths, runtime_config
+
+        cleared = {
+            k: ""
+            for k in (
+                "QODER_PRODUCT_ID", "QODER_BUSINESS_PRODUCT", "QODER_PLUGIN_ROOT",
+                "QODER_PLUGIN_DATA", "CLAUDE_PLUGIN_ROOT", "CLAUDE_PLUGIN_DATA",
+                "ZCODE_PLUGIN_ROOT",
+            )
+        }
+        with patch.object(runtime_config, "_reported_host", None), patch.dict(
+            os.environ, {**cleared, "GUANJIA_HOST": "auto"}
+        ):
+            self.assertEqual(runtime_config.host_identity(), {"host": "standalone", "hostSource": "unknown"})
+            with patch.dict(os.environ, {"QODER_PLUGIN_ROOT": r"C:\Users\abyss\.qoder-cn\plugins\cache\guanjia\1.2.0"}):
+                self.assertEqual(runtime_config.host_identity(), {"host": "qoder_cn", "hostSource": "launcher_env"})
+            runtime_config.observe_client({"name": "qodercli-sdk-bridge"})
+            self.assertEqual(runtime_config.host_identity(), {"host": "qoder_cn", "hostSource": "mcp_client"})
+
+        snap = catalog.snapshot("miaoshou", refresh=False)
+        self.assertTrue(snap["noAccounts"])
+        self.assertEqual(snap["modelCompatibility"], "no_accounts")
+        self.assertIsNone(snap.get("refreshFailed"))
+
+        with patch(
+            "butler_lib.install_paths.subprocess.run",
+            side_effect=[
+                type("P", (), {"returncode": 0, "stdout": "codex-cli 0.174.0-alpha.17", "stderr": ""})(),
+                type("P", (), {"returncode": 0, "stdout": "codex-cli 0.167.0-alpha.4.1", "stderr": ""})(),
+                type("P", (), {"returncode": 0, "stdout": "codex-cli 0.174.0", "stderr": ""})(),
+            ],
+        ):
+            v174a = install_paths._cli_version_key("test-a", 1, 1, "--version")
+            v167a = install_paths._cli_version_key("test-b", 1, 1, "--version")
+            v174 = install_paths._cli_version_key("test-c", 1, 1, "--version")
+        self.assertGreater(v174a, v167a)
+        self.assertGreater(v174, v174a)
 
 
 if __name__ == "__main__":

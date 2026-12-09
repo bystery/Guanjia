@@ -74,7 +74,7 @@ BACKENDS = {
                 ("AppData", "cache"),
             ),
         ),
-        catalog_policy=CatalogPolicy(cache_tag="v1", offer_evidence="native_models"),
+        catalog_policy=CatalogPolicy(cache_tag="v2", entitlements=True, offer_evidence="native_models"),
         project_rule_files=("AGENTS.md", "CLAUDE.md"),
         quota=miaoshou_account.quota,
         browser_login=miaoshou_login.browser_login(),

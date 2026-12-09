@@ -101,7 +101,7 @@ assert mcp_context.allowed_roots() == ([str(allowed)], str(config)), mcp_context
                             self.fail(broker.communicate(timeout=10))
                         address = json.loads(_endpoint().read_text(encoding="utf-8"))["url"]
                         self.assertNotEqual(urlsplit(address).port, panel_port)
-                        self.assertEqual(LoginBroker._request("smoke", {"operation": "active"}),
+                        self.assertEqual(LoginBroker._request({"operation": "active"}),
                                          {"job": None})
                     finally:
                         if broker.poll() is None:

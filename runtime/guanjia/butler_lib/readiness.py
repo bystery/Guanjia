@@ -91,12 +91,13 @@ def cdp_readiness(installed: bool, account_rows: list) -> dict:
             return {
                 "tier": CDP_NOT_CONNECTED,
                 "reason": "调试浏览器未启动（不影响已保存的登录会话）",
-                "userAction": f"点击「打开浏览器」以调试模式启动专属档案（已登录会话会自动保留）；或复制以下命令手动运行：{command}",
+                "command": command,
+                "userAction": "在管家面板点「打开浏览器」以调试模式启动专属档案（已登录会话会自动保留），或直接执行 command 字段中的命令",
             }
         return {
             "tier": CDP_NOT_CONNECTED,
             "reason": "调试浏览器未启动（不影响已保存的登录会话）",
-            "userAction": "点击「打开浏览器」以调试模式启动专属档案；或在同一档案上用 --remote-debugging-port=9333 --user-data-dir=<独立档案目录> 启动 Chrome/Edge 后重试",
+            "userAction": "在管家面板点「打开浏览器」以调试模式启动专属档案，或用 --remote-debugging-port=9333 --user-data-dir=<独立档案目录> 启动 Chrome/Edge 后重试",
         }
     return {
         "tier": CDP_UNVERIFIED,
@@ -161,6 +162,14 @@ def backend_readiness(name: str, status: dict, *, session_denial: str | None = N
         return {"state": state, **tier}
     if status.get("dispatchable"):
         return {"state": "ready", "reason": "已安装，可直接派工", "userAction": None}
-    if rows and all(isinstance(a, dict) and a.get("enabled") is False for a in rows):
+    if not rows:
+        return {"state": "blocked", "reason": "尚未配置账号", "userAction": "在管家设置点击「新增账号」完成登录"}
+    if all(isinstance(a, dict) and a.get("enabled") is False for a in rows):
         return {"state": "blocked", "reason": "账号已全部停用", "userAction": "在管家设置启用或添加账号"}
-    return {"state": "blocked", "reason": "暂无可用账号或默认模型被停用", "userAction": "在管家设置登录/启用账号，或调整默认模型"}
+    policy = executor_policy.read(name)
+    policy_denial = executor_policy.denies(policy, policy.get("defaultModel"))
+    if policy_denial == "E_EXECUTOR_DISABLED":
+        return {"state": "blocked", "reason": "执行者策略已停用", "userAction": "在管家设置重新启用该执行者"}
+    if policy_denial == "E_MODEL_NOT_ALLOWED":
+        return {"state": "blocked", "reason": "模型配置为空或默认模型被排除", "userAction": "点击右上角「模型配置」添加或调整默认模型"}
+    return {"state": "blocked", "reason": "暂无可用账号（凭据缺失或处于冷却/跳过中）", "userAction": "在管家设置重新登录、启用账号或解除跳过"}

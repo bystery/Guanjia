@@ -1,4 +1,6 @@
 """Executor policy and account settings shared by both picker transports."""
+from concurrent.futures import ThreadPoolExecutor
+
 from . import accounts, catalog, executor_policy
 from .backends import account_pool, get_backend
 from .tool_errors import ToolError
@@ -100,24 +102,7 @@ def configure(backend: str, args: dict) -> dict:
     else:
         models = catalog.dispatch_models(backend, row, cache_only=True)
         model = target or next(iter(models), None)
-    quota_account = args.get("quotaAccount")
-    probe = None
-    if quota_account is not None:
-        entry = next((item for item in pool if item["account"] == quota_account), None)
-        if entry is None:
-            raise ToolError("E_UNKNOWN_ACCOUNT", "额度查询需要一个已配置账号")
-        # 只读即时探测，结果随本次回执返回给面板。
-        probe = adapter.quota({**entry, "quotaModel": model}) if adapter.quota else {"status": "unsupported"}
     status = accounts.status_summary(backend, pool)
-    if probe is not None:
-        for item in status:
-            if item["account"] != quota_account:
-                continue
-            item["quota"] = probe
-            state = probe.get("status")
-            item["loginStatus"] = ("authentication_required" if state == "authentication_required"
-                                   else "observed" if state in ("observed", "authenticated")
-                                   else item["loginStatus"])
     effective_row = {**row, "access": executor_policy.execution_access(row)}
     available = adapter.availability()["available"]
     return {"backend": backend, "settings": effective_row, "globalSettings": effective_row, "model": model,
@@ -125,3 +110,63 @@ def configure(backend: str, args: dict) -> dict:
             "accountSelection": adapter.managed_account_selection,
             **form_capabilities(adapter, available=available),
             "accounts": status}
+
+
+def _quota_probe_entry(adapter, entry: dict, model: str | None) -> tuple[dict, str]:
+    probe = adapter.quota({**entry, "quotaModel": model}) if adapter.quota else {"status": "unsupported"}
+    state = probe.get("status")
+    login_status = (
+        "authentication_required" if state == "authentication_required"
+        else "observed" if state in ("observed", "authenticated")
+        else ("browser_confirmed" if entry.get("loginConfirmed") else "unverified")
+    )
+    return probe, login_status
+
+
+def quota_test(backend: str, account: str) -> dict:
+    """Probe quota and login status for a single configured account and persist the observation."""
+    if not isinstance(account, str) or not account.strip():
+        raise ToolError("E_UNKNOWN_ACCOUNT", "额度查询需要一个已配置账号")
+    adapter = get_backend(backend)
+    pool = account_pool(backend, include_disabled=True)
+    entry = next((item for item in pool if item["account"] == account), None)
+    if entry is None:
+        raise ToolError("E_UNKNOWN_ACCOUNT", "额度查询需要一个已配置账号")
+    model = adapter.default_model
+    if not adapter.reply_only:
+        row = executor_policy.read(backend)
+        models = catalog.dispatch_models(backend, row, cache_only=True)
+        model = next(iter(models), None)
+    probe, login_status = _quota_probe_entry(adapter, entry, model)
+    accounts.record_quota_observation(backend, account, probe)
+    return {
+        "backend": backend,
+        "account": account,
+        "quota": probe,
+        "loginStatus": login_status,
+    }
+
+
+def quota_refresh_all(backend: str) -> dict:
+    """Refresh quotas in parallel for all enabled accounts of one backend."""
+    adapter = get_backend(backend)
+    pool = account_pool(backend, include_disabled=True)
+    enabled = [item for item in pool if item.get("enabled") is not False]
+    model = adapter.default_model
+    if not adapter.reply_only:
+        row = executor_policy.read(backend)
+        models = catalog.dispatch_models(backend, row, cache_only=True)
+        model = next(iter(models), None)
+    if adapter.quota and enabled:
+        with ThreadPoolExecutor(max_workers=min(6, len(enabled))) as pool_exec:
+            results = list(pool_exec.map(
+                lambda item: (item["account"], _quota_probe_entry(adapter, item, model)[0]),
+                enabled,
+            ))
+        for acct, probe in results:
+            accounts.record_quota_observation(backend, acct, probe)
+    return {
+        "backend": backend,
+        "refreshed": len(enabled) if adapter.quota else 0,
+        "accounts": accounts.status_summary(backend, pool),
+    }

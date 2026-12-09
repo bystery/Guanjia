@@ -12,8 +12,8 @@ from . import qoder_login, qoder_session
 from .account_login import BrowserLogin, profile_directory
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, not_sent_refusal
 from .backend_runtime import (Backend, BRIDGES_DIR, CatalogPolicy, DRIVERS_DIR, NODE,
-                              NO_WINDOW, ProfileSpec, attach_facts, discover_models,
-                              redact, run_driver)
+                              ProfileSpec, attach_facts, discover_models,
+                              hidden_console_kwargs, node_preload_args, redact, run_driver)
 
 from .install_paths import InstallPath, windows_product_path
 
@@ -43,11 +43,14 @@ def _native_profile(product: str, entry: dict) -> Path | None:
 
 
 def _login_identity(command: tuple[InstallPath, ...], directory: Path, product: str) -> dict | None:
-    proc = subprocess.run([*(part.require() for part in command), "status", "--output", "json"],
+    argv = [part.require() for part in command]
+    if command and command[0] == NODE:
+        argv[1:1] = node_preload_args()
+    proc = subprocess.run([*argv, "status", "--output", "json"],
                           cwd=directory, env=qoder_login.metadata_env(directory, product=product),
                           stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                           errors="replace", timeout=_IDENTITY_TIMEOUT_S, check=True,
-                          creationflags=NO_WINDOW)
+                          **hidden_console_kwargs())
     status = json.loads(proc.stdout)
     if not isinstance(status, dict) or type(status.get("logged_in")) is not bool:
         raise ValueError(f"Qoder status returned an invalid login result: {redact(proc.stdout)}")
@@ -131,9 +134,8 @@ def _browser_login(command: tuple[InstallPath, ...], product: str) -> BrowserLog
         if qoder_login.has_profile(directory) and (status := _login_identity(command, directory, product)):
             stable = qoder_login.identity_values(status)[0]
             username = status.get("username")
-            label = username if isinstance(username, str) and username.strip() else stable
-            return {"identityDigest": qoder_login.identity_digest(stable),
-                    "identityLabel": label[:2] + "…" + label[-2:] if len(label) > 4 else "已验证账号"}
+            name = username.strip() if isinstance(username, str) and username.strip() else stable
+            return {"identityDigest": qoder_login.identity_digest(stable), "identityName": name}
         return None
 
     return BrowserLogin(launch, partial(qoder_login.accept_url, product=product), confirm,
@@ -183,9 +185,9 @@ def _sdk_catalog(product: str, command: tuple[InstallPath, ...], directory: Path
         with tempfile.TemporaryDirectory(prefix="guanjia-qoder-catalog-", ignore_cleanup_errors=True) as cwd:
             request = {"product": product, "command": [part.require() for part in command],
                        "cwd": cwd, "profile": str(directory)}
-            proc = subprocess.run([NODE.require(), str(DRIVERS_DIR / "qoder_models.mjs")],
+            proc = subprocess.run([NODE.require(), *node_preload_args(), str(DRIVERS_DIR / "qoder_models.mjs")],
                                   input=json.dumps(request), capture_output=True, encoding="utf-8",
-                                  timeout=_CATALOG_TIMEOUT_S, check=True, creationflags=NO_WINDOW,
+                                  timeout=_CATALOG_TIMEOUT_S, check=True, **hidden_console_kwargs(),
                                   env=qoder_login.metadata_env(directory, product=product))
             result = json.loads(proc.stdout)
         return result["models"], {**result, "exit_code": proc.returncode,
@@ -231,9 +233,9 @@ def _quota(product: str, command: tuple[InstallPath, ...], entry: dict) -> dict:
 
 def _quota_driver(request: dict, *, timeout: int = 13) -> dict:
     try:
-        proc = subprocess.run([NODE.require(), str(DRIVERS_DIR / "qoder_quota.mjs")],
+        proc = subprocess.run([NODE.require(), *node_preload_args(), str(DRIVERS_DIR / "qoder_quota.mjs")],
                               input=json.dumps(request), capture_output=True, encoding="utf-8",
-                              timeout=timeout, check=True, creationflags=NO_WINDOW)
+                              timeout=timeout, check=True, **hidden_console_kwargs())
         result = json.loads(proc.stdout)
         return result if isinstance(result, dict) else {"status": "unknown", "reason": "response_format"}
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -260,7 +262,7 @@ def _backend(product: str, command: tuple[InstallPath, ...], model: str | None) 
                    browser_login=_browser_login(command, product),
                    profile_spec=ProfileSpec(
                        ("qoder",), ("user", "machine_id", "auth.v1.dat", "auth-v2.dat", "local state"),
-                       cleanup_folders=(("logs", "log"), (".cache", "cache")),
+                       cleanup_folders=(("logs", "log"), (".cache", "cache"), ("tmp", "tmp")),
                    ))
 
 

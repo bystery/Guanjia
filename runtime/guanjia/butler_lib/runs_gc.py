@@ -220,8 +220,9 @@ def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = Fa
 def _collect_garbage(runs_root, older_than_days: float, dry_run: bool, force_temp: bool) -> dict:
     runs_root = Path(runs_root)
     now = time.time()
-    out = {"examined": 0, "removed": 0, "removedSessions": 0, "kept": 0,
-           "examples": [], "dryRun": bool(dry_run), "errors": 0, "deferred": 0}
+    out = {"examined": 0, "removed": 0, "wouldRemove": 0,
+           "removedSessions": 0, "wouldRemoveSessions": 0,
+           "kept": 0, "examples": [], "dryRun": bool(dry_run), "errors": 0, "deferred": 0}
     cutoff = now - older_than_days * 86400
     orphan_cutoff = now - UNKNOWN_ORPHAN_MAX_AGE_SECONDS
     temp_cutoff = now - TEMP_WORKDIR_MAX_AGE_SECONDS
@@ -270,7 +271,7 @@ def _collect_garbage(runs_root, older_than_days: float, dry_run: bool, force_tem
         if verdict.get("evidence"):
             example["evidence"] = verdict["evidence"]
         if dry_run:
-            out["removed"] += 1
+            out["wouldRemove"] += 1
         else:
             with db.transaction() as conn:
                 if not _delete_run_record(conn, run_id, row):
@@ -313,7 +314,7 @@ def _remove_session_entry(runs_root: Path, session_key: str, out: dict, dry_run:
     if not ms_entry.exists() and not has_row:
         return
     if dry_run:
-        out["removedSessions"] += 1
+        out["wouldRemoveSessions"] += 1
         return
 
     try:
@@ -397,7 +398,7 @@ def _run_temp_targets(run_dir: Path):
 
 
 def _sweep_run_workdirs(children, cutoff: float, out: dict, dry_run: bool) -> None:
-    report = {"examined": 0, "removed": 0, "kept": 0, "errors": 0,
+    report = {"examined": 0, "removed": 0, "wouldRemove": 0, "kept": 0, "errors": 0,
               "deferred": 0, "examples": []}
     out["workdirs"] = report
     for run_dir in children:
@@ -437,7 +438,7 @@ def _sweep_run_workdirs(children, cutoff: float, out: dict, dry_run: bool) -> No
             rel = "%s/%s" % (target.parent.name, target.name) \
                 if target.parent != run_dir else target.name
             if dry_run:
-                report["removed"] += 1
+                report["wouldRemove"] += 1
                 _example_bucket(report, {"runId": run_dir.name, "path": rel,
                                          "reason": "dry-run"})
                 continue
@@ -524,7 +525,7 @@ def _filter_index_items(items: list, cutoff: float):
 
 
 def _sweep_workflow_indexes(cwds, cutoff: float, out: dict, dry_run: bool) -> None:
-    report = {"examined": 0, "removed": 0, "kept": 0, "errors": 0, "examples": []}
+    report = {"examined": 0, "removed": 0, "wouldRemove": 0, "kept": 0, "errors": 0, "examples": []}
     out["workflowIndexes"] = report
     projects = {os.path.normcase(str(Path(cwd).resolve())): Path(cwd)
                 for cwd in [*cwds, *workflow_index.projects()]}
@@ -542,7 +543,7 @@ def _sweep_workflow_indexes(cwds, cutoff: float, out: dict, dry_run: bool) -> No
         keep, dropped = result
         report["examined"] += 1
         report["kept"] += len(keep)
-        report["removed"] += len(dropped)
+        report["wouldRemove" if dry_run else "removed"] += len(dropped)
         for entry, reason in dropped[:_EXAMPLES_LIMIT]:
             _example_bucket(report, {"cwd": str(cwd), "reason": reason, "workflowId": entry.get("workflowId")})
 
@@ -590,7 +591,7 @@ def _expired_workflow(state_dir: Path, cutoff: float) -> bool:
 def _sweep_workflow_copies(cwds, cutoff: float, out: dict, dry_run: bool) -> None:
     from .workflow_runner import _single_flight, _WorkflowAlreadyRunning
 
-    report = {"examined": 0, "removed": 0, "kept": 0, "errors": 0, "examples": []}
+    report = {"examined": 0, "removed": 0, "wouldRemove": 0, "kept": 0, "errors": 0, "examples": []}
     out["workflowCopies"] = report
     projects = {os.path.normcase(str(Path(cwd).resolve())): Path(cwd) for cwd in cwds}
     for cwd in projects.values():
@@ -637,13 +638,13 @@ def _sweep_workflow_copy_dirs(copies_root: Path, report: dict, dry_run: bool) ->
                 _example_bucket(report, {**entry, "reason": "remove-failed", "detail": detail})
                 print(f"guanjia: runs gc workcopy remove failed {copy_dir}: {detail}", file=sys.stderr)
                 continue
-        report["removed"] += 1
+        report["wouldRemove" if dry_run else "removed"] += 1
         _example_bucket(report, {**entry, **({"reason": "dry-run"} if dry_run else {})})
 
 
 def _gc_events(norm_root: str, cutoff: float, out: dict, dry_run: bool) -> None:
     """清理已 ack 且超保留窗的 SQLite run_events 终态通知事件。"""
-    report = {"examined": 0, "removed": 0, "kept": 0, "errors": 0, "examples": []}
+    report = {"examined": 0, "removed": 0, "wouldRemove": 0, "kept": 0, "errors": 0, "examples": []}
     out["consumedNotifications"] = report
     consumed = []
     with db.connect() as conn:
@@ -665,9 +666,9 @@ def _gc_events(norm_root: str, cutoff: float, out: dict, dry_run: bool) -> None:
     if consumed and not dry_run:
         with db.transaction() as conn:
             conn.executemany("DELETE FROM run_events WHERE event_id=?", consumed)
-    report["removed"] = len(consumed)
+    report["wouldRemove" if dry_run else "removed"] = len(consumed)
     if consumed:
-        out["removedNotifications"] = len(consumed)
+        out["wouldRemoveNotifications" if dry_run else "removedNotifications"] = len(consumed)
 
 
 def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
@@ -696,7 +697,7 @@ def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
     if housekeeping_report is not None:
         result["housekeeping"] = housekeeping_report
     summary = {key: result.get(key) for key in
-               ("examined", "removed", "removedSessions", "kept", "errors", "deferred")}
+               ("examined", "removed", "wouldRemove", "removedSessions", "wouldRemoveSessions", "kept", "errors", "deferred")}
     finished = {
         "schema": GC_STATE_SCHEMA,
         "scopeVersion": GC_SCOPE_VERSION,

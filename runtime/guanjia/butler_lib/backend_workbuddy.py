@@ -12,7 +12,7 @@ from pathlib import Path
 from . import workbuddy_account, workbuddy_login, workbuddy_session
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, not_sent_refusal
 from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, NODE, NO_WINDOW, ProfileSpec,
-                              ModelDiscovery, attach_facts, redact)
+                              ModelDiscovery, attach_facts, node_preload_args, redact)
 from .install_paths import InstallPath, windows_product_path
 
 _WB_CLI_REL = "resources/app.asar.unpacked/cli/bin/codebuddy"
@@ -204,7 +204,7 @@ def _run(default_config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
     status = workbuddy_account.ensure(entry, region)
     if status["status"] != "ready":
         return attach_facts(_credential_refusal(status), requested_model=profile["model"])
-    command = [NODE.require(), cli.require()]
+    command = [NODE.require(), *node_preload_args(), cli.require()]
     env = dict(_credential_env(), CODEBUDDY_FORCE_LITE_WB_BUNDLE="1", CODEBUDDY_IS_SANDBOX="1",
                CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS="1")
     receipt = workbuddy_session.run(command, env, prompt, cwd, run_dir, profile, timeout_s)

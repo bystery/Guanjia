@@ -64,7 +64,7 @@ class PanelContractTests(unittest.TestCase):
         from runtime.mcp.mcp_tools_account import picker_actions
 
         ctx = mcp_server._context
-        picker = LocalPicker(None, picker_actions(ctx, ctx.connection_scope), port=0)
+        picker = LocalPicker(None, picker_actions(ctx), port=0)
         self.addCleanup(picker.close)
         return picker
 
@@ -128,9 +128,9 @@ class PanelContractTests(unittest.TestCase):
         from runtime.mcp import mcp_tools_account
 
         picker = self._start_picker()
-        saved = dict(mcp_server._context.local_pickers)
-        self.addCleanup(lambda: (mcp_server._context.local_pickers.clear(), mcp_server._context.local_pickers.update(saved)))
-        mcp_server._context.local_pickers["panel-contract"] = picker
+        saved_picker = mcp_server._context.local_picker
+        self.addCleanup(setattr, mcp_server._context, "local_picker", saved_picker)
+        mcp_server._context.local_picker = picker
 
         def action(name: str, values: dict) -> dict:
             return mcp_tools_account._tool_picker_action(mcp_server._context,
@@ -140,7 +140,8 @@ class PanelContractTests(unittest.TestCase):
         backend = {"backend": BACKEND}
         init = self._post(picker, "init", backend)
         self.assertEqual([row["id"] for row in init["executors"]], [BACKEND])
-        self.assertEqual(action("init", backend)["sessionScope"], init["sessionScope"])
+        self.assertNotIn("sessionScope", init)
+        self.assertNotIn("sessionScope", action("init", backend))
 
         saved = self._post(picker, "account", {**backend, "account": "a1", "nickname": "changed"})
         self.assertIs(saved["saved"], True)
@@ -149,6 +150,26 @@ class PanelContractTests(unittest.TestCase):
         self.assertEqual(rows["a1"]["nickname"], "changed")
         self.assertEqual(self._post(picker, "settings", backend)["globalSettings"]["access"], "accept-edits")
 
+        qtest = self._post(picker, "quota-test", {**backend, "account": "a1"})
+        self.assertEqual(qtest["account"], "a1")
+        self.assertIn("quota", qtest)
+        qall = self._post(picker, "quota-refresh-all", backend)
+        self.assertEqual(qall["backend"], BACKEND)
+        self.assertEqual(qall["refreshed"], 3)
+
+        # Re-login with matching identityDigest updates existing account in place rather than failing as duplicate.
+        accounts.save_account(BACKEND, [], "a1", {"identityDigest": "digest-a1", "uid": "uid-a1", "enabled": False})
+        acct_id, reconnected = accounts.upsert_login_account(
+            BACKEND, [], "newprof1" * 4,
+            {"nativeProfile": "newprof1" * 4, "identityDigest": "digest-a1", "uid": "uid-a1", "nickname": "fresh"},
+        )
+        self.assertEqual(acct_id, "a1")
+        self.assertTrue(reconnected)
+        refreshed_a1 = next(row for row in accounts.load_pool(BACKEND, [], include_disabled=True) if row["account"] == "a1")
+        self.assertTrue(refreshed_a1["enabled"])
+        self.assertEqual(refreshed_a1["nativeProfile"], "newprof1" * 4)
+        self.assertEqual(refreshed_a1["nickname"], "changed")
+
         scope = action("session-access", {"allowed": [BACKEND]})
         self.assertEqual(scope["sessionAllowed"], [BACKEND])
         self.assertEqual(self._post(picker, "init", backend)["sessionAllowed"], [BACKEND])
@@ -156,15 +177,19 @@ class PanelContractTests(unittest.TestCase):
         self.assertEqual(action("login", {"operation": "active"}), {"job": None})
 
     def test_modular_panel_assets_and_js_syntax(self) -> None:
-        rendered = panel_assets.render_panel_html(version="1.1.0-test", key="test-key")
+        rendered = panel_assets.render_panel_html(version="1.2.0-test", key="test-key")
         self.assertIn("test-key", rendered)
-        self.assertIn("1.1.0-test", rendered)
+        self.assertIn("1.2.0-test", rendered)
         self.assertNotIn("/* __GUANJIA_PANEL_CSS__ */", rendered)
         self.assertNotIn("/* __GUANJIA_PANEL_JS__ */", rendered)
+        self.assertNotIn("需要限制时，为当前执行者选择「允许编辑」", rendered)
+        self.assertIn('id="refresh-models"', rendered)
+        self.assertIn("closeAccountMenus", rendered)
+        self.assertIn("model-add-empty", rendered)
 
-        js_file = ROOT / "runtime" / "mcp" / "panel" / "panel.js"
-        proc = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True, timeout=30)
-        self.assertEqual(proc.returncode, 0, f"node --check 失败:\n{proc.stdout}\n{proc.stderr}")
+        for js_file in panel_assets.panel_js_paths(ROOT / "runtime" / "mcp" / "panel" / "index.html"):
+            proc = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, f"{js_file.name} node --check 失败:\n{proc.stdout}\n{proc.stderr}")
 
 
 if __name__ == "__main__":

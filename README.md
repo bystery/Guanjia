@@ -1,34 +1,19 @@
 # Guanjia（管家）
 
-面向 Windows 的本地多执行者 MCP 任务调度插件（[安全说明](SECURITY.md)）。
+面向 Windows 的多执行者本地 MCP 调度插件（[安全说明](SECURITY.md)）。
 
-将编码、排查与调研任务从主对话异步派发至本机已登录的 CLI 或网页 AI 执行者；主对话仅保留 `runId` 与最终交付结果，隔离冗长过程上下文。
-
-## 核心特性
-
-- **上下文隔离与异步唤醒**：派发任务后立即返回 `runId` 与后台监控命令，执行过程留存本地，终态回复与产物验收结果按完成顺序回传主对话。
-- **双层队列与自动容错**：跨执行者按模型优先级与账号可用状态调度并发，遇限流或不可用时自动退避并切换可用执行者。
-- **工作区隔离与自动合回**：CLI 写任务默认在独立临时副本中执行，通过独立验收且无冲突后自动合回原工作区并清理副本；只读与网页任务直接读取原目录。
-- **DAG 工作流与断点续跑**：支持通过 `tasks` / `deps` 或 `stages` 编排依赖工作流，支持 `continueFrom` 续聊、`guanjia_stop` 终止及工作流恢复。
-- **本地控制面板**：统一提供安装探测、账号隔离登录、模型优先级编排、权限模式切换（`full` / `accept-edits`）与并发配置。
+把编码、排查与调研任务从主对话异步派发给本机已登录的 CLI 或网页 AI 执行者，主对话只收 `runId` 与验收结果。
 
 ## 支持的执行者
 
-兼容 Qoder CN、ZCode、Codex、Cursor、Antigravity 等支持标准 stdio MCP 协议的宿主客户端：
+- **CLI**：WorkBuddy（国内版 / AI）、QoderWork CN、Qoder CN、Qoder、Codex、Antigravity、ZCode、妙手（CatPaw）
+- **网页**：DeepSeek、Gemini（需 Chrome 或 Edge）
 
-- **本地 CLI 执行者**：WorkBuddy（国内版 / AI）、QoderWork CN、Qoder CN、Qoder（国际版）、Codex、Antigravity、ZCode、妙手（CatPaw）
-- **网页 AI 执行者**：DeepSeek、Gemini（通过独立 Chrome / Edge 浏览器档案连接）
+## 安装与配置
 
-## 环境要求
+环境：Windows 10/11、Python 3.12+、Node.js 18+。
 
-- Windows 10 / 11、Python 3.12+、Node.js 18+
-- CLI 执行者需安装对应官方客户端；网页 AI 执行者需安装 Chrome 或 Edge
-
-## 安装与快速开始
-
-### 1. 配置 MCP 服务
-
-克隆或下载仓库后，可运行 `python -X utf8 bin/launch_mcp.py --probe` 检查环境，再将以下 stdio 配置加入宿主 MCP 设置：
+在宿主 MCP 配置中加入：
 
 ```json
 {
@@ -41,42 +26,91 @@
 }
 ```
 
-也可在仓库根目录执行 `python -m pip install .`，之后直接使用 `guanjia-mcp` 启动 MCP 服务、`guanjia-panel` 启动面板。
+也可在仓库根目录运行 `python -m pip install .`，随后使用 `guanjia-mcp` 启动服务、`guanjia-panel` 打开面板。
 
-### 2. 登录与配置执行者
+## 打开配置面板
 
-打开本地控制面板 `http://127.0.0.1:18765/`（随 MCP 自动监听，也可通过 `--panel` 单独启动），完成各执行者账号登录，并按需调整模型优先级或切换权限模式为「允许编辑」（`accept-edits`）。
+随时可以通过以下任一方式打开控制面板（管理账号、测试额度、排序模型、调并发、启停执行者）：
 
-### 3. 派发任务
+1. 在对话里让助手调用 `guanjia_panel`（自动拉起并在默认浏览器打开）。
+2. 直接访问 `http://127.0.0.1:18765/`（MCP 运行期间常驻；`guanjia_status` 返回中始终附带 `panelUrl`）。
+3. 命令行单独启动：`python -X utf8 bin/launch_mcp.py --panel`。
 
-在宿主对话中直接下达编码、排查或调研任务，主代理通过以下 7 个公开 MCP 工具完成派发、监控与结果回收：
+## MCP 工具（8 个）
 
 | 工具 | 用途 |
 | --- | --- |
-| `guanjia_status` | 查询统一队列水位、可用槽位与执行者就绪状态（支持 `brief` / `summary` / `full`）。 |
-| `guanjia_dispatch` | 派发单任务并立即返回 `runId`；留空 `backend` 由队列自动调度，也可显式指定执行者或 `continueFrom` 续聊。 |
-| `guanjia_workflow` | 通过 `plan.tasks`（含 `deps`）或 `stages` 编排多任务 DAG 工作流。 |
-| `guanjia_result` | 按 `runId` 查询终态结果、原生回复、产物清单与验收结论；发生合回冲突时返回 `conflictDiffFile`。 |
-| `guanjia_wait` | 限时查询等待同一 `runId`（支持 0–25 秒），覆盖在途单任务与未启动的 DAG 子任务。 |
-| `guanjia_workflow_resume` | 从既有工作流 `stateDir` 恢复并续跑未完成的 DAG 任务。 |
-| `guanjia_stop` | 向在途托管任务或未启动的 DAG 子任务发送停止请求，终态以执行者回执为准。 |
+| `guanjia_panel` | 在默认浏览器打开本机配置面板，并返回 `panelUrl`。 |
+| `guanjia_status` | 查看队列余量、真正可派工执行者与 `panelUrl`；`detail` 支持 `brief` / `full` / `diag`。 |
+| `guanjia_dispatch` | 派发单任务（CLI 写任务在临时副本执行，验收通过且无冲突后合回 `cwd`）；支持 `continueFrom` 续聊。 |
+| `guanjia_workflow` | 编排带依赖的多任务 DAG（`plan.tasks` 或 `stages`）。 |
+| `guanjia_result` | 按 `runId` 查询终态回复、产物与验收结果；不存在返回 `E_RUN_NOT_FOUND`。 |
+| `guanjia_wait` | 限时查询等待（`waitSeconds` 0–300 秒）；到期只返回 `terminal=false`，不中止后台任务。 |
+| `guanjia_workflow_resume` | 从工作流目录恢复未完成的 DAG。 |
+| `guanjia_stop` | 请求停止在途任务或未启动的 DAG 子任务。 |
 
-## 常用配置与排查
+## 常用配置与迁移
 
-- **常用环境变量**：`GUANJIA_DATA_DIR`（默认 `~/.guanjia`）、`GUANJIA_RUNS_ROOT`（运行目录，支持自动回收）、`GUANJIA_PICKER_PORT`（默认 `18765`；启动加 `--no-panel` 可禁用监听）、`GUANJIA_NODE`、`GUANJIA_ALLOWED_ROOTS`（优先读取数据目录下的 `mcp-allowed-roots.json`）。
+- **环境变量**：
+  - `GUANJIA_DATA_DIR`：数据目录，默认 `~/.guanjia`
+  - `GUANJIA_RUNS_ROOT`：运行记录目录，默认 `<GUANJIA_DATA_DIR>/runs`
+  - `GUANJIA_PICKER_PORT`：面板端口，默认 `18765`（启动加 `--no-panel` 可禁用监听）
+  - `GUANJIA_ALLOWED_ROOTS`：允许的工作区根目录（优先读 `<GUANJIA_DATA_DIR>/mcp-allowed-roots.json`）
+  - `GUANJIA_NODE`：指定 `node.exe` 路径
+- **从旧版 `~/.qoder-cn/guanjia` 迁移到 `~/.guanjia`**：
+  ```bash
+  python -X utf8 bin/launch_mcp.py --migrate-data ~/.qoder-cn/guanjia          # 先预览清单
+  python -X utf8 bin/launch_mcp.py --migrate-data ~/.qoder-cn/guanjia --apply --cleanup
+  ```
 - **常见排查**：
-  - **模型或执行者不可用**：确认官方客户端已安装、账号已登录，并在面板刷新模型目录。
-  - **工作目录被拒绝**：检查 `mcp-allowed-roots.json` 或 `GUANJIA_ALLOWED_ROOTS` 是否包含目标项目根目录。
-  - **任务失败或未通过验收**：优先通过 `guanjia_result` 查看 `error`、`userAction` 与 `acceptance.errors`，必要时核对运行目录下的日志。
+  - **执行者不可用**：调用 `guanjia_panel` 检查安装路径、登录状态或网页调试浏览器。
+  - **工作目录被拒**：把项目根目录加入 `<GUANJIA_DATA_DIR>/mcp-allowed-roots.json`。
+  - **任务验收失败**：用 `guanjia_result` 看 `error`、`acceptance.errors` 与 `runnerLog`。
 
-## 本地开发与测试
+## 外部账号导入与同步（AI 提示词模板）
 
-```bash
-python -m pip install -e ".[dev]"   # 可选进程检查额外依赖：.[process-inspection]
-pytest
+`guanjia` 本体只保存并隔离管理 `~/.guanjia/native-accounts/<backend>/<profile>/` 下的标准账号档案，不硬编码也不外链任何第三方客户端或私人脚本目录。
+
+如果你本机已有外部号池、签到脚本或管理工具，想批量导入或定期把更新后的凭据同步覆盖进 `guanjia`，可直接把下面这段通用 Prompt 发给你的 AI 助手（把中括号部分替换成你本机的来源位置即可）：
+
+```markdown
+请作为本地账号同步助手，把【外部号源】里的可用账号安全地同步到 `guanjia`（`~/.guanjia`）中。
+本次外部号源位置 / 说明：
+- [在这里填写你的外部目录/工具路径，例如：外部凭据目录、某账号管理软件数据目录、本地 auth.json 等]
+- 需要同步的执行者范围：[例如：workbuddy / antigravity / zcode / codex / 全部]
+
+请严格遵守以下通用规则（禁止修改 `guanjia` 插件源码，禁止把 `authSource` 指向外部路径）：
+
+1. **只读探测外部来源，严禁破坏原软件数据**
+   - 先只读解析上述路径下的账号信息与凭据；如存在本地加密库/密钥文件，仅在读取解密时使用，禁止改动或回写破坏原软件文件。
+   - 若涉及外部会轮转作废 Refresh Token 的服务（如 WorkBuddy、Codex），切勿随意触发不必要的刷新请求。
+
+2. **双向比对新鲜度，只进不退（只用更新的覆盖旧的）**
+   - 读取 `~/.guanjia/guanjia.db`（`account_pools` 表）与 `~/.guanjia/native-accounts/<backend>/<profile>/`。
+   - 按统一身份（`uid` / 邮箱 / `identityDigest`）将外部账号与管家内已有账号配对。
+   - 比较双方凭据新鲜度（如 JWT `iat` 签发时间、`exp`、`expiry`、`last_refresh` 或更新时间）：
+     - 若管家内已是同一份或更新版本：跳过，绝不用旧凭据覆盖新凭据；
+     - 若外部更新（或管家里暂无此号）：将外部凭据复制并转换为管家对应执行者的标准隔离格式，落盘到 `~/.guanjia/native-accounts/<backend>/<profile>/` 私有目录。
+
+3. **各脚手架的标准隔离落盘契约**
+   - **`workbuddy` / `workbuddy_ai`**：在隔离目录写入 `auth.json`（`{"auth": {"accessToken", "refreshToken", "domain"}, "account": {"uid"}}`）和 `product.json`（以本机已安装 WorkBuddy `product.json` 为模板，设置 `authentication.type="custom-token"` 与 `authentication.attributes.token=accessToken`）；`guanjia.db` 记录 `uid`、`identityDigest=sha256(json.dumps([iss, sub]))`、`configSrc`、`authSource`（指向隔离目录内的 `auth.json`）。如该账号由外部独占刷新，可设 `"externalRefreshOnly": true`。
+   - **`antigravity`**：在隔离目录写入 `.gemini/antigravity-cli/antigravity-oauth-token`（`{"auth_method": "consumer", "id_token_email": email, "token": {"access_token", "refresh_token", "token_type": "Bearer", "expiry": "<UTC_ISO_Z>"}}`）；`identityDigest=sha256(email.strip().casefold())`。
+   - **`codex`**：在隔离目录写入标准 `auth.json`（含 `tokens: {id_token, access_token, refresh_token, account_id}`）；`identityDigest=sha256(email.strip().casefold())`。
+   - **`zcode`**：在隔离目录 `.zcode/v2/` 下生成独立随机 `.credential-secret` 并以该 secret 重新 `enc:v1:` 加密写入 `credentials.json`（含 `zcodejwttoken`、`oauth:active_provider` 及对应 `oauth:<family>:*` 字段），同时确保 `provider_config.json`、`config.json` 与独立 `telemetry-state.json` 完整。
+   - **`miaoshou`**：在隔离目录写入 `auth.json`（`{"auth": {"accessToken"}, "account": {"uid", "userName"}}`）；`identityDigest=sha256("miaoshou-token:" + accessToken)`。
+
+4. **保留原有配置与安全收尾**
+   - 覆盖已有账号时，保留原有 `account` 主键、人工备注 `note`、自定义 `nickname`、排序 `position` 与 `enabled` 启停状态；同时清理对应的 `account-auth-status` 负缓存。
+   - 不要擅自删除仅存在于管家、外部没有的账号（除非我明确指定）。
+   - 执行完毕后核验各执行者账号状态与可用性，回复中严禁打印任何明文 token 或密钥内容。
 ```
 
-核心目录：`bin/`（宿主钩子与 MCP 启动入口）、`hooks/`、`skills/`、`runtime/guanjia/`（调度库与驱动）、`runtime/mcp/`（MCP 服务与面板）、`tests/`。
+## 开发与测试
+
+```bash
+python -m pip install -e ".[dev]"
+pytest
+```
 
 ## License
 

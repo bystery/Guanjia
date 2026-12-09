@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "guanjia"
-version = "1.1.0"
+version = "1.2.0"
 description = "Local multi-executor dispatch queue and MCP orchestration plugin."
 readme = "README.md"
 license = { text = "MIT" }

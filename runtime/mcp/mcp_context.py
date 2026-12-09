@@ -59,8 +59,8 @@ class McpContext:
     runner_command: tuple[str, ...] = (sys.executable, "-m", "butler_lib.dispatch_worker")
     workflow_runner_command: tuple[str, ...] = (sys.executable, "-m", "butler_lib.workflow_runner")
     connection_scope: str = field(default_factory=lambda: "connection:" + uuid.uuid4().hex)
-    local_pickers: dict = field(default_factory=dict)
-    local_pickers_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    local_picker: object | None = None
+    local_picker_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     picker_start_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     login_jobs: LoginBroker = field(init=False)
 
@@ -71,14 +71,14 @@ class McpContext:
         process, _ = self.spawn_runner_detached(cmd, runtime_config.data_dir() / "login-broker.log")
         return process
 
-    def session_scope(self, args: dict, *, picker=False) -> str | None:
+    def session_scope(self, args: dict) -> str | None:
         owner = args.get("ownerSessionId")
         if owner is not None:
             if not isinstance(owner, str) or not owner.strip() or len(owner) > 200:
                 raise _ToolError("E_BAD_MANAGED_OWNER", "ownerSessionId 必须是 1–200 字符的非空字符串")
             return "owner:" + owner
-        with self.local_pickers_lock:
-            if picker or self.connection_scope in self.local_pickers:
+        with self.local_picker_lock:
+            if self.local_picker is not None:
                 return self.connection_scope
         return None
 

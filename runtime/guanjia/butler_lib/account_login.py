@@ -24,7 +24,7 @@ from .runtime_config import data_dir
 from .storage import file_lock, write_json
 
 _PROFILE_FIELDS = frozenset({
-    "nativeProfile", "loginConfirmed", "identityDigest", "identityLabel", "nickname",
+    "nativeProfile", "loginConfirmed", "identityDigest", "identityName", "nickname",
     "uid", "configSrc", "authSource", "nativeProvider", "nativeModel", "nativeAuthFamily",
 })
 _LOGIN_ERRORS = {
@@ -156,7 +156,7 @@ def _abandon_profile(backend: str, directory: Path, process) -> None:
     _clean_profile(backend, directory.name, directory)
 
 
-def recoverable(scope, reference=None):
+def recoverable(reference=None):
     if reference is not None and not re.fullmatch(r"[a-f0-9]{32}", reference):
         return None
     paths = [_enrollment_path(reference)] if reference else list(
@@ -166,7 +166,7 @@ def recoverable(scope, reference=None):
             continue
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
-            if record["scope"] == scope and record["entry"]["nativeProfile"] == path.stem:
+            if record["entry"]["nativeProfile"] == path.stem:
                 if profile_directory(record["backend"], path.stem).is_dir():
                     return path.stem, record
         except (OSError, ValueError, TypeError, KeyError):
@@ -180,8 +180,8 @@ class LoginJobs:
         self._lock = threading.Lock()
         self._defaults_for = defaults_for
 
-    def _restore(self, scope, reference=None):
-        if not self._defaults_for or not (saved := recoverable(scope, reference)):
+    def _restore(self, reference=None):
+        if not self._defaults_for or not (saved := recoverable(reference)):
             return None
         reference, record = saved
         if existing := self._jobs.get(reference):
@@ -191,7 +191,7 @@ class LoginJobs:
             defaults = self._defaults_for(backend)
         except (KeyError, ValueError):
             return None
-        job = {"scope": scope, "backend": backend, "state": "save_failed",
+        job = {"backend": backend, "state": "save_failed",
                "phase": "saving", "errorCode": "pool_save_failed",
                "error": "授权已核验，等待保存", "retainUntil": time.monotonic() + 600,
                "verified": (defaults, entry)}
@@ -208,29 +208,26 @@ class LoginJobs:
         self._jobs[reference] = job
         return reference, job
 
-    def start(self, backend, login, defaults, nickname, *, scope=None, provider=None):
+    def start(self, backend, login, defaults, nickname, *, provider=None):
         with self._lock:
             self._jobs = {key: value for key, value in self._jobs.items()
                           if value["state"] == "pending" or value["retainUntil"] > time.monotonic()}
             for reference, job in self._jobs.items():
                 if job["state"] != "pending":
                     continue
-                if job["scope"] == scope:
-                    if job["backend"] == backend and job.get("provider") == provider:
-                        return self._public(reference, job)
-                    raise ValueError("本面板已有登录请求，请先完成或取消")
-                if job["backend"] == backend:
-                    raise ValueError("此脚手架正在另一个面板登录")
-            if restored := self._restore(scope):
+                if job["backend"] == backend and job.get("provider") == provider:
+                    return self._public(reference, job)
+                raise ValueError("当前已有进行中的登录请求，请先完成或取消")
+            if restored := self._restore():
                 reference, job = restored
                 if not job.get("acknowledged"):
                     if job["backend"] == backend and job.get("provider") in (None, provider):
                         return self._public(reference, job)
-                    raise ValueError("请先完成或取消此面板的上一次授权")
+                    raise ValueError("请先完成或取消上一次授权")
             reference = uuid.uuid4().hex
             directory = profile_directory(backend, reference)
             directory.mkdir(parents=True, exist_ok=False)
-            job = {"backend": backend, "scope": scope, "directory": directory,
+            job = {"backend": backend, "directory": directory,
                    **({"provider": provider} if provider else {})}
             try:
                 command, env = login.launch(directory)
@@ -251,12 +248,12 @@ class LoginJobs:
             self._jobs[reference] = job
         threading.Thread(target=self._watch, args=(reference, job, login, defaults, nickname, directory),
                          daemon=True).start()
-        return self.status(reference, scope=scope)
+        return self.status(reference)
 
     @staticmethod
     def _public(reference, job):
         value = {"id": reference, **{key: job[key] for key in (
-            "backend", "provider", "state", "phase", "loginUrl", "expiresAt", "account", "error", "errorCode") if key in job}}
+            "backend", "provider", "state", "phase", "loginUrl", "expiresAt", "account", "reconnected", "error", "errorCode") if key in job}}
         return value
 
     def _watch(self, reference, job, login, defaults, nickname, directory):
@@ -287,9 +284,8 @@ class LoginJobs:
                     return
                 job["phase"] = "saving"
                 entry = {key: value for key, value in entry.items() if key in _PROFILE_FIELDS}
-                entry.update(nativeProfile=reference, loginConfirmed=True,
-                             nickname=nickname or entry.get("identityLabel") or f"网页登录 · {reference[:8]}")
-                job["verified"] = (defaults, entry)
+                entry.update(nativeProfile=reference, loginConfirmed=True, nickname=nickname)
+                job["verified"] = (defaults, entry, bool(nickname and nickname.strip()), nickname or "")
                 job["_saving"] = True
             self._save(reference, job)
         except LoginFailure as exc:
@@ -306,19 +302,29 @@ class LoginJobs:
 
     @staticmethod
     def _already_saved(backend, defaults, reference):
-        return any(row["account"] == reference and row.get("nativeProfile") == reference
+        return any(row.get("nativeProfile") == reference
                    for row in accounts.load_pool(backend, defaults, include_disabled=True))
 
     def _save(self, reference, job):
         with self._lock:
-            defaults, entry = job["verified"]
+            verified = job["verified"]
+            if len(verified) == 4:
+                defaults, entry, has_custom_nick, custom_nick = verified
+            else:
+                defaults, entry = verified
+                has_custom_nick, custom_nick = False, ""
             backend = job["backend"]
-            record = {key: job[key] for key in ("scope", "backend", "provider") if key in job}
+            record = {key: job[key] for key in ("backend", "provider") if key in job}
+        reconnected = False
+        saved_account = reference
         try:
             with file_lock(_enrollment_path(reference).with_suffix(".lock")):
                 write_json(_enrollment_path(reference), {**record, "entry": entry})
                 if not self._already_saved(backend, defaults, reference):
-                    accounts.save_account(backend, defaults, reference, entry, add=True)
+                    saved_account, reconnected = accounts.upsert_login_account(
+                        backend, defaults, reference, entry,
+                        custom_nickname=custom_nick if has_custom_nick else "",
+                    )
         except accounts.AccountAlreadyConnected:
             state = "duplicate"
             try:
@@ -335,7 +341,7 @@ class LoginJobs:
             job["retainUntil"] = time.monotonic() + 600
             job["state"] = state
             if state == "connected":
-                job.update(phase="complete", account=reference)
+                job.update(phase="complete", account=saved_account, reconnected=reconnected)
                 job.pop("error", None)
                 job.pop("errorCode", None)
             if state != "save_failed":
@@ -344,11 +350,11 @@ class LoginJobs:
             failure = LoginFailure("pool_save_failed")
             job.update(state="save_failed", phase="saving", error=str(failure), errorCode=failure.code)
 
-    def retry_save(self, reference, *, scope=None):
+    def retry_save(self, reference):
         with self._lock:
-            restored = self._restore(scope, reference)
+            restored = self._restore(reference)
             job = self._jobs.get(reference) or (restored[1] if restored else None)
-            if not job or job["scope"] != scope:
+            if not job:
                 raise LoginNotFound("找不到此登录请求")
             if job["state"] not in ("save_failed", "connected"):
                 raise ValueError("找不到待保存的账号")
@@ -381,23 +387,22 @@ class LoginJobs:
         else:
             _abandon_profile(job["backend"], directory, process)
 
-    def active(self, scope):
+    def active(self):
         with self._lock:
             for reference, job in reversed(self._jobs.items()):
-                if job["scope"] == scope and (job["state"] == "pending"
-                        or (not job.get("acknowledged") and job["retainUntil"] > time.monotonic())):
+                if job["state"] == "pending" or (not job.get("acknowledged") and job["retainUntil"] > time.monotonic()):
                     return self._public(reference, job)
-            if restored := self._restore(scope):
+            if restored := self._restore():
                 reference, job = restored
                 if not job.get("acknowledged"):
                     return self._public(reference, job)
         return None
 
-    def acknowledge(self, reference, *, scope=None):
+    def acknowledge(self, reference):
         with self._lock:
-            restored = self._restore(scope, reference)
+            restored = self._restore(reference)
             job = self._jobs.get(reference) or (restored[1] if restored else None)
-            if not job or job["scope"] != scope or job["state"] == "pending":
+            if not job or job["state"] == "pending":
                 raise ValueError("找不到已结束的登录请求")
             if job["state"] != "save_failed":
                 _enrollment_path(reference).unlink(missing_ok=True)
@@ -409,11 +414,11 @@ class LoginJobs:
             return all(job["state"] != "pending" and job["retainUntil"] < time.monotonic()
                        for job in self._jobs.values())
 
-    def status(self, reference, *, cancel=False, scope=None):
+    def status(self, reference, *, cancel=False):
         with self._lock:
-            restored = self._restore(scope, reference)
+            restored = self._restore(reference)
             job = self._jobs.get(reference) or (restored[1] if restored else None)
-        if job is None or job["scope"] != scope:
+        if job is None:
             raise LoginNotFound("找不到此登录请求")
         if cancel:
             self._abort(job, "cancelled")

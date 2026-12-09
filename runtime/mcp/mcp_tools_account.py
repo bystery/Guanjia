@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -37,6 +38,8 @@ PICKER_ACTION_NAMES = (
     "probe",
     "session-access",
     "account",
+    "quota-test",
+    "quota-refresh-all",
     "login",
     "settings",
     "manual-path",
@@ -143,10 +146,10 @@ def _edit_account(args: dict) -> dict:
     return {"saved": True}
 
 
-def _account_login(ctx: McpContext, scope: str, args: dict) -> dict:
+def _account_login(ctx: McpContext, args: dict) -> dict:
     action = args.get("operation")
     if action == "active":
-        return ctx.login_jobs.request(scope, {"operation": action})
+        return ctx.login_jobs.request({"operation": action})
     if action == "start":
         backend = backend_name(args.get("backend"))
         adapter = get_backend(backend) if backend else None
@@ -157,7 +160,6 @@ def _account_login(ctx: McpContext, scope: str, args: dict) -> dict:
         if not login or not adapter.availability()["available"]:
             raise ValueError("当前脚手架没有可用的网页登录入口")
         return ctx.login_jobs.request(
-            scope,
             {
                 "operation": action,
                 "backend": backend,
@@ -167,7 +169,7 @@ def _account_login(ctx: McpContext, scope: str, args: dict) -> dict:
         )
     reference = args.get("id")
     if action == "copy-link" and isinstance(reference, str):
-        job = ctx.login_jobs.request(scope, {"operation": "status", "id": reference})
+        job = ctx.login_jobs.request({"operation": "status", "id": reference})
         link = job.get("loginUrl")
         if job.get("state") != "pending" or not isinstance(link, str) or not link.startswith("https://"):
             raise ValueError("授权链接已失效，请重新发起登录")
@@ -176,7 +178,7 @@ def _account_login(ctx: McpContext, scope: str, args: dict) -> dict:
         except (OSError, UnicodeEncodeError):
             return {"copied": False}
     if action in ("status", "cancel", "ack", "retry-save") and isinstance(reference, str):
-        return ctx.login_jobs.request(scope, {"operation": action, "id": reference})
+        return ctx.login_jobs.request({"operation": action, "id": reference})
     raise ValueError("无效的登录请求")
 
 
@@ -202,7 +204,7 @@ def _executor_row(key: str) -> dict:
     }
 
 
-def _picker_state(scope: str | None = None, backend: str | None = None) -> dict:
+def _picker_state(backend: str | None = None) -> dict:
     keys = backend_scope()
     targets = keys if backend is None else backend_scope(backend)
     queue_snapshot = dispatch_queue.snapshot()
@@ -211,17 +213,15 @@ def _picker_state(scope: str | None = None, backend: str | None = None) -> dict:
         executor_futures = [pool.submit(_executor_row, key) for key in targets]
         readiness = [f.result() for f in readiness_futures]
         executors = [f.result() for f in executor_futures]
-    state = {
+    return {
         "readiness": readiness,
         "backends": keys,
         **runtime_config.host_identity(),
         "executors": executors,
-        "sessionScope": scope,
         "sessionAllowed": session_access.read_allowed(),
         "textTools": {"list": "guanjia_models", "probe": "guanjia_probe"},
         "queue": queue_snapshot,
     }
-    return state
 
 
 def _picker_call(handler, args: dict) -> dict:
@@ -231,15 +231,16 @@ def _picker_call(handler, args: dict) -> dict:
         return {"error": exc.code, "detail": exc.detail, "isError": True, **(exc.extra or {})}
 
 
-def _picker_settings(scope: str | None, args: dict) -> dict:
-    try:
-        return _tool_executor_settings(args)
-    except _ToolError as exc:
-        return {"error": exc.code, "detail": exc.detail, "isError": True}
-
-
 def _tool_executor_settings(args: dict) -> dict:
     return executor_settings.configure(_catalog_backend(args), args)
+
+
+def _tool_quota_test(args: dict) -> dict:
+    return executor_settings.quota_test(_catalog_backend(args), require(args, "account"))
+
+
+def _tool_quota_refresh_all(args: dict) -> dict:
+    return executor_settings.quota_refresh_all(_catalog_backend(args))
 
 
 def _picker_start_browser(args: dict) -> dict:
@@ -310,39 +311,61 @@ def _reset_queue_account(values: dict) -> dict:
     return dispatch_queue.reset_account(backend, account)
 
 
-def picker_actions(ctx: McpContext, scope: str | None) -> dict:
+def picker_actions(ctx: McpContext) -> dict:
     return {
-        "init": lambda values: _picker_state(scope, values.get("backend")),
+        "init": lambda values: _picker_state(values.get("backend")),
         "models": lambda values: _picker_call(_tool_models, values),
-        "settings": lambda values: _picker_settings(scope, values),
+        "settings": lambda values: _picker_call(_tool_executor_settings, values),
         "probe": lambda values: _picker_call(_tool_probe, values),
         "manual-path": lambda values: setup_probe.manual_paths(values.get("overrides", {})),
         "browser-start": _picker_start_browser,
         "session-access": _save_session_access,
         "account": _edit_account,
-        "login": lambda values: _account_login(ctx, scope, values),
+        "quota-test": lambda values: _picker_call(_tool_quota_test, values),
+        "quota-refresh-all": lambda values: _picker_call(_tool_quota_refresh_all, values),
+        "login": lambda values: _account_login(ctx, values),
         "queue-snapshot": lambda _values: dispatch_queue.snapshot(),
         "queue-set-config": _set_queue_config,
         "queue-reset-account": _reset_queue_account,
     }
 
 
-def _tool_picker(ctx: McpContext, args: dict) -> dict:
-    scope = ctx.session_scope(args, picker=True)
+def ensure_panel(ctx: McpContext):
     with ctx.picker_start_lock:
-        with ctx.local_pickers_lock:
-            picker = ctx.local_pickers.get(scope)
-            if picker is None or picker.key is None:
-                picker = ctx.local_pickers.get(ctx.connection_scope)
+        with ctx.local_picker_lock:
+            picker = ctx.local_picker
         if picker is None or picker.key is None:
-            picker, reused = LocalPicker.attach_or_create(ctx.picker_page, picker_actions(ctx, scope))
+            picker, reused = LocalPicker.attach_or_create(ctx.picker_page, picker_actions(ctx))
             if reused:
                 sys.stderr.write(f"已有健康的管家面板在 {picker.url} 运行，复用\n")
             else:
-                with ctx.local_pickers_lock:
-                    ctx.local_pickers[scope] = picker
+                with ctx.local_picker_lock:
+                    ctx.local_picker = picker
+        return picker
+
+
+def _tool_panel(ctx: McpContext, args: dict) -> dict:
+    picker = ensure_panel(ctx)
+    open_browser = args.get("openBrowser", True)
+    if type(open_browser) is not bool:
+        raise _ToolError("E_BAD_PANEL_ARGS", "openBrowser 必须是布尔值")
+    if not open_browser or os.environ.get("GUANJIA_PANEL_NO_OPEN") == "1":
+        return {"panelUrl": picker.url, "opened": False}
+    try:
+        if os.name == "nt":
+            os.startfile(picker.url)
+            opened = True
+        else:
+            opened = bool(webbrowser.open(picker.url))
+    except OSError as exc:
+        return {"panelUrl": picker.url, "opened": False, "openError": str(exc)}
+    return {"panelUrl": picker.url, "opened": opened}
+
+
+def _tool_picker(ctx: McpContext, args: dict) -> dict:
+    picker = ensure_panel(ctx)
     return {
-        **_picker_state(scope),
+        **_picker_state(),
         "panelUrl": picker.url,
         **({"panelKey": picker.key} if picker.key else {}),
         "openHint": "在本机浏览器打开面板。",
@@ -358,12 +381,14 @@ def _tool_picker_action(ctx: McpContext, args: dict) -> dict:
             backend_scope(values["backend"])
         except ValueError as exc:
             raise _ToolError("E_BAD_BACKEND", "未知执行者") from exc
-    with ctx.local_pickers_lock:
-        action = next((picker.actions[name] for picker in ctx.local_pickers.values() if picker.key == key), None)
-    if action is None:
-        raise _ToolError("E_PICKER_SCOPE", "请从当前会话重新打开设置")
+    with ctx.local_picker_lock:
+        picker = ctx.local_picker
+    if picker is not None and picker.key is None:
+        return {"panelUrl": picker.url, "reused": True, "openHint": "已有运行中的管家面板，请直接访问 panelUrl。"}
+    if picker is None or picker.key != key:
+        raise _ToolError("E_PICKER_SCOPE", "面板链接已失效，请重新打开设置")
     try:
-        return action(values)
+        return picker.actions[name](values)
     except ValueError as exc:
         raise _ToolError("E_PANEL_INPUT_INVALID", str(exc)) from exc
 

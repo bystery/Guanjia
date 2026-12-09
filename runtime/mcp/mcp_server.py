@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""MCP stdio server: exposes the 7 host tools plus panel UI resources."""
+"""MCP stdio server: exposes the 8 host tools plus panel UI resources."""
 from __future__ import annotations
 
 import argparse
@@ -27,13 +27,14 @@ from .mcp_tools_account import (
     PICKER_ACTION_NAMES as _PICKER_ACTION_NAMES,
     _tool_executor_settings,
     _tool_models,
+    _tool_panel,
     _tool_picker,
     _tool_picker_action,
     _tool_probe,
     picker_actions,
 )
 from .mcp_tools_dispatch import _tool_dispatch, _tool_stop
-from .mcp_tools_query import STATUS_MINIMAL_FIELDS as _STATUS_MINIMAL_FIELDS, _tool_result, _tool_status, _tool_wait
+from .mcp_tools_query import _tool_result, _tool_status, _tool_wait
 from .mcp_tools_workflow import _tool_workflow, _tool_workflow_resume
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -132,24 +133,37 @@ def _schema(properties: dict, required: list) -> dict:
 _OWNER_DESC = "取宿主会话"
 _TASK_OWNER_DESC = "按 runId 访问"
 
-# Public host tools (7)
+# Public host tools (8)
 TOOLS = [
     {
         "name": "guanjia_status",
-        "description": "查队列水位；full 诊断。",
+        "description": "查看当前可用执行者、空闲槽位与面板地址（panelUrl）。detail='full' 返回各执行者就绪详情与近期派工；detail='diag' 返回全量账号与诊断字段。",
         "inputSchema": _schema(
-            {"ownerSessionId": {"type": "string", "description": _OWNER_DESC}, "detail": {"type": "string", "enum": ["brief", "summary", "full"]}},
+            {
+                "cwd": {"type": "string", "description": "工作目录（可选；传入时附带近期派工与工作流索引）"},
+                "ownerSessionId": {"type": "string", "description": _OWNER_DESC},
+                "detail": {"type": "string", "enum": ["brief", "full", "diag"], "default": "brief"},
+                "journalLimit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5, "description": "近期派工条数（仅 full/diag 生效）"},
+            },
+            [],
+        ),
+    },
+    {
+        "name": "guanjia_panel",
+        "description": "打开管家本机 Web 配置面板（用于登录/启停账号、调整模型优先级、切换执行者授权或并发数），并返回 panelUrl。",
+        "inputSchema": _schema(
+            {"openBrowser": {"type": "boolean", "default": True, "description": "是否自动在默认浏览器打开（默认 true）"}},
             [],
         ),
     },
     {
         "name": "guanjia_dispatch",
-        "description": "默认派工工具，独立任务可并发派发。CLI 写任务在临时副本执行，验收通过且无冲突后自动合回原 cwd。只读与网页任务在原 cwd 执行。",
+        "description": "默认派工工具，独立任务可并发派发。CLI 写任务在临时副本执行，验收通过且无冲突后自动合回原 cwd；只读与网页任务在原 cwd 执行。最小示例：{\"goal\":\"检查 tests 失败原因\",\"cwd\":\"C:/repo\",\"readOnly\":true,\"acceptance\":[{\"type\":\"reply_non_empty\"}]}",
         "inputSchema": mcp_tools_dispatch.DISPATCH_INPUT_SCHEMA,
     },
     {
         "name": "guanjia_result",
-        "description": "查询单轮或 DAG 子任务结果，包含自动验收与合回结果，冲突时返回 diff 路径。",
+        "description": "查询单轮或 DAG 子任务结果，包含自动验收与合回结果；runId 不存在返回 E_RUN_NOT_FOUND，冲突时返回 diff 路径。",
         "inputSchema": _schema(
             {"runId": {"type": "string", "description": "派工或 DAG 子任务回执的 runId"},
              "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}},
@@ -158,9 +172,9 @@ TOOLS = [
     },
     {
         "name": "guanjia_wait",
-        "description": "限时等待派工或 DAG 子任务，包括尚未开始的子任务。terminal=false 时继续等同一 runId。",
+        "description": "限时查询等待派工或 DAG 子任务（0–300 秒）。到期仅返回 terminal=false，绝不中止后台任务；长任务建议挂回执中的 completionMonitor。",
         "inputSchema": _schema(
-            {"runId": {"type": "string"}, "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}, "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 25, "default": 0, "description": "等待秒数 0–25，默认立即查询"}},
+            {"runId": {"type": "string"}, "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}, "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 0, "description": "本次查询等待秒数 0–300（默认 0 立即返回；绝不杀任务）"}},
             ["runId"],
         ),
     },
@@ -170,7 +184,7 @@ TOOLS = [
         "inputSchema": _schema(
             {"ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC},
              "runId": {"type": "string", "description": "runId（必填）"},
-             "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 25, "default": 0}},
+             "waitSeconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 0}},
             ["runId"],
         ),
     },
@@ -242,16 +256,12 @@ TOOLS = [
 
 
 def _tool_status_visible(args: dict) -> dict:
-    payload = _tool_status(_context, args)
-    mode = str(args.get("detail") or "brief").strip().lower() if isinstance(args, dict) else "brief"
-    if mode == "full" or not isinstance(payload, dict) or "error" in payload:
-        return payload
-    fields = (*_STATUS_MINIMAL_FIELDS, "panelUrl") if "panelUrl" in payload else _STATUS_MINIMAL_FIELDS
-    return {key: payload[key] for key in fields if key in payload}
+    return _tool_status(_context, args)
 
 
 _TOOL_HANDLERS = {
     "guanjia_status": _tool_status_visible,
+    "guanjia_panel": partial(_tool_panel, _context),
     "guanjia_dispatch": partial(_tool_dispatch, _context),
     "guanjia_result": partial(_tool_result, _context),
     "guanjia_wait": partial(_tool_wait, _context),
@@ -267,6 +277,7 @@ _TOOL_HANDLERS = {
 
 _VISIBLE_TOOLS = frozenset({
     "guanjia_status",
+    "guanjia_panel",
     "guanjia_dispatch",
     "guanjia_result",
     "guanjia_wait",
@@ -289,8 +300,8 @@ def _ensure_fixed_panel() -> None:
     if not _context.picker_start_lock.acquire(blocking=False):
         return
     try:
-        with _context.local_pickers_lock:
-            current = _context.local_pickers.get(_context.connection_scope)
+        with _context.local_picker_lock:
+            current = _context.local_picker
         if current is not None and current.key is not None:
             return
         now = time.monotonic()
@@ -366,12 +377,12 @@ def _handle(req: dict):
 
 def _start_fixed_panel():
     try:
-        picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context, None))
+        picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context))
     except (OSError, RuntimeError) as exc:
         _log("配置面板未启动，MCP 工具仍可使用。可用 GUANJIA_PICKER_PORT 指定其他端口。", exc)
         return None
-    with _context.local_pickers_lock:
-        _context.local_pickers[_context.connection_scope] = picker
+    with _context.local_picker_lock:
+        _context.local_picker = picker
     _log(f"panel at {picker.url}{'（复用既有实例）' if reused else ''}")
     return picker.url
 
@@ -379,7 +390,7 @@ def _start_fixed_panel():
 def panel_main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     setup_probe.run(apply=True)
-    picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context, None))
+    picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context))
     print(f"管家面板已启动：{picker.url}" if not reused else f"复用管家面板：{picker.url}", flush=True)
     if not reused:
         try:
@@ -437,10 +448,10 @@ def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
         stop_maintenance.set()
         if maintenance is not None:
             maintenance.join()
-        with _context.local_pickers_lock:
-            pickers = tuple(_context.local_pickers.values())
-            _context.local_pickers.clear()
-        for picker in pickers:
+        with _context.local_picker_lock:
+            picker = _context.local_picker
+            _context.local_picker = None
+        if picker is not None:
             picker.close()
 
 

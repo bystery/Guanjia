@@ -48,6 +48,26 @@ BRIDGES_DIR = ASSETS_ROOT / "bridges"
 NODE = InstallPath("GUANJIA_NODE", command_on_path("node") or "node",
                    windows_install_candidates("nodejs", "node.exe"), ("node",))
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def hidden_console_kwargs() -> dict:
+    """Return subprocess kwargs keeping Windows console grandchildren hidden.
+
+    `CREATE_NO_WINDOW` gives the child no console, so un-hidden grandchildren
+    allocate visible black console windows. `CREATE_NEW_CONSOLE` + `SW_HIDE`
+    gives the tree one hidden console to inherit instead.
+    """
+    if os.name != "nt":
+        return {}
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    return {"creationflags": subprocess.CREATE_NEW_CONSOLE, "startupinfo": info}
+
+
+def node_preload_args() -> tuple[str, ...]:
+    """Return Node `--require` args enforcing `windowsHide` on Windows."""
+    return ("--require", str(BRIDGES_DIR / "hide_windows_preload.cjs")) if os.name == "nt" else ()
 REDACTED = "[REDACTED]"
 _SECRET_NAME = (
     r"authorization|auth|(?:set[_-]?)?cookie|(?:x[_-]?)?api[_-]?key|"
@@ -689,9 +709,10 @@ def run_driver(driver: str, cfg_path: Path, cfg: dict, timeout_s: int | None = N
                 read_fd, write_fd = os.pipe()
                 driver_input = stack.enter_context(os.fdopen(read_fd, "rb"))
                 cancel_pipe = stack.enter_context(os.fdopen(write_fd, "wb", buffering=0))
+            spawn_kwargs = hidden_console_kwargs() if driver == "qoder_turn.mjs" else {"creationflags": NO_WINDOW}
             proc = stack.enter_context(popen([NODE.require(), str(DRIVERS_DIR / driver), str(cfg_path)],
                                             stdin=driver_input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                            creationflags=NO_WINDOW))
+                                            **spawn_kwargs))
             if driver_input is not None:
                 driver_input.close()
             try:

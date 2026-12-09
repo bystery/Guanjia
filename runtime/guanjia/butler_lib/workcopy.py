@@ -390,7 +390,7 @@ def abandon(order: dict, run_dir: Path, *, conn) -> dict | None:
 
 
 def collect_expired(cutoff: float, *, dry_run: bool) -> dict:
-    report = {"removed": 0, "errors": []}
+    report = {"removed": 0, "wouldRemove": 0, "errors": []}
     root = _workcopies()
     if not root.is_dir():
         return report
@@ -403,9 +403,11 @@ def collect_expired(cutoff: float, *, dry_run: bool) -> dict:
                     continue
                 if any(_owns_workspace(row) for row in runs_store.workspace_runs(conn, directory.name)):
                     continue
-                if not dry_run:
+                if dry_run:
+                    report["wouldRemove"] += 1
+                else:
                     _remove(directory)
-                report["removed"] += 1
+                    report["removed"] += 1
         except (OSError, ValueError, RuntimeError) as exc:
             report["errors"].append({"path": str(directory), "error": str(exc)})
     return report

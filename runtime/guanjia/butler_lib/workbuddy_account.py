@@ -7,7 +7,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
 from .backend_runtime import redact
@@ -24,7 +24,15 @@ def _catalog_key(region: str, entry: dict, token: str) -> tuple:
 
 
 def _diagnostic(exc: Exception, *, stage: str) -> dict:
-    return {"stage": stage, "reason": type(exc).__name__, "error": redact(str(exc))}
+    if isinstance(exc, HTTPError):
+        reason = "http"
+    elif isinstance(exc, TimeoutError) or (isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError)):
+        reason = "timeout"
+    elif isinstance(exc, URLError):
+        reason = "network"
+    else:
+        reason = type(exc).__name__
+    return {"stage": stage, "reason": reason, "error": redact(str(exc))}
 
 
 def model_catalog(region: str, entry: dict) -> tuple[dict, list[dict]]:
@@ -84,10 +92,12 @@ def _fetch_catalog(region: str, entry: dict, token: str) -> tuple[dict, list[dic
     return {}, diagnostics
 
 
-def quota(region: str, entry: dict, *, refresh_on_auth: bool = True) -> dict:
+def quota(region: str, entry: dict, *, refresh_on_auth: bool = True, deadline: float | None = None) -> dict:
+    if deadline is None:
+        deadline = time.monotonic() + 18.0
     if not entry.get("configSrc"):
         return {"status": "identity_unknown"}
-    credential_status = ensure(entry, region)
+    credential_status = ensure(entry, region, deadline=deadline)
     if credential_status["status"] != "ready":
         return credential_status
     try:
@@ -99,6 +109,9 @@ def quota(region: str, entry: dict, *, refresh_on_auth: bool = True) -> dict:
     uid = entry.get("uid") or _claims(token).get("sub")
     if not isinstance(uid, str) or not uid or not uid.isascii() or not uid.isprintable():
         return {"status": "identity_unknown"}
+    remaining_s = deadline - time.monotonic()
+    if remaining_s < 0.5:
+        return {"status": "unknown", "reason": "timeout", "stage": "quota"}
     host = "https://www.workbuddy.ai" if region == "global" else "https://www.codebuddy.cn"
     request = Request(host + "/billing/meter/get-user-resource-summary", data=b"{}", headers={
         "Authorization": "Bearer " + token, "Content-Type": "application/json",
@@ -107,7 +120,7 @@ def quota(region: str, entry: dict, *, refresh_on_auth: bool = True) -> dict:
         "Referer": host + "/", "X-User-Id": uid,
     })
     try:
-        with build_opener(_NoRedirect()).open(request, timeout=5) as response:
+        with build_opener(_NoRedirect()).open(request, timeout=min(5.0, remaining_s)) as response:
             payload = json.loads(response.read(1_000_001))
         packages = payload["data"]["Packages"]
         if not isinstance(packages, list):
@@ -123,11 +136,13 @@ def quota(region: str, entry: dict, *, refresh_on_auth: bool = True) -> dict:
         return {"status": "observed", "remainingCredits": round(sum(remaining), 6),
                 "observedAt": datetime.now().astimezone().isoformat(timespec="seconds")}
     except HTTPError as exc:
-        if exc.code in (401, 403) and refresh_on_auth and entry.get("authSource"):
-            refreshed = ensure(entry, region, force=True)
+        if exc.code in (401, 403) and refresh_on_auth and entry.get("authSource") and (deadline - time.monotonic()) >= 3.0:
+            refreshed = ensure(entry, region, force=True, deadline=deadline)
             if refreshed.get("refreshed"):
-                return quota(region, entry, refresh_on_auth=False)
+                return quota(region, entry, refresh_on_auth=False, deadline=deadline)
         status = authentication_required(entry) if exc.code in (401, 403) else {"status": "unknown"}
         return {**status, **_diagnostic(exc, stage="quota"), "httpStatus": exc.code}
+    except TimeoutError as exc:
+        return {"status": "unknown", **_diagnostic(exc, stage="quota")}
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return {"status": "unknown", **_diagnostic(exc, stage="quota")}

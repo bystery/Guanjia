@@ -28,7 +28,7 @@ class LoginBroker:
         self._launch = launch
 
     @staticmethod
-    def _request(scope, args):
+    def _request(args):
         try:
             value = json.loads(_endpoint().read_text(encoding="utf-8"))
             if type(value["pid"]) is not int or type(value["created"]) is not int or not is_alive(
@@ -41,7 +41,7 @@ class LoginBroker:
         if not match:
             return None
         origin, key = match.groups()
-        payload = {"action": "login", "args": {"scope": scope, **args}}
+        payload = {"action": "login", "args": dict(args)}
         request = Request(origin + "/api", data=json.dumps(payload).encode(), headers={
             "Origin": origin, "X-Guanjia-Key": key, "Content-Type": "application/json"})
         try:
@@ -57,12 +57,12 @@ class LoginBroker:
                 raise OSError("登录服务暂时无法查询") from None
         return None
 
-    def request(self, scope, args):
-        if (result := self._request(scope, args)) is not None:
+    def request(self, args):
+        if (result := self._request(args)) is not None:
             return result
         operation = args["operation"]
         recover = operation in ("active", "status", "retry-save", "ack") and account_login.recoverable(
-            scope, args.get("id"))
+            args.get("id"))
         if operation == "active" and not recover:
             return {"job": None}
         if operation in ("status", "cancel", "retry-save") and not recover:
@@ -70,14 +70,14 @@ class LoginBroker:
         if operation != "start" and not recover:
             raise ValueError("登录服务已断开，请重新打开设置")
         with file_lock(_endpoint().with_suffix(".lock")):
-            if (result := self._request(scope, args)) is not None:
+            if (result := self._request(args)) is not None:
                 return result
             root = str(Path(__file__).resolve().parents[1])
             bootstrap = ("import sys; sys.path.insert(0, sys.argv[1]); "
                          "from butler_lib.login_broker import serve; serve()")
             process = self._launch([sys.executable, "-u", "-c", bootstrap, root])
             for _ in range(60):
-                if (result := self._request(scope, args)) is not None:
+                if (result := self._request(args)) is not None:
                     return result
                 if process.poll() is not None:
                     break
@@ -96,22 +96,22 @@ def serve():
     def action(args):
         nonlocal last_use
         last_use = time.monotonic()
-        operation, scope, reference = args["operation"], args["scope"], args.get("id")
+        operation, reference = args["operation"], args.get("id")
         if operation == "active":
-            return {"job": jobs.active(scope)}
+            return {"job": jobs.active()}
         if operation == "start":
             backend = args["backend"]
             adapter = get_backend(backend)
             login, provider = adapter.select_browser_login(args.get("provider"))
             if login is None:
                 raise ValueError("当前脚手架没有可用的网页登录入口")
-            return jobs.start(backend, login, adapter.default_pool(), args["nickname"], scope=scope, provider=provider)
+            return jobs.start(backend, login, adapter.default_pool(), args["nickname"], provider=provider)
         if operation == "ack":
-            return jobs.acknowledge(reference, scope=scope)
+            return jobs.acknowledge(reference)
         try:
             if operation == "retry-save":
-                return jobs.retry_save(reference, scope=scope)
-            return jobs.status(reference, cancel=operation == "cancel", scope=scope)
+                return jobs.retry_save(reference)
+            return jobs.status(reference, cancel=operation == "cancel")
         except account_login.LoginNotFound:
             return {"id": reference, "state": "lost"}
 

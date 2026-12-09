@@ -5,7 +5,10 @@ import { redactSecrets } from './native_turn_files.mjs';
 import { spawn } from 'child_process';
 import { existsSync, readFileSync, realpathSync, appendFileSync, mkdirSync } from 'fs';
 import { dirname, join, resolve, relative, isAbsolute, basename } from 'path';
+import { fileURLToPath } from 'url';
 import { StringDecoder } from 'string_decoder';
+
+const PRELOAD_PATH = join(dirname(fileURLToPath(import.meta.url)), 'hide_windows_preload.cjs');
 
 const DEFAULT_ZCODE_PATH = process.env.GUANJIA_ZCODE_CJS || '';
 const DEFAULT_PROVIDER = process.env.GUANJIA_ZCODE_PROVIDER || '';
@@ -254,7 +257,8 @@ export class ZCodeAppServerAdapter {
       spawnEnv.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = providerEnv.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE;
       spawnEnv.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = providerEnv.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE;
     }
-    this.child = spawn(execBin, [this.zcodePath, 'app-server', '--mode', this.permissionMode], {
+    const preload = process.platform === 'win32' ? ['--require', PRELOAD_PATH] : [];
+    this.child = spawn(execBin, [...preload, this.zcodePath, 'app-server', '--mode', this.permissionMode], {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       cwd: this.cwd,

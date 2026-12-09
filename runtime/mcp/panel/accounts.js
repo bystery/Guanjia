@@ -1,0 +1,415 @@
+function accountState(account) {
+  if (account.enabled === false) return "disabled";
+  if (account.loginStatus === "authentication_required" ||
+      ["validation_required", "banned"].includes(account.quota?.status)) return "invalid";
+  // 可用账号数取自队列对 account_states 的惰性判定，与派工负载比 capacity 同口径：
+  // enabled、无 denial、无 12h skip、无 model skip、无短喘息冷却。
+  // 只在用户点「刷新」或真实派工回执后变化，不随定时探测波动。
+  if (typeof account.available === "boolean") return account.available ? "active" : "cooling";
+  if (account.rateLimitedUntil && Date.parse(account.rateLimitedUntil) > Date.now()) return "cooling";
+  if (account.quota?.exhausted === true || (account.exhaustedUntil && Date.parse(account.exhaustedUntil) > Date.now())) return "exhausted";
+  return ["observed", "previously_used", "browser_confirmed"].includes(account.loginStatus) ? "active" : "unverified";
+}
+
+function accountName(account) {
+  if (account.account === "default" && account.nickname === "default") return "本机登录";
+  return account.nickname || account.identityName || account.account;
+}
+
+function quotaCellText(cell) {
+  if (cell?.notApplicable === true) return "不适用";
+  const percent = cell?.remainingPercent;
+  return typeof percent === "number" && Number.isFinite(percent) ? percent + "%" : "未返回";
+}
+
+function groupedQuota(limits) {
+  const groups = new Map();
+  const ungrouped = [];
+  for (const limit of limits) {
+    if (!limit.group || !["5h", "weekly"].includes(limit.period)) {
+      ungrouped.push(limit);
+      continue;
+    }
+    if (!groups.has(limit.group)) groups.set(limit.group, { label: limit.label || limit.group, cells: new Map() });
+    groups.get(limit.group).cells.set(limit.period, limit);
+  }
+  return [
+    ...[...groups.values()].map(({ label, cells }) =>
+      label + " · 5 小时 " + quotaCellText(cells.get("5h")) + " · 本周 " + quotaCellText(cells.get("weekly"))),
+    ...ungrouped.map(limit => limit.label + " " + quotaCellText(limit)),
+  ].join(" · ");
+}
+
+function compactQuota(quota, product = backend.value) {
+  const form = executors.get(product);
+  if (form?.replyOnlyExecutor) return "网页额度暂无可靠数据";
+  if (!quota) return "额度未查询";
+  if (quota.status !== "observed") {
+    const messages = {
+      authentication_required: "需登录",
+      validation_required: "需验证账号",
+      banned: "账号已被封禁",
+      no_plan: "无 Coding Plan 套餐",
+      identity_mismatch: "账号身份不符",
+      identity_unknown: "账号身份未确认",
+      unsupported: "暂不支持额度查询",
+      unavailable: "查询失败",
+      unknown: "额度未知",
+    };
+    return [messages[quota.status] || "额度未知", diagnosticText(quota)].filter(Boolean).join(" · ");
+  }
+  if (quota.remainingCredits != null) return quota.remainingCredits + " 积分";
+  if (quota.remainingQuota != null) return quota.remainingQuota + " 额度";
+  if (quota.planBuckets?.length) {
+    return quota.planBuckets.filter(bucket => bucket.remaining != null)
+      .map(bucket => [bucket.label, bucket.remaining, bucket.unit].filter(value => value != null && value !== "").join(" "))
+      .join(" · ") || "额度未知";
+  }
+  if (quota.creditBuckets?.length) {
+    return quota.creditBuckets.map(bucket => bucket.label + " " + bucket.remainingCredits + " 积分").join(" · ");
+  }
+  if (quota.limits?.length) {
+    if (form?.quotaLayout === "grouped") return groupedQuota(quota.limits);
+    return quota.limits.map(limit => limit.label + " " + quotaCellText(limit)).join(" · ");
+  }
+  return "额度未知";
+}
+
+function fmtClock(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function fmtHm(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  return `${String(Math.floor(total / 3600)).padStart(2, "0")}:${String(Math.floor(total % 3600 / 60)).padStart(2, "0")}`;
+}
+
+function queueBadge(row, account) {
+  const disabled = account?.enabled === false || (row && (row.status === "DISABLED" || row.enabled === false));
+  if (disabled) return { label: "已停用", tone: "off" };
+  if (!row) return null;
+  const status = row.status || "ACTIVE";
+  const remainS = () => Math.max(0, Math.round((Number(row.untilMs) - Date.now()) / 1000));
+  if (status === "SKIPPED_12H") {
+    const reason = row.reason || "失败冷却";
+    return { label: `跳过中（剩余 ${fmtHm(remainS())} · ${reason}）`, tone: "warn", clear: true, kind: "skip", reason, untilMs: row.untilMs };
+  }
+  if (row.admissible === false) return { label: row.reason, tone: "off" };
+  if (status === "BUSY_PAUSE") {
+    return { label: `短暂冷却 ${fmtClock(remainS())}`, tone: "warn", clear: true, kind: "breath", untilMs: row.untilMs };
+  }
+  const slots = [queueScaffolds[row.backend]?.maxAccountInFlight, row.maxAccountInFlight, queueScaffolds[backend.value]?.maxAccountInFlight]
+    .find(value => Number.isInteger(Number(value)) && Number(value) >= 1);
+  const x = Number(slots) || 2;
+  const n = Math.max(0, Number(row.inFlight) || 0);
+  return { label: `队列中 ×${x} · 在飞 ${n}/${x}`, tone: "ok", clear: false };
+}
+
+function rowHtml(account) {
+  const name = accountName(account), state = accountState(account);
+  const key = `${backend.value}/${account.account}`;
+  const isTesting = testingAccounts.has(key);
+  const isBusy = busyAccounts.has(key);
+  const row = queueAccounts.get(key) || null;
+  const badge = queueBadge(row, account);
+  const tone = badge ? badge.tone : (state === "active" ? "ok" : state === "invalid" ? "bad" : "off");
+  const stateLabel = STATUS_LABEL[state] || "待核实";
+  const skipMap = row?.modelSkippedUntil && typeof row.modelSkippedUntil === "object" ? row.modelSkippedUntil : {};
+  const validationUrl = account.quota?.validationUrl;
+  const verification = /^https:\/\//i.test(validationUrl || "")
+    ? ` <a href="${esc(validationUrl)}" target="_blank" rel="noopener noreferrer">打开验证页</a>` : "";
+  const skipLines = Object.entries(skipMap)
+    .filter(([, epochS]) => Number(epochS) * 1000 > Date.now())
+    .map(([modelId, epochS]) => `跳过模型：${esc(modelId)}（剩余 ${fmtClock(Math.max(0, Math.round((Number(epochS) * 1000 - Date.now()) / 1000)))}）`)
+    .join("；");
+  const quotaText = isTesting
+    ? "正在查询额度…"
+    : account.quotaErrorMessage
+      ? `查询失败：${account.quotaErrorMessage}`
+      : compactQuota(account.quota);
+  const quotaClass = account.quotaError || account.quotaErrorMessage
+    ? " is-error"
+    : account.quota?.status === "observed"
+      ? " is-ok"
+      : "";
+  const cardClass = `acct${isTesting ? " is-testing" : ""}${flashAccountKey === key ? " flash-updated" : ""}`;
+  const canLogin = Boolean(isLocal || embeddedKey) && Boolean(executors.get(backend.value)?.browserLogin);
+  const reloginBtn = canLogin && state === "invalid"
+    ? `<button type="button" class="btn btn-small btn-primary" data-action="relogin" title="重新登录并覆盖更新该账号凭据">重新登录</button>`
+    : "";
+  const reloginMenu = canLogin ? `<button type="button" data-action="relogin">重新登录</button>` : "";
+  return `<div class="${cardClass}" data-id="${esc(account.account)}">
+    <div class="acct-head">
+      <div class="acct-identity">
+        <div class="acct-name"><span class="name">${esc(name)}</span><i class="dot ${tone === "ok" ? "ready" : tone === "bad" ? "error" : ""}" title="${esc(stateLabel)}"></i>${badge ? `<span class="pill pill-${badge.tone}" title="${esc(badge.label)}"${badge.untilMs ? ` data-until="${badge.untilMs}" data-reason="${esc(badge.reason || "")}" data-kind="${badge.kind || ""}"` : ""}>${esc(badge.label)}</span>` : ""}</div>
+        <div class="acct-quota${quotaClass}">${esc(quotaText)}${verification}</div>
+        ${skipLines ? `<div class="acct-sub"><span class="skip-note">${skipLines}</span></div>` : ""}
+      </div>
+      <div class="acct-actions">
+        ${reloginBtn}
+        <button type="button" class="btn btn-small${isTesting ? " is-busy" : ""}" data-action="test" title="只读查询余额与登录态，不影响队列"${isTesting ? ' aria-busy="true"' : ""}>${isTesting ? "查询中" : "测试"}</button>
+        <button type="button" class="btn btn-small${isBusy ? " is-busy" : ""}" data-action="reset-skip" title="清空 12h 跳过与失败计数"${isBusy ? " disabled" : ""}>解除跳过</button>
+        <details class="acct-menu"><summary class="icon-btn" title="更多" aria-label="更多">···</summary><div class="acct-menu-panel">${reloginMenu}<button type="button" data-action="edit">编辑</button><button type="button" data-action="toggle">${account.enabled === false ? "启用" : "停用"}</button>${account.enabled === false ? '<button type="button" data-action="remove">移出账号池</button>' : ""}</div></details>
+      </div>
+    </div>
+  </div>`;
+}
+
+function focusAccountControl(focus) {
+  if (!focus || focus.backend !== backend.value) return false;
+  const control = accountList.querySelector(`[data-id="${CSS.escape(focus.account)}"] [data-action="${CSS.escape(focus.action)}"]`);
+  if (control && !control.disabled && control.getClientRects().length) control.focus({ preventScroll: true });
+  return Boolean(control?.disabled);
+}
+
+function renderAccounts() {
+  const active = document.activeElement;
+  const focusFilter = filterBar.contains(active) ? active.dataset.filter : null;
+  if (accountList.contains(active) && active.dataset.action) {
+    rowFocus = { backend: backend.value, account: active.closest(".acct").dataset.id, action: active.dataset.action };
+  } else if (active !== document.body) {
+    rowFocus = null;
+  }
+  const counts = { all: accountRows.length, active: 0, exhausted: 0, cooling: 0, invalid: 0, unverified: 0, disabled: 0 };
+  accountRows.forEach(account => counts[accountState(account)]++);
+  const attention = counts.invalid + counts.unverified + counts.cooling;
+  filterBar.hidden = accountRows.length <= 6;
+  filterBar.innerHTML = [["all", "全部", counts.all], ["active", "正常", counts.active], ["exhausted", "用完", counts.exhausted], ["attention", "待处理", attention], ["disabled", "停用", counts.disabled]]
+    .map(([key, label, count]) => `<button class="filter-chip${curFilter === key ? " active" : ""}" data-filter="${key}" aria-pressed="${curFilter === key}">${label}<span class="chip-count num">${count}</span></button>`).join("");
+  const items = accountRows.filter(account => curFilter === "all" || (curFilter === "attention" ? ["invalid", "unverified", "cooling"].includes(accountState(account)) : accountState(account) === curFilter));
+  if (focusFilter) filterBar.querySelector(`[data-filter="${focusFilter}"]`)?.focus();
+  if (!items.length) {
+    accountList.innerHTML = `<div class="empty">${accountRows.length ? "无匹配账号" : "暂无账号"}</div>`;
+    rowFocus = null;
+    return;
+  }
+  accountList.innerHTML = `<div class="accounts">${items.map(rowHtml).join("")}</div>`;
+  if (rowFocus && !focusAccountControl(rowFocus)) {
+    if (document.activeElement === document.body) filterBar.querySelector(".active")?.focus({ preventScroll: true });
+    rowFocus = null;
+  }
+}
+
+function chosenAccount() {
+  return accountRows.find(account => account.account === quotaAccount.value);
+}
+
+function showAccountEditor() {
+  const account = chosenAccount();
+  $("#account-editor").hidden = !(isLocal || embeddedKey) || !account;
+  saveAccount.hidden = $("#account-editor").hidden;
+  removeAccount.hidden = $("#account-editor").hidden || account?.enabled !== false;
+  removeAccount.textContent = "移出账号池";
+  nickname.value = account?.nickname || "";
+  note.value = account?.note || "";
+}
+
+function showSettings(result, { preserveModelDraft = false } = {}) {
+  if (result.backend !== backend.value) return;
+  currentPolicy = result;
+  if (!preserveModelDraft && !executors.get(result.backend)?.replyOnlyExecutor) showModelSettings();
+  const priorAccount = quotaAccount.value;
+  const previousQuota = new Map(accountRows.map(item => [item.account, {
+    quota: item.quota,
+    loginStatus: item.loginStatus,
+    quotaError: item.quotaError,
+    quotaErrorMessage: item.quotaErrorMessage,
+  }]));
+  quotaAccount.replaceChildren();
+  accountRows = (result.accounts || []).map(item => {
+    const cached = previousQuota.get(item.account);
+    if (cached && cached.quota && !item.quota) {
+      return {
+        ...item,
+        quota: cached.quota,
+        loginStatus: cached.loginStatus || item.loginStatus,
+        quotaError: cached.quotaError,
+        quotaErrorMessage: cached.quotaErrorMessage,
+      };
+    }
+    return item;
+  });
+  for (const account of accountRows) quotaAccount.add(new Option(accountName(account), account.account));
+  if (accountRows.some(account => account.account === priorAccount)) quotaAccount.value = priorAccount;
+  accountStatus.textContent = result.quotaLedgerError ? "额度账本损坏" : "";
+  accountStatus.classList.toggle("is-error", Boolean(result.quotaLedgerError));
+  renderAccounts();
+  paintQueue();
+  if (!accountDialog.open) showAccountEditor();
+  connectAccount.disabled = false;
+  showLoginControls(loginJob);
+}
+
+async function editAccount(changes) {
+  const product = backend.value;
+  const account = chosenAccount();
+  if (!account) return;
+  const key = `${product}/${account.account}`;
+  if (busyAccounts.has(key)) {
+    showToast("该账号操作正在处理中", "info");
+    return;
+  }
+  busyAccounts.add(key);
+  saveAccount.disabled = true;
+  saveAccount.classList.add("is-busy");
+  renderAccounts();
+  try {
+    await call("account", "", { backend: product, account: account.account, ...changes });
+    const latest = await call("settings", "guanjia_executor_settings", { backend: product });
+    if (backend.value === product) {
+      showSettings(latest, { preserveModelDraft: true });
+    }
+    accountDialog.close();
+    showToast(changes.operation === "remove" ? "已移出账号池" : "账号设置已保存");
+  } catch (error) {
+    showToast(error.message, "error");
+  } finally {
+    busyAccounts.delete(key);
+    saveAccount.disabled = false;
+    saveAccount.classList.remove("is-busy");
+    if (backend.value === product) renderAccounts();
+  }
+}
+
+async function testAccount(account) {
+  const product = backend.value;
+  const key = `${product}/${account.account}`;
+  if (testingAccounts.has(key)) {
+    showToast("该账号正在查询额度，请稍候", "info");
+    return;
+  }
+  testingAccounts.add(key);
+  account.quotaError = false;
+  account.quotaErrorMessage = "";
+  renderAccounts();
+  try {
+    const result = await call("quota-test", "", { backend: product, account: account.account });
+    const shown = backend.value === product
+      ? accountRows.find(item => item.account === account.account)
+      : null;
+    const ok = ["observed", "previously_used", "browser_confirmed"].includes(result.loginStatus)
+      && result.quota?.status === "observed";
+    if (shown) {
+      shown.quota = result.quota;
+      shown.loginStatus = result.loginStatus;
+      shown.quotaError = !ok;
+      shown.quotaErrorMessage = "";
+      flashAccountKey = key;
+      setTimeout(() => { if (flashAccountKey === key) flashAccountKey = ""; }, 1200);
+    }
+    const text = ok
+      ? compactQuota(result.quota, product)
+      : result.loginStatus === "authentication_required"
+        ? "登录已失效"
+        : compactQuota(result.quota, product);
+    showToast(`${accountName(account)}：${text}`, ok ? "success" : "error");
+    void refreshReadiness(product);
+  } catch (error) {
+    if (backend.value === product) {
+      const shown = accountRows.find(item => item.account === account.account);
+      if (shown) {
+        shown.quotaError = true;
+        shown.quotaErrorMessage = error.message;
+      }
+    }
+    showToast(`${accountName(account)}：${error.message}`, "error");
+  } finally {
+    testingAccounts.delete(key);
+    if (backend.value === product) renderAccounts();
+  }
+}
+
+async function resetSkip(account, product = backend.value) {
+  const key = `${product}/${account.account}`;
+  if (busyAccounts.has(key)) {
+    showToast("操作正在处理中，请稍候", "info");
+    return;
+  }
+  busyAccounts.add(key);
+  renderAccounts();
+  try {
+    const result = await call("queue-reset-account", "", { backend: product, account: account.account });
+    showToast(result?.ok === false ? (result.reason || "解除跳过未成功") : "已解除跳过并清零失败计数", result?.ok === false ? "error" : "success");
+    await refreshQueue();
+    await loadModels(true, true);
+  } catch (error) {
+    showToast(error.message, "error");
+  } finally {
+    busyAccounts.delete(key);
+    if (backend.value === product) renderAccounts();
+  }
+}
+
+function closeAccountMenus(except = null) {
+  accountList.querySelectorAll(".acct-menu[open]").forEach(menu => {
+    if (menu !== except) {
+      menu.removeAttribute("open");
+      menu.classList.remove("open-up");
+    }
+  });
+}
+
+accountList.addEventListener("toggle", event => {
+  const menu = event.target;
+  if (!(menu instanceof Element) || !menu.matches(".acct-menu")) return;
+  if (!menu.open) {
+    menu.classList.remove("open-up");
+    return;
+  }
+  closeAccountMenus(menu);
+  menu.classList.remove("open-up");
+  const panel = menu.querySelector(".acct-menu-panel");
+  const wrap = accountList.closest(".account-list-wrap");
+  if (panel && wrap) {
+    const pRect = panel.getBoundingClientRect();
+    const wRect = wrap.getBoundingClientRect();
+    if (pRect.bottom > wRect.bottom - 4 && pRect.top - wRect.top > pRect.height + 12) {
+      menu.classList.add("open-up");
+    }
+  }
+}, true);
+
+filterBar.addEventListener("click", event => {
+  const chip = event.target.closest("[data-filter]");
+  if (!chip) return;
+  curFilter = chip.dataset.filter;
+  renderAccounts();
+});
+
+accountList.addEventListener("click", event => {
+  const button = event.target.closest("button[data-action]");
+  if (!button) return;
+  const card = button.closest(".acct");
+  const account = accountRows.find(row => row.account === card?.dataset.id);
+  if (!account) return;
+  quotaAccount.value = account.account;
+  card.querySelector(".acct-menu")?.removeAttribute("open");
+  const action = button.dataset.action;
+  if (action === "test") return void testAccount(account);
+  if (action === "reset-skip") return void resetSkip(account);
+  if (action === "relogin") return void openReloginDialog(account);
+  if (action === "toggle") return void editAccount({ enabled: account.enabled === false });
+  if (action === "remove" || action === "edit") {
+    accountEditorFocus = { backend: backend.value, account: account.account, action: "edit" };
+    showAccountEditor();
+    openDialog(accountDialog);
+  }
+});
+
+accountDialog.addEventListener("close", () => {
+  focusAccountControl(accountEditorFocus);
+  accountEditorFocus = null;
+});
+
+accountList.addEventListener("change", event => {
+  if (event.target.dataset.action !== "toggle") return;
+  quotaAccount.value = event.target.closest(".acct").dataset.id;
+  editAccount({ enabled: event.target.checked });
+});
+
+saveAccount.addEventListener("click", () => editAccount({ nickname: nickname.value, note: note.value }));
+removeAccount.addEventListener("click", () => {
+  if (removeAccount.textContent === "确认移出") editAccount({ operation: "remove" });
+  else removeAccount.textContent = "确认移出";
+});

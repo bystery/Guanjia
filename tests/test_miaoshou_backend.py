@@ -19,7 +19,9 @@ if str(RUNTIME) not in sys.path:
     sys.path.insert(0, str(RUNTIME))
 
 from butler_lib import (  # noqa: E402
+    accounts,
     backends,
+    catalog,
     db,
     miaoshou_account,
     miaoshou_login,
@@ -187,7 +189,7 @@ class MiaoshouBackendContractTests(unittest.TestCase):
         self.assertIn("auth.json", backends.credential_filenames())
         confirmed = adapter.browser_login.confirm(self.profile, "")
         self.assertEqual(confirmed["uid"], "1001")
-        self.assertEqual(confirmed["identityLabel"], "tester")
+        self.assertEqual(confirmed["identityName"], "tester")
         self.assertEqual(confirmed["identityDigest"], miaoshou_login.identity_digest(self.token))
 
     def test_catalog_and_quota_envelopes(self) -> None:
@@ -253,6 +255,78 @@ class MiaoshouBackendContractTests(unittest.TestCase):
             self.assertEqual(quota["status"], "observed")
             self.assertEqual(quota["remainingCredits"], 123.45)
             self.assertEqual(quota["plan"], "Pro")
+
+    def test_empty_cli_models_uses_model_types_and_clears_stale_no_accounts(self) -> None:
+        empty_snap = catalog.snapshot("miaoshou", refresh=True)
+        self.assertTrue(empty_snap["noAccounts"])
+
+        accounts.save_account("miaoshou", [], "acc1", self.entry, add=True)
+
+        with mock.patch("butler_lib.miaoshou_account.build_opener") as opener:
+            empty_cli = mock.MagicMock()
+            empty_cli.__enter__.return_value.read.return_value = json.dumps({
+                "unifyCode": 0, "code": 0, "msg": "成功", "data": [], "success": True
+            }).encode("utf-8")
+            model_types = mock.MagicMock()
+            model_types.__enter__.return_value.read.return_value = json.dumps({
+                "code": 0,
+                "data": [
+                    {
+                        "modelTypeName": "glm-5.4",
+                        "catPawModelType": "10002620",
+                        "description": "GLM-5.4",
+                        "supportImage": True,
+                        "modelTypeId": 10002620,
+                        "extendedInfo": {"shortName": "GLM", "rateMultiplier": "0.59"},
+                        "parameterDefinitions": [{"id": "effort", "type": "ENUM"}],
+                    },
+                    {
+                        "modelTypeName": "minimax-m3.1-flash",
+                        "catPawModelType": None,
+                        "description": "MiniMax-M3.1-Flash",
+                        "supportImage": False,
+                        "modelTypeId": 10002518,
+                        "extendedInfo": {"shortName": "MiniMax", "rateMultiplier": "0.05"},
+                        "parameterDefinitions": [{"id": "effort", "type": "ENUM"}],
+                    },
+                    {
+                        "modelTypeName": "auto",
+                        "catPawModelType": "0",
+                        "description": "Auto",
+                        "supportImage": False,
+                        "modelTypeId": 0,
+                        "extendedInfo": {"isAuto": "true"},
+                    },
+                ],
+            }).encode("utf-8")
+            opener.return_value.open.side_effect = [empty_cli, model_types]
+            miaoshou_account._catalog_cache.clear()
+            snap = catalog.snapshot("miaoshou", refresh=True)
+            self.assertIsNone(snap.get("refreshFailed"))
+            self.assertFalse(snap.get("noAccounts", False))
+            self.assertEqual(snap["modelCompatibility"], "catalog_verified")
+            by_id = {row["id"]: row for row in snap["models"]}
+            self.assertEqual(set(by_id), {"glm-5.4", "minimax-m3.1-flash", "auto"})
+            self.assertEqual(by_id["glm-5.4"]["name"], "GLM-5.4")
+            self.assertEqual(by_id["glm-5.4"]["offers"][0]["modelType"], 10002620)
+            self.assertTrue(by_id["glm-5.4"]["offers"][0]["supportThinking"])
+            self.assertEqual(by_id["minimax-m3.1-flash"]["offers"][0]["modelType"], 10002518)
+            self.assertEqual(by_id["minimax-m3.1-flash"]["offers"][0]["creditMultiplier"], 0.05)
+
+        # JSON-wrapped 401/1003010001 fails fast with authentication and clears stale noAccounts.
+        with mock.patch("butler_lib.miaoshou_account.build_opener") as opener:
+            unauth_json = mock.MagicMock()
+            unauth_json.__enter__.return_value.read.return_value = json.dumps({
+                "unifyCode": 1003010001, "code": 401, "msg": "passport auth failed", "data": None
+            }).encode("utf-8")
+            opener.return_value.open.return_value = unauth_json
+            miaoshou_account._catalog_cache.clear()
+            with mock.patch.object(catalog, "_cache_read", return_value={"backend": "miaoshou", "models": [], "noAccounts": True}):
+                failed_snap = catalog.snapshot("miaoshou", refresh=True)
+            self.assertTrue(failed_snap["refreshFailed"])
+            self.assertFalse(failed_snap.get("noAccounts", False))
+            self.assertEqual(failed_snap["modelCompatibility"], "degraded")
+            self.assertEqual(failed_snap["diagnostics"][0]["reason"], "authentication")
 
     def _run_with_stub(self, scenario: str, profile_overrides: dict | None = None, *, cancel: bool = False) -> tuple[dict, _MockServerStub]:
         stub = _MockServerStub(scenario=scenario)
