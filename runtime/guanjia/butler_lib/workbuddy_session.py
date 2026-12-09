@@ -23,7 +23,6 @@ from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED
 from .run_control import popen
 from .storage import write_atomic_text, write_json
 from .workbuddy_account import identity, token_from_config
-from . import db, queue_store
 
 
 def context_arguments(size: int | None) -> list[str]:
@@ -61,7 +60,8 @@ def terminal_business_fields(result: dict, *, work_started: bool) -> dict:
         if not work_started and result.get("requestAccepted") is not True:
             fields.update(dispatchState="not_sent", requestAccepted=False)
         if code == "12153":
-            return {**fields, "error_code": "E_WORKBUDDY_SESSION_EXPIRED"}
+            # 会话过期不代表登录失效：按上游抖动处理，不计入账号状态。
+            return {**fields, "error_code": "E_BACKEND_TRANSIENT"}
         quota = code == "6000"
         return {**fields, "error_code": QUOTA_EXHAUSTED if quota else RATE_LIMITED,
                 "quotaObserved": True, "quotaKind": "exhausted" if quota else "rate_limit",
@@ -71,19 +71,13 @@ def terminal_business_fields(result: dict, *, work_started: bool) -> dict:
     return {}
 
 
-def confirm_session_status(receipt: dict, backend: str, account: str) -> dict:
-    expired = receipt.get("error_code") == "E_WORKBUDDY_SESSION_EXPIRED"
-    key = queue_store.workbuddy_session_failure_key(backend, account)
-    with db.transaction() as conn:
-        count = db.read_kv(conn, key, 0)
-        if expired:
-            count += 1
-            db.write_kv(conn, key, count)
-            return {**receipt, "error_code": "E_ACCOUNT_AUTH_REQUIRED" if count >= 3 else "E_BACKEND_TRANSIENT",
-                    "sessionExpiryStreak": count}
-        if count:
-            conn.execute("DELETE FROM kv_settings WHERE key = ?", (key,))
-    return receipt
+def auth_failure_status(result: dict) -> int | None:
+    """原生终态结构体里明确的登录失效 HTTP 状态；无结构化证据返回 None。"""
+    errors = result.get("errors_info")
+    for item in errors if isinstance(errors, list) else [errors] if isinstance(errors, dict) else []:
+        if isinstance(item, dict) and item.get("status") in (401, "401"):
+            return 401
+    return None
 
 
 def tool_event(event: dict) -> bool:
@@ -406,6 +400,8 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
             # Only the provider's explicit refusal can establish that no work was accepted.
             if result.get("requestAccepted") is False:
                 receipt["dispatchState"] = "not_sent"
+        if not accepted and not cancelled and (status := auth_failure_status(result)) is not None:
+            receipt["httpStatus"] = status
         if not accepted and not cancelled and transport and (tail := transport.stderr_preview()):
             receipt["stderrTail"] = tail[-600:]
         if not cancelled:

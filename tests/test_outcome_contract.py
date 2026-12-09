@@ -83,6 +83,31 @@ class OutcomeContractTests(unittest.TestCase):
                 receipt = {"accepted": False, "error_code": code}
                 self.assertEqual(self._category(receipt), CATEGORY_ACCOUNT_UNAVAILABLE)
 
+    def test_structured_401_is_auth_invalid_but_local_state_errors_count(self) -> None:
+        outcome = backends.get_backend("workbuddy").classify_outcome(
+            {"accepted": False, "dispatchState": "failed", "httpStatus": 401,
+             "error_code": "E_NATIVE_RESULT_UNVERIFIED"})
+        self.assertEqual((outcome.category, outcome.auth_invalid), (CATEGORY_ACCOUNT_UNAVAILABLE, True))
+        local = backends.get_backend("zcode").classify_outcome(
+            {"accepted": False, "dispatchState": "not_sent", "error_code": "E_ZCODE_GUARD_IO"})
+        self.assertEqual((local.category, local.auth_invalid), (CATEGORY_ACCOUNT_UNAVAILABLE, False))
+
+    def test_workbuddy_session_expired_is_transient_and_401_is_structured(self) -> None:
+        from butler_lib import workbuddy_session
+
+        detail = "401 Authentication required. Please use /login command to sign in"
+        result = {"subtype": "error_during_execution", "is_error": True, "errors_info": [
+            {"status": 401, "code": 401, "category": "auth", "details": detail}]}
+        self.assertEqual(workbuddy_session.auth_failure_status(result), 401)
+        self.assertIsNone(workbuddy_session.auth_failure_status({"errors_info": [
+            {"status": 403, "code": 403, "category": "auth", "details": "forbidden"}]}))
+
+        expired = workbuddy_session.terminal_business_fields(
+            {"code": 12153, "message": "session expired"}, work_started=False)
+        outcome = executor_contract.outcome_from_receipt(
+            {**expired, "accepted": False, "dispatchState": "not_sent"})
+        self.assertEqual((outcome.category, outcome.auth_invalid), (executor_contract.CATEGORY_TRANSIENT, False))
+
     def test_all_backends_share_base_classify(self) -> None:
         for key, adapter in backends.REGISTRY.items():
             if adapter.reply_only:

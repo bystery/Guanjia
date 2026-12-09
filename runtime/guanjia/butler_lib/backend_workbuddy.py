@@ -196,7 +196,7 @@ def _models(region: str, pool: list) -> tuple:
 
 
 def _run(default_config: str | None, cli: InstallPath, prompt: str, cwd: Path, run_dir: Path,
-         profile: ExecutionProfile, timeout_s: int | None, *, backend: str, region: str) -> DispatchReceipt:
+         profile: ExecutionProfile, timeout_s: int | None, *, region: str) -> DispatchReceipt:
     entry = profile["accountEntry"]
     if default_config and not entry.get("configSrc"):
         entry = {**entry, "configSrc": default_config}
@@ -207,8 +207,7 @@ def _run(default_config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
     command = [NODE.require(), *node_preload_args(), cli.require()]
     env = dict(_credential_env(), CODEBUDDY_FORCE_LITE_WB_BUNDLE="1", CODEBUDDY_IS_SANDBOX="1",
                CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS="1")
-    receipt = workbuddy_session.run(command, env, prompt, cwd, run_dir, profile, timeout_s)
-    return workbuddy_session.confirm_session_status(receipt, backend, profile["account"])
+    return workbuddy_session.run(command, env, prompt, cwd, run_dir, profile, timeout_s)
 
 
 def _credential_refusal(status: dict) -> dict:
@@ -218,7 +217,7 @@ def _credential_refusal(status: dict) -> dict:
 
 
 def _backend(name: str, region: str, account: str, config: str | None, cli: InstallPath) -> Backend:
-    run = partial(_run, config, cli, backend=name, region=region)
+    run = partial(_run, config, cli, region=region)
     return Backend(run, partial(_models, region),
                    (config,) if config else (), None, _PERMISSION,
                    permission_options=(("full", "bypassPermissions · -y"), ("accept-edits", "acceptEdits")),

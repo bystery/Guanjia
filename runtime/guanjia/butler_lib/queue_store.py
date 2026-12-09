@@ -137,19 +137,10 @@ def reserve_launch(conn, backend: str, account: str, planned: float) -> None:
     )
 
 
-def workbuddy_session_failure_key(backend: str, account: str) -> str:
-    return f"workbuddy.session-failures.{backend}.{account}"
-
-
 def reset_account_state(conn, backend: str, account: str) -> None:
     conn.execute(
         "DELETE FROM main.account_states WHERE backend = ? AND account = ?", (backend, account)
     )
-    if backend in ("workbuddy", "workbuddy_ai"):
-        conn.execute(
-            "DELETE FROM kv_settings WHERE key = ?",
-            (workbuddy_session_failure_key(backend, account),),
-        )
 
 
 def slot_counts(conn, *, excluding: str | None = None) -> dict:
