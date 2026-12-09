@@ -130,14 +130,6 @@ def _multiplier(raw) -> float | None:
     return None
 
 
-def _parse_int_id(raw) -> int | None:
-    if type(raw) is int:
-        return raw
-    if isinstance(raw, str) and raw.strip().isdigit():
-        return int(raw.strip())
-    return None
-
-
 def _display_name(model_name: str, meta: dict) -> str:
     ext = meta.get("extendedInfo") if isinstance(meta.get("extendedInfo"), dict) else {}
     return str(meta.get("description") or ext.get("shortName") or "").strip() or model_name
@@ -221,16 +213,14 @@ def _fetch_models(token: str) -> tuple[list[dict], list[dict]]:
         return [], [meta_diag]
     for item in type_rows:
         model_name = str(item.get("modelTypeName") or "").strip()
-        model_type = _parse_int_id(item.get("catPawModelType"))
-        if model_type is None:
-            model_type = _parse_int_id(item.get("modelTypeId"))
-        if not model_name or model_type is None:
+        model_type = item.get("modelTypeId")
+        if not model_name or type(model_type) is not int:
             continue
         models.append(_model_record(
             model_name,
             model_type,
             meta=item,
-            selectable=item.get("supportAgent") is not False,
+            selectable=True,
             support_image=bool(item.get("supportImage")),
             support_thinking=_supports_thinking(item),
         ))

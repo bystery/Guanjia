@@ -273,7 +273,6 @@ class MiaoshouBackendContractTests(unittest.TestCase):
                 "data": [
                     {
                         "modelTypeName": "glm-5.4",
-                        "catPawModelType": "10002620",
                         "description": "GLM-5.4",
                         "supportImage": True,
                         "modelTypeId": 10002620,
@@ -282,7 +281,6 @@ class MiaoshouBackendContractTests(unittest.TestCase):
                     },
                     {
                         "modelTypeName": "minimax-m3.1-flash",
-                        "catPawModelType": None,
                         "description": "MiniMax-M3.1-Flash",
                         "supportImage": False,
                         "modelTypeId": 10002518,
@@ -291,7 +289,6 @@ class MiaoshouBackendContractTests(unittest.TestCase):
                     },
                     {
                         "modelTypeName": "auto",
-                        "catPawModelType": "0",
                         "description": "Auto",
                         "supportImage": False,
                         "modelTypeId": 0,
