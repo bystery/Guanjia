@@ -27,10 +27,10 @@ ADMISSION_REFRESH_S = 20.0
 
 DEFAULT_MAX_CONCURRENCY = store.DEFAULT_MAX_CONCURRENCY
 DEFAULT_MAX_ACCOUNT_IN_FLIGHT = store.DEFAULT_MAX_ACCOUNT_IN_FLIGHT
-MAX_FAILS = 3
+ACCOUNT_MAX_FAILS = 2
+MODEL_MAX_FAILS = 2
 SKIP_12H_S = 12 * 3600.0
 RATE_LIMIT_DEFAULT_S = 45.0
-RATE_LIMIT_MAX_S = 1800.0
 LAUNCH_GAP_S = 1.5
 
 STATUS_ACTIVE = store.STATUS_ACTIVE
@@ -609,6 +609,7 @@ def record_outcome(
     reset_at: float | None = None,
     reason: str = "",
     model_scoped: bool = False,
+    auth_invalid: bool = False,
 ) -> dict:
     backend = _require_backend(backend)
     account = store.require_str(account, "account")
@@ -641,7 +642,7 @@ def record_outcome(
                 raise ValueError(f"{category} 必须提供有效 model")
             until = 0.0
             if category == "rate_limited":
-                delay = min(RATE_LIMIT_MAX_S, retry_after_s or RATE_LIMIT_DEFAULT_S)
+                delay = retry_after_s or RATE_LIMIT_DEFAULT_S
                 until = now + delay * random.uniform(0.75, 1.25)
             elif valid_reset_epoch(reset_at, now):
                 until = reset_at + random.uniform(1.0, 15.0)
@@ -649,14 +650,14 @@ def record_outcome(
             elif astate["modelSkippedUntil"].get(model_id, 0) <= now:
                 times = failures.setdefault(model_key, [])
                 times.append(now)
-                if len(times) >= MAX_FAILS:
+                if len(times) >= MODEL_MAX_FAILS:
                     until = now + SKIP_12H_S * random.uniform(0.75, 1.25)
             if until > 0:
                 astate["modelSkippedUntil"][model_id] = max(until, astate["modelSkippedUntil"].get(model_id, 0))
             if astate["skippedUntil"] <= now and astate["busyUntil"] <= now:
                 astate["skipReason"] = reason or "模型暂不可用"
         elif category == "rate_limited":
-            delay = min(RATE_LIMIT_MAX_S, retry_after_s or RATE_LIMIT_DEFAULT_S)
+            delay = retry_after_s or RATE_LIMIT_DEFAULT_S
             astate["busyUntil"] = max(astate["busyUntil"], now + delay * random.uniform(0.75, 1.25))
             if astate["skippedUntil"] <= now:
                 astate["skipReason"] = reason or "触发速率限制"
@@ -672,7 +673,7 @@ def record_outcome(
             times = failures.setdefault("account", [])
             times.append(now)
             astate["skipReason"] = reason or "账号不可用"
-            if len(times) >= MAX_FAILS and astate["skippedUntil"] <= now:
+            if (auth_invalid or len(times) >= ACCOUNT_MAX_FAILS) and astate["skippedUntil"] <= now:
                 astate["skippedUntil"] = now + SKIP_12H_S
         store.save_account_state(conn, backend, account, astate)
         return _account_doc(conn, backend, account, astate, now)

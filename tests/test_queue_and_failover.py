@@ -210,14 +210,19 @@ class QueueAndRotationTests(unittest.TestCase):
             second = dispatch_queue.record_outcome(
                 backend, account, category="model_unavailable", model=model)
             self.assertEqual(second["modelFailCount"].get(mid), 2)
-            self.assertEqual(second["modelSkippedUntil"], {})
+            self.assertLessEqual(NOW + TWELVE_H * 0.75, second["modelSkippedUntil"][mid])
+            self.assertLessEqual(second["modelSkippedUntil"][mid], NOW + TWELVE_H * 1.25)
+            self.assertEqual(dispatch_queue.skipped_models(backend, account)[mid], second["modelSkippedUntil"][mid])
 
-            third = dispatch_queue.record_outcome(
+            first_other = dispatch_queue.record_outcome(
+                backend, account, category="model_unavailable", model="M3")
+            self.assertEqual(first_other["modelFailCount"].get("m3"), 1)
+            self.assertNotIn("m3", first_other["modelSkippedUntil"])
+
+            during_skip = dispatch_queue.record_outcome(
                 backend, account, category="model_unavailable", model=model)
-            self.assertEqual(third["modelFailCount"].get(mid), 3)
-            self.assertLessEqual(NOW + TWELVE_H * 0.75, third["modelSkippedUntil"][mid])
-            self.assertLessEqual(third["modelSkippedUntil"][mid], NOW + TWELVE_H * 1.25)
-            self.assertEqual(dispatch_queue.skipped_models(backend, account)[mid], third["modelSkippedUntil"][mid])
+            self.assertEqual(during_skip["modelFailCount"].get(mid), 2)
+            self.assertEqual(during_skip["modelSkippedUntil"][mid], second["modelSkippedUntil"][mid])
 
             reset = NOW + 7200
             observed = dispatch_queue.record_outcome(
@@ -225,6 +230,14 @@ class QueueAndRotationTests(unittest.TestCase):
             self.assertEqual(observed["modelFailCount"]["m2"], 0)
             self.assertLessEqual(reset + 1, observed["modelSkippedUntil"]["m2"])
             self.assertLessEqual(observed["modelSkippedUntil"]["m2"], reset + 15)
+
+    def test_record_outcome_auth_invalid_skips_immediately(self):
+        backend, account = "codex", "acct-auth-invalid"
+        with self._frozen_clock():
+            first = dispatch_queue.record_outcome(
+                backend, account, category="account_unavailable", auth_invalid=True)
+            self.assertEqual(first["status"], dispatch_queue.STATUS_SKIPPED_12H)
+            self.assertAlmostEqual(first["skippedUntil"], NOW + TWELVE_H, delta=1.0)
 
     def test_record_outcome_rate_limited(self):
         backend, account = "codex", "acct-rate"
@@ -235,11 +248,12 @@ class QueueAndRotationTests(unittest.TestCase):
             self.assertLessEqual(NOW + 3.75, first["busyUntil"])
             self.assertLessEqual(first["busyUntil"], NOW + 6.25)
 
+            # 上游要求等 2 小时时照办，不再封顶 30 分钟。
             upper = dispatch_queue.record_outcome(
                 "codex", "acct-rate-upper", category="rate_limited",
-                retry_after_s=999)
-            self.assertLessEqual(NOW + 999 * 0.75, upper["busyUntil"])
-            self.assertLessEqual(upper["busyUntil"], NOW + 999 * 1.25)
+                retry_after_s=7200)
+            self.assertLessEqual(NOW + 7200 * 0.75, upper["busyUntil"])
+            self.assertLessEqual(upper["busyUntil"], NOW + 7200 * 1.25)
             for _ in range(2):
                 result = dispatch_queue.record_outcome(
                     backend, account, category="rate_limited", retry_after_s=5)
@@ -288,11 +302,11 @@ class QueueAndRotationTests(unittest.TestCase):
             self.assertEqual(mixed["skippedUntil"], 0.0)
             self.assertNotEqual(mixed["status"], dispatch_queue.STATUS_SKIPPED_12H)
 
-            dispatch_queue.record_outcome(backend, account, category="account_unavailable")
-            third = dispatch_queue.record_outcome(
+            second = dispatch_queue.record_outcome(
                 backend, account, category="account_unavailable")
-            self.assertEqual(third["status"], dispatch_queue.STATUS_SKIPPED_12H)
-            self.assertAlmostEqual(third["skippedUntil"], NOW + TWELVE_H, delta=1.0)
+            self.assertEqual(second["accountFailCount"], 2)
+            self.assertEqual(second["status"], dispatch_queue.STATUS_SKIPPED_12H)
+            self.assertAlmostEqual(second["skippedUntil"], NOW + TWELVE_H, delta=1.0)
 
     def test_earlier_waiter_reserves_one_account_slot(self):
         """单号并发 X=2：同账号两个空闲槽应同时放行两个排队者，不能整账号拉黑。"""

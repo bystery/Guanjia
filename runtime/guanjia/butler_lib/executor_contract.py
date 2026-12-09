@@ -57,15 +57,18 @@ _MODEL_UNAVAILABLE_CODES = frozenset({
     "E_MODEL_NOT_ALLOWED",
 })
 
-# 明确判为"账号不可用"的原生错误码（各后端特有码由 Backend.account_unavailable_codes 注入）。
-_ACCOUNT_UNAVAILABLE_CODES = frozenset({
+# 登录凭据/身份已确认失效：不累计，首次即进入 12h 跳过。
+_ACCOUNT_AUTH_INVALID_CODES = frozenset({
     "E_ACCOUNT_AUTH_REQUIRED",
     "E_ACCOUNT_UNAVAILABLE",
     "E_ACCOUNT_IDENTITY_UNVERIFIED",
     "E_MANAGED_ACCOUNT_CHANGED",
     "E_MANAGED_ACCOUNT_CONFIG_REQUIRED",
-    "E_ZCODE_GUARD_IO",
 })
+
+# 明确判为"账号不可用"的原生错误码（各后端特有码由 Backend.account_unavailable_codes 注入）。
+# E_ZCODE_GUARD_IO 是本地状态读写失败而非登录失效，仍按次数累计。
+_ACCOUNT_UNAVAILABLE_CODES = _ACCOUNT_AUTH_INVALID_CODES | frozenset({"E_ZCODE_GUARD_IO"})
 
 # 本轮未送达，执行者的能力或环境无法承接，不计入账号失败。
 _EXECUTOR_REFUSAL_CODES = frozenset({
@@ -111,6 +114,8 @@ class TurnOutcome:
     has_side_effect: bool = False
     reason: str = ""
     reset_at: float | None = None
+    # 登录凭据/身份已确认失效，账号状态不累计直接跳过。
+    auth_invalid: bool = False
 
     def __post_init__(self) -> None:
         if self.category not in ALL_CATEGORIES:
@@ -246,4 +251,5 @@ def outcome_from_receipt(
         has_side_effect=has_side_effect,
         reason=reason,
         reset_at=reset if category == CATEGORY_MODEL_UNAVAILABLE else None,
+        auth_invalid=code in _ACCOUNT_AUTH_INVALID_CODES,
     )

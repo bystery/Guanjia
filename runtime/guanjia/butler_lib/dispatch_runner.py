@@ -507,6 +507,7 @@ def orchestrate_order(
             dispatch_queue.record_outcome(
                 backend, account, category=category, model=model, retry_after_s=outcome.retry_after_s,
                 reset_at=outcome.reset_at, reason=_outcome_reason(outcome, receipt), model_scoped=model_limited,
+                auth_invalid=outcome.auth_invalid,
             )
         if outcome.has_side_effect or category == CATEGORY_TASK_FAILED or state != contract.NOT_SENT:
             receipt.setdefault("error_code", "E_TASK_FAILED")
