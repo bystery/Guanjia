@@ -48,13 +48,25 @@ ACTIVITY_FILES = (
 _TIMEOUT_ERRORS = {
     "idle": (
         IDLE_ERROR_CODE,
-        "执行进程被本地看门狗收尾，非执行者失败；已有产物可验收"
-        "（空闲超时，勿整单重派，可继续查询同一 runId）",
+        "本地看门狗检测到空闲超时并已中止执行进程（不会自动恢复）；"
+        "如有改动已保存至 task.diff，请核对已有改动与部分回复后决定是否重新派工",
     ),
     "max": (
         MAX_ERROR_CODE,
-        "执行进程被本地看门狗收尾，非执行者失败；已有产物可验收"
-        "（超出绝对运行上限，勿整单重派，可继续查询同一 runId）",
+        "本地看门狗检测到超出绝对运行上限并已中止执行进程（不会自动恢复）；"
+        "如有改动已保存至 task.diff，请核对已有改动与部分回复后决定是否重新派工",
+    ),
+}
+_WEB_TIMEOUT_ERRORS = {
+    "idle": (
+        IDLE_ERROR_CODE,
+        "执行进程被本地看门狗收尾（空闲超时），网页端可能仍在生成；"
+        "勿整单重派，可继续查询同一 runId 等待自动对账",
+    ),
+    "max": (
+        MAX_ERROR_CODE,
+        "执行进程被本地看门狗收尾（超出绝对运行上限），网页端可能仍在生成；"
+        "勿整单重派，可继续查询同一 runId 等待自动对账",
     ),
 }
 
@@ -96,12 +108,25 @@ def activity_epoch(run_dir: Path) -> float | None:
     return max(activity, default=None)
 
 
-def build_timeout_chain(order: dict, run_dir: Path, kind: str, elapsed_s: float) -> dict:
-    error_code, message = _TIMEOUT_ERRORS[kind]
+def build_timeout_chain(
+    order: dict,
+    run_dir: Path,
+    kind: str,
+    elapsed_s: float,
+    *,
+    backend: str | None = None,
+    reconcilable: bool | None = None,
+    delivery_uncertain: bool = True,
+) -> dict:
+    effective_backend = backend or order.get("backend") or order.get("pinnedBackend")
+    if reconcilable is None:
+        reconcilable = effective_backend in dispatch_queue.DIRECT_WEB_BACKENDS
+    error_code, message = (_WEB_TIMEOUT_ERRORS if reconcilable else _TIMEOUT_ERRORS)[kind]
     text, read_error = read_native_reply_preview(run_dir)
     receipt = {
         "accepted": False,
-        "dispatchState": "unknown",
+        "backend": effective_backend,
+        "dispatchState": "unknown" if reconcilable else "failed",
         "error_code": error_code,
         "error": message,
         "reply": text,
@@ -110,15 +135,18 @@ def build_timeout_chain(order: dict, run_dir: Path, kind: str, elapsed_s: float)
         "replyComplete": False,
         "streamChars": len(text),
     }
+    if delivery_uncertain:
+        receipt["deliveryUncertain"] = True
     if read_error is not None:
         receipt["partialReplyReadError"] = read_error
     return {
         "runId": order.get("runId"),
         "requestId": order.get("requestId"),
-        "backend": order.get("backend"),
+        "backend": effective_backend,
         "order": order,
         "accepted": False,
         "error": error_code,
+        "deliveryUncertain": delivery_uncertain,
         "receipt": receipt,
         "timeout": {"kind": kind, "elapsedSeconds": int(max(0.0, elapsed_s))},
         "processCleanup": {"by": "watchdog", "kind": kind},
@@ -127,13 +155,28 @@ def build_timeout_chain(order: dict, run_dir: Path, kind: str, elapsed_s: float)
 
 def write_timeout_result(run_dir: Path, order: dict, timeout: run_control.RunTimedOut) -> dict:
     run_id = order["runId"]
-    chain = build_timeout_chain(order, run_dir, timeout.kind, timeout.elapsed_s)
-    if timeout.workspace is not None:
-        chain["workspace"] = timeout.workspace
     with runs_store.db.transaction() as conn:
+        row = runs_store.get(run_id, conn=conn)
         latest = runs_store.latest_attempt(run_id, conn=conn)
         attempt_id = latest["attempt_id"] if latest is not None else None
-        if runs_store.finish(conn, run_id, chain, attempt_id=attempt_id, provisional=True):
+        effective_order = runs_store.order_of(row) if row is not None else order
+        effective_backend = ((row["backend"] if row is not None else None)
+                             or effective_order.get("backend")
+                             or effective_order.get("pinnedBackend"))
+        reconcilable = effective_backend in dispatch_queue.DIRECT_WEB_BACKENDS
+        uncertain = latest is not None and latest["delivery"] in ("maybe_sent", "confirmed")
+        chain = build_timeout_chain(
+            effective_order,
+            run_dir,
+            timeout.kind,
+            timeout.elapsed_s,
+            backend=effective_backend,
+            reconcilable=reconcilable,
+            delivery_uncertain=uncertain,
+        )
+        if timeout.workspace is not None:
+            chain["workspace"] = timeout.workspace
+        if runs_store.finish(conn, run_id, chain, attempt_id=attempt_id, provisional=reconcilable):
             runs_store.add_event(conn, run_id, "watchdog", chain["timeout"])
             return chain
         previous = runs_store.result_of(runs_store.get(run_id, conn=conn))
@@ -260,13 +303,18 @@ def _execution_profile(adapter, options: dict, account) -> dict:
 
 
 _MODEL_SELECTION_MESSAGE = "未发现可派工模型，请在管家面板刷新目录并选择模型。"
+_LOCAL_MODEL_REFUSAL_CODES = frozenset({"E_MODEL_NOT_ALLOWED", "E_ACCOUNT_MODEL_UNAVAILABLE"})
+
+
+def _model_until(cooldowns: dict, model: str) -> float:
+    from butler_lib.dispatch_contract import normalize_model_id
+
+    until = cooldowns.get(model, cooldowns.get(normalize_model_id(model)))
+    return float(until or 0)
 
 
 def _model_skipped(skipped: dict, model: str) -> bool:
-    from butler_lib.dispatch_contract import normalize_model_id
-
-    until = skipped.get(model, skipped.get(normalize_model_id(model)))
-    return float(until or 0) > time.time()
+    return _model_until(skipped, model) > time.time()
 
 
 def _attachment_error(attachments) -> dict | None:
@@ -475,18 +523,28 @@ def orchestrate_order(
 
     exhausted_models: dict[tuple[str, str], set[str]] = {}
 
-    def _run_model(account: str, entry: dict):
-        skipped = dispatch_queue.skipped_models(backend, account)
+    def _run_model(account: str, entry: dict, *, bound: bool = False):
+        hard_skipped, soft_busy = dispatch_queue.model_cooldowns(backend, account)
         rejected = exhausted_models.setdefault((backend, account), set())
         inherited = order.get("model") if order.get("managedSession") and order.get("nativeSessionId") else None
+        policy = None if inherited else executor_policy.read(backend)
         models = ([inherited] if inherited else
-                  catalog.dispatch_models(backend, executor_policy.read(backend), account=account, cache_only=True))
+                  catalog.dispatch_models(backend, policy, account=account, cache_only=True))
         if not models:
             missing_models.add(backend)
-        available = [model for model in models
-                     if not _model_skipped(skipped, model) and contract.normalize_model_id(model) not in rejected]
-        if not available:
+            if not inherited and not catalog.dispatch_models(backend, policy, cache_only=True):
+                return ("transfer", CATEGORY_EXECUTOR_UNAVAILABLE)
+        non_hard = [model for model in models
+                    if not _model_skipped(hard_skipped, model) and contract.normalize_model_id(model) not in rejected]
+        if not non_hard:
             return ("transfer", CATEGORY_MODEL_UNAVAILABLE)
+        available = [model for model in non_hard if not _model_skipped(soft_busy, model)]
+        if not available:
+            earliest = min(_model_until(soft_busy, model) for model in non_hard)
+            wait_s = max(1.0, min(120.0, earliest - time.time()))
+            if bound or rejected:
+                return ("defer", wait_s)
+            return ("transfer", CATEGORY_RATE_LIMITED)
         if runs_store.cancel_requested(run_dir.name):
             return _cancel_terminal()
 
@@ -502,8 +560,13 @@ def orchestrate_order(
             return _final(receipt, accepted=True)
         state = contract.dispatch_state(receipt)
         model_limited = category == CATEGORY_RATE_LIMITED and model_scoped_only(receipt)
-        if category in (CATEGORY_ACCOUNT_UNAVAILABLE, CATEGORY_MODEL_UNAVAILABLE,
-                        CATEGORY_RATE_LIMITED, CATEGORY_TRANSIENT):
+        local_model_refusal = (
+            category == CATEGORY_MODEL_UNAVAILABLE
+            and receipt.get("error_code") in _LOCAL_MODEL_REFUSAL_CODES
+        )
+        if (category in (CATEGORY_ACCOUNT_UNAVAILABLE, CATEGORY_MODEL_UNAVAILABLE,
+                         CATEGORY_RATE_LIMITED, CATEGORY_TRANSIENT)
+                and not local_model_refusal):
             dispatch_queue.record_outcome(
                 backend, account, category=category, model=model, retry_after_s=outcome.retry_after_s,
                 reset_at=outcome.reset_at, reason=_outcome_reason(outcome, receipt), model_scoped=model_limited,
@@ -515,11 +578,15 @@ def orchestrate_order(
         if category == CATEGORY_QUEUED:
             delay = outcome.retry_after_s if outcome.retry_after_s is not None else 15.0
             return ("defer", min(delay, 120.0))
-        if category == CATEGORY_MODEL_UNAVAILABLE or model_limited:
+        if category == CATEGORY_MODEL_UNAVAILABLE:
             rejected.add(contract.normalize_model_id(model))
             if len(available) > 1:
                 return ("next_model", None)
-            category = CATEGORY_MODEL_UNAVAILABLE
+            return ("transfer", CATEGORY_MODEL_UNAVAILABLE)
+        if model_limited:
+            if len(available) > 1:
+                return ("next_model_soft", None)
+            return ("transfer", CATEGORY_RATE_LIMITED)
         return ("transfer", category)
 
     def _run_web() -> dict:
@@ -596,6 +663,8 @@ def orchestrate_order(
                         queue_event("catalog_refresh_failed", backend=candidate,
                                     diagnostics=sanitize_obj(directory["diagnostics"]))
                     prepared_backends.add(candidate)
+                    poll.snapshot = None
+                    poll.refresh_at = 0
                     dispatch_queue.resume_prepared(run_id)
                     continue
                 if state == "evicted":
@@ -625,7 +694,6 @@ def orchestrate_order(
                     continue
                 if state != "launch":
                     raise ValueError(f"E_BAD_REPICK_STATE: repick_slot 返回非法 state: {state!r}")
-                prepared_backends.clear()
                 new_backend, account = decision["backend"], decision["account"]
                 next_model_account = last_wait = None
                 if opt_err := _sync_order_for_backend(new_backend, account):
@@ -651,7 +719,7 @@ def orchestrate_order(
                 elif remaining > 0:
                     kind, value = "defer", remaining
                 else:
-                    result = _run_model(account, entry)
+                    result = _run_model(account, entry, bound=bool(bound))
                     if isinstance(result, dict):
                         return result
                     kind, value = result
@@ -660,7 +728,12 @@ def orchestrate_order(
                             errorCode=attempts[-1].get("error_code") if attempts else None)
                 if kind == "next_model":
                     next_model_account = (backend, account)
-                    dispatch_queue.defer_slot(run_id, 0, pinned_backend=pinned_backend, pinned_account=bound)
+                    continue
+                if kind == "next_model_soft":
+                    total_soft_retries += 1
+                    if total_soft_retries >= _MAX_TOTAL_SOFT_RETRIES:
+                        return _final(attempts[-1], accepted=False)
+                    next_model_account = (backend, account)
                     continue
                 if kind == "defer":
                     queue_defers += 1
@@ -675,9 +748,14 @@ def orchestrate_order(
                     counts = account_soft_fails.setdefault((backend, account), {})
                     counts[value] = counts.get(value, 0) + 1
                     if total_soft_retries >= _MAX_TOTAL_SOFT_RETRIES or (bound and counts[value] >= cap):
-                        return _final(attempts[-1], accepted=False)
+                        return _final(attempts[-1], accepted=False) if attempts else _terminal(
+                            contract.RATE_LIMITED, "账号模型处于临时限流冷却中", account=account
+                        )
                     if bound:
                         busy_until = dispatch_queue.account_skip_state(backend, account)["busyUntil"]
+                        if attempts and attempts[-1].get("model"):
+                            norm_model = contract.normalize_model_id(attempts[-1]["model"])
+                            busy_until = max(busy_until, dispatch_queue.skipped_models(backend, account).get(norm_model, 0.0))
                         wait_s = max(1.0, min(120.0, busy_until - time.time()))
                         queue_event("retry_wait", backend=backend, account=account, delay=wait_s)
                         dispatch_queue.defer_slot(run_id, wait_s, pinned_backend=pinned_backend, pinned_account=bound)

@@ -13,16 +13,22 @@ _ID = re.compile(r"w-butler-[a-f0-9]{32}")
 
 
 def read_order(root: Path, run_id: str) -> dict:
-    row = runs_store.get(run_id)
-    if row is None:
-        return {}
-    order = runs_store.order_of(row)
-    if row["backend"]:
-        order["backend"] = row["backend"]
-    if row["account"]:
-        order["account"] = row["account"]
+    with db.connect() as conn:
+        row = runs_store.get(run_id, conn=conn)
+        if row is None:
+            return {}
+        order = runs_store.order_of(row)
+        session = runs_store.session(conn, row["session_key"]) if row["session_key"] else None
+    backend = (row["backend"] or order.get("backend") or order.get("pinnedBackend")
+               or (session["backend"] if session is not None else None))
+    account = (row["account"] or order.get("account") or order.get("pinnedAccount")
+               or (session["account"] if session is not None else None))
+    if backend:
+        order["backend"] = backend
+    if account:
+        order["account"] = account
     if row["session_key"]:
-        order["managedAccount"] = order.get("managedAccount") or row["account"]
+        order["managedAccount"] = order.get("managedAccount") or account
     return order
 
 
@@ -52,6 +58,10 @@ def resumable_turn(root: Path, previous: dict, *, conn=None) -> tuple[dict, str]
         if any(stored.get(key) != order.get(key) for key in keys) or not same_cwd(stored.get("cwd"), order.get("cwd")):
             break
         receipt = runs_store.decode(row["receipt_json"]) or {}
+        meta = runs_store.decode(row["result_meta_json"]) or {}
+        if (row["error_code"] == "E_WORKCOPY_CONFLICT"
+                or (isinstance(meta.get("workspace"), dict) and meta["workspace"].get("state") == "conflict")):
+            break
         state = receipt.get("dispatchState")
         cancelled_before_send = state == "cancelled" and receipt.get("error_code") == "E_CANCELLED_BEFORE_SEND"
         if state == "completed" or (state == "cancelled" and not cancelled_before_send):

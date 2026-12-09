@@ -1,6 +1,7 @@
 """Outbox-safe orphan settlement and read-only workflow reconciliation."""
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 
@@ -51,6 +52,7 @@ def settle_runs(root: Path, *, run_ids=None, now=None) -> dict:
         stalled = runs_store.observation(previous, now=now)["stalled"]
         if not (dead or stalled):
             continue
+        abandon_target = None
         with db.transaction() as conn:
             row = runs_store.get(run_id, conn=conn)
             if row is None or row["finished_at"] is not None:
@@ -70,10 +72,6 @@ def settle_runs(root: Path, *, run_ids=None, now=None) -> dict:
             attempt = runs_store.latest_attempt(run_id, conn=conn)
             chain = _orphan_chain(row, attempt)
             order = runs_store.order_of(row)
-            if row["runner_pid"] and workcopy.uses_workspace(order):
-                delivery = workcopy.abandon(order, runs_store.directory(row), conn=conn)
-                if delivery is not None:
-                    chain["workspace"] = delivery
             attempt_id = attempt["attempt_id"] if attempt is not None else None
             if runs_store.finish(conn, run_id, chain, attempt_id=attempt_id, at=now):
                 queue_store.remove_pending(conn, run_id)
@@ -82,6 +80,31 @@ def settle_runs(root: Path, *, run_ids=None, now=None) -> dict:
                 report["dead_runner_repaired"] += 1
                 if row["cancel_state"]:
                     report["cancel_repaired"] += 1
+                if row["runner_pid"] and workcopy.uses_workspace(order):
+                    abandon_target = (order, runs_store.directory(row))
+        if abandon_target is not None:
+            abandon_order, abandon_dir = abandon_target
+            try:
+                delivery = workcopy.abandon(abandon_order, abandon_dir)
+            except Exception as exc:
+                print(f"guanjia: workcopy abandon {run_id} failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                delivery = {
+                    "cleanup": {
+                        "state": "failed",
+                        "error": "E_WORKCOPY_ABANDON",
+                        "detail": f"{type(exc).__name__}: {exc}",
+                    }
+                }
+            if delivery is not None:
+                with db.transaction() as conn:
+                    settled = runs_store.get(run_id, conn=conn)
+                    if settled is not None:
+                        meta = runs_store.decode(settled["result_meta_json"]) or {}
+                        meta["workspace"] = delivery
+                        conn.execute(
+                            "UPDATE runs SET result_meta_json=?, updated_at=? WHERE run_id=?",
+                            (runs_store.encode(meta), time.time(), run_id),
+                        )
     return report
 
 

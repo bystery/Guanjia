@@ -19,7 +19,7 @@ function showLoginControls(job) {
   addAccount.disabled = Boolean(job) || !canConnect || !form?.browserLogin;
   checkLogin.hidden = !job || job.state === "save_failed";
   retryLoginSave.hidden = job?.state !== "save_failed";
-  cancelLogin.hidden = !pending;
+  cancelLogin.hidden = !(pending || job?.state === "save_failed");
   loginExpiry.hidden = !pending || !job.expiresAt;
   if (link) {
     const url = new URL(job.loginUrl);

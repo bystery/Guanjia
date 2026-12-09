@@ -484,9 +484,10 @@ def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfil
     if error:
         return error
     entry = profile["accountEntry"]
-    fingerprint = "zcode-profile:" + native_home.name
+    profile_fp = "zcode-profile:" + native_home.name
+    fingerprint = entry.get("identityDigest") or profile_fp
     resume = profile.get("nativeSessionId")
-    if resume and profile.get("managedCredentialFingerprint") != fingerprint:
+    if resume and profile.get("managedCredentialFingerprint") not in (fingerprint, profile_fp):
         return not_sent_refusal("E_MANAGED_ACCOUNT_CHANGED",
                                 managedCredentialFingerprint=fingerprint,
                                 error="续接轮次的播种凭据与上一轮指纹不一致，拒绝在换号的原生会话上续聊。")
@@ -736,7 +737,8 @@ def _quota(entry: dict, *, plan_only: bool = False) -> dict:
 _LOGIN_CHOICES = tuple(
     (family, label, BrowserLogin(partial(_login_launch, family=family),
                                  partial(_login_url, family=family),
-                                 partial(_confirm_login, family=family), failure_message=_login_failure))
+                                 partial(_confirm_login, family=family), failure_message=_login_failure,
+                                 timeout_s=300 if family == "zai" else 600))
     for family, label in (("bigmodel", "BigModel"), ("zai", "Z.ai"))
 )
 

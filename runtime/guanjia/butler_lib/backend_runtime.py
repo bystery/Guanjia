@@ -174,15 +174,20 @@ def _special_outcome_code(receipt: dict) -> str | None:
 
     只读识别，不改写原回执；其余分类一律交 executor_contract.outcome_from_receipt。
     """
-    if executor_contract.model_scoped_only(receipt):
-        return "E_ACCOUNT_MODEL_UNAVAILABLE"
-    native = receipt.get("nativeError")
-    if isinstance(native, dict):
-        data = native.get("data")
-        if executor_contract.model_scoped_only(native) or (
-            isinstance(data, dict) and executor_contract.model_scoped_only(data)
-        ):
+    is_rate_limit = (
+        receipt.get("error_code") == executor_contract.RATE_LIMITED
+        or executor_contract._has_429_marker(receipt)
+    ) and receipt.get("quotaKind") != "exhausted" and receipt.get("error_code") != executor_contract.QUOTA_EXHAUSTED
+    if not is_rate_limit:
+        if executor_contract.model_scoped_only(receipt):
             return "E_ACCOUNT_MODEL_UNAVAILABLE"
+        native = receipt.get("nativeError")
+        if isinstance(native, dict):
+            data = native.get("data")
+            if executor_contract.model_scoped_only(native) or (
+                isinstance(data, dict) and executor_contract.model_scoped_only(data)
+            ):
+                return "E_ACCOUNT_MODEL_UNAVAILABLE"
     if any(receipt.get(key) in (401, "401") for key in _AUTH_STATUS_KEYS):
         return "E_ACCOUNT_AUTH_REQUIRED"
     if receipt.get("credentialStatus") in _AUTH_STATES:

@@ -15,6 +15,7 @@ from butler_lib import (
     managed_cli,
     orders,
     parent_chain,
+    process_identity,
     queue_store,
     recovery,
     runs_store,
@@ -330,8 +331,8 @@ def _submit_dispatch(ctx: McpContext, order: dict, previous: dict | None, *,
     pinned_backend = backend_name(order.get("pinnedBackend"))
     pinned_account = order.get("pinnedAccount")
     if previous is not None:
-        pinned_backend = backend_name(previous.get("backend"))
-        pinned_account = previous.get("managedAccount") or previous.get("account")
+        pinned_backend = backend_name(previous.get("backend") or previous.get("pinnedBackend"))
+        pinned_account = previous.get("managedAccount") or previous.get("account") or previous.get("pinnedAccount")
         if not pinned_backend or not pinned_account:
             raise _continue_error("E_MANAGED_IDENTITY_UNVERIFIED")
         order.update(pinnedBackend=pinned_backend, pinnedAccount=pinned_account)
@@ -452,23 +453,30 @@ def _tool_stop(ctx: McpContext, args: dict) -> dict:
         latest = runs_store.latest_attempt(run_id, conn=conn)
         attempt_id = latest["attempt_id"] if latest is not None else None
         pending = queue_store.remove_pending(conn, run_id)
-        if pending or (row["runner_pid"] is None and latest is None):
+        worker_alive = (
+            row["runner_pid"] is not None
+            and process_identity.is_alive(row["runner_pid"], row["runner_create_time"])
+        )
+        if pending and latest is not None and worker_alive:
+            stamp = runs_store.request_cancel(conn, run_id)
+        elif pending or (row["runner_pid"] is None and latest is None):
             runs_store.request_cancel(conn, run_id)
             runs_store.finish(conn, run_id, cancelled_chain(order), attempt_id=attempt_id)
             return {"runId": run_id, "cancelled": True, "fromQueue": True,
                     "note": "已取消排队任务，未发送任何执行者。"}
-        backend = row["backend"] or ""
-        if backend.endswith("_web"):
-            site = SITE_ADAPTERS.get(backend.removesuffix("_web"))
-            cap = getattr(site, "upload_capability", None)
-            if not isinstance(cap, dict) or not cap.get("cancellable"):
-                return {"runId": run_id, "stoppable": False, "reason": "cancel_unsupported",
-                        "advice": "该站点暂不支持取消，将等待其运行至终态。"}
         else:
-            if not order.get("managedSession"):
-                return {"runId": run_id, "stoppable": False, "reason": "execution_cancel_unavailable",
-                        "advice": "未启用托管会话，无法发送中断信号，请用 guanjia_result 查询终态。"}
-        stamp = runs_store.request_cancel(conn, run_id)
+            backend = row["backend"] or ""
+            if backend.endswith("_web"):
+                site = SITE_ADAPTERS.get(backend.removesuffix("_web"))
+                cap = getattr(site, "upload_capability", None)
+                if not isinstance(cap, dict) or not cap.get("cancellable"):
+                    return {"runId": run_id, "stoppable": False, "reason": "cancel_unsupported",
+                            "advice": "该站点暂不支持取消，将等待其运行至终态。"}
+            else:
+                if not order.get("managedSession"):
+                    return {"runId": run_id, "stoppable": False, "reason": "execution_cancel_unavailable",
+                            "advice": "未启用托管会话，无法发送中断信号，请用 guanjia_result 查询终态。"}
+            stamp = runs_store.request_cancel(conn, run_id)
     if stamp is None:
         return _stop_terminal_response(runs_store.get(run_id))
     with wait_budget(wait_s) as budget:

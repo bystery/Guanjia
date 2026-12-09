@@ -16,7 +16,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from . import antigravity_network
 from .antigravity_profile import TOKEN_FILE
-from .account_login import report_failure
+from .account_login import report_failure, retry_transient_http
 from .backend_runtime import NoRedirect as _NoRedirect, redact
 from .storage import write_json
 
@@ -67,15 +67,21 @@ def _json(request: Request) -> dict:
     return value
 
 def exchange(code: str, verifier: str, redirect: str, client: str, pairing: str) -> dict:
-    token = _json(Request(_TOKEN, data=urlencode({
-        "grant_type": "authorization_code", "code": code, "code_verifier": verifier,
-        "redirect_uri": redirect, "client_id": client, "client_secret": pairing,
-    }).encode("ascii"), headers={"Content-Type": "application/x-www-form-urlencoded"}))
+    token = retry_transient_http(
+        lambda: _json(Request(_TOKEN, data=urlencode({
+            "grant_type": "authorization_code", "code": code, "code_verifier": verifier,
+            "redirect_uri": redirect, "client_id": client, "client_secret": pairing,
+        }).encode("ascii"), headers={"Content-Type": "application/x-www-form-urlencoded"})),
+        delay_s=0.5,
+    )
     access, refresh, seconds = token.get("access_token"), token.get("refresh_token"), token.get("expires_in")
     if (not isinstance(access, str) or not access or not isinstance(refresh, str) or not refresh
             or type(seconds) is not int or not 0 < seconds <= 86_400):
         raise ValueError("授权响应缺少可保存的凭据")
-    identity = _json(Request(_IDENTITY, headers={"Authorization": "Bearer " + access}))
+    identity = retry_transient_http(
+        lambda: _json(Request(_IDENTITY, headers={"Authorization": "Bearer " + access})),
+        delay_s=0.5,
+    )
     email = identity.get("email")
     if identity.get("email_verified") is not True or not isinstance(email, str) or "@" not in email:
         raise ValueError("Google 未确认账号身份")
@@ -119,7 +125,7 @@ def browser_flow(directory: Path, client: str, pairing: str, *, timeout: int = 5
             except ValueError:
                 self.reply(400, "授权回调格式无效。")
                 return
-            if self.headers.get("Host") != host or parsed.path != "/oauth2callback":
+            if self.headers.get("Host") not in allowed_hosts or parsed.path != "/oauth2callback":
                 self.reply(404, "授权回调地址无效。")
                 return
             received = params.get("state", [])
@@ -149,7 +155,9 @@ def browser_flow(directory: Path, client: str, pairing: str, *, timeout: int = 5
             self.reply(200, "授权已核验，可以关闭此页并返回管家。")
 
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
-        host = f"localhost:{server.server_port}"
+        port = server.server_port
+        host = f"localhost:{port}"
+        allowed_hosts = frozenset((host, f"127.0.0.1:{port}", f"[::1]:{port}"))
         redirect = f"http://{host}/oauth2callback"
         server.timeout = 0.5
         print(_AUTHORIZE + "?" + urlencode({

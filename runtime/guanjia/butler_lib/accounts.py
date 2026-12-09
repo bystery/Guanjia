@@ -200,6 +200,23 @@ def _read_quota_observations(backend: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _carry_over_sessions(backend: str, old_dir: Path, new_dir: Path) -> None:
+    """Preserve isolated native session history when re-logging into the same account."""
+    rel_paths = {
+        "zcode": (Path(".zcode/v2/sessions"),),
+        "codex": (Path("sessions"),),
+    }.get(backend, ())
+    for rel in rel_paths:
+        src = old_dir / rel
+        dst = new_dir / rel
+        if src.is_dir() and not dst.exists():
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, dst)
+            except OSError:
+                pass
+
+
 def upsert_login_account(
     backend: str,
     defaults: list,
@@ -212,6 +229,7 @@ def upsert_login_account(
     digest = entry.get("identityDigest")
     uid = entry.get("uid")
     old_profile = None
+    in_flight = 0
     with db.transaction() as conn:
         pool = _read_pool_rows(conn, backend, defaults)
         existing = next(
@@ -232,6 +250,7 @@ def upsert_login_account(
 
         old_profile = existing.get("nativeProfile")
         target_account = str(existing["account"])
+        in_flight = queue_store.account_in_flight(conn, backend, target_account)
         updated = dict(existing)
         for key, value in entry.items():
             if key == "nickname":
@@ -256,18 +275,52 @@ def upsert_login_account(
     _clear_negative_auth_cache(normalized)
     if isinstance(old_profile, str) and old_profile and old_profile != reference:
         old_dir = native_account_dir(backend, old_profile)
+        new_dir = native_account_dir(backend, reference)
         if old_dir.is_dir():
-            shutil.rmtree(old_dir, ignore_errors=True)
+            if new_dir.is_dir():
+                _carry_over_sessions(backend, old_dir, new_dir)
+            if in_flight == 0:
+                _remove_native_profile_dir(backend, old_profile)
     return target_account, True
 
 
+def _remove_native_profile_dir(backend: str, native_profile: str) -> None:
+    root = (data_dir() / "native-accounts" / backend).resolve()
+    target = native_account_dir(backend, native_profile)
+    try:
+        resolved = target.resolve()
+        if resolved.parent != root or resolved == root:
+            return
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def remove_account(backend: str, defaults: list, account: str) -> None:
+    old_profile = None
+    still_referenced = False
+    removed_entry = None
     with db.transaction() as conn:
         pool = _read_pool_rows(conn, backend, defaults)
         entry = next((row for row in pool if row["account"] == account), None)
         if not entry or entry.get("enabled") is not False:
             raise ValueError("请先停用该账号，再从账号池移除")
-        _write_pool_rows(conn, backend, [row for row in pool if row is not entry])
+        if queue_store.account_in_flight(conn, backend, account) > 0:
+            raise ValueError("该账号仍有运行中的任务，请等待任务结束后再移除")
+        remaining = [row for row in pool if row is not entry]
+        _write_pool_rows(conn, backend, remaining)
+        queue_store.reset_account_state(conn, backend, account)
+        _clear_quota_observation(conn, backend, account)
+        removed_entry = entry
+        profile = entry.get("nativeProfile")
+        if isinstance(profile, str) and profile.strip():
+            old_profile = profile.strip()
+            still_referenced = any(row.get("nativeProfile") == old_profile for row in remaining)
+    if removed_entry is not None:
+        _clear_negative_auth_cache(removed_entry)
+    if old_profile and not still_referenced:
+        _remove_native_profile_dir(backend, old_profile)
 
 
 def format_time(moment: float | None) -> str | None:

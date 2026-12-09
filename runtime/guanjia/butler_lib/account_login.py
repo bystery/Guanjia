@@ -92,6 +92,7 @@ class BrowserLogin:
     confirm: Callable[[Path, str], dict | None]
     verify_profile_on_exit: bool = False
     failure_message: Callable[[str], LoginFailure | None] | None = None
+    timeout_s: int = 600
 
     def link_from(self, line: str) -> str | None:
         for candidate in re.findall(r"https://[^\s<>\x1b]+", line):
@@ -174,6 +175,14 @@ def recoverable(reference=None):
     return None
 
 
+@dataclass(frozen=True)
+class _VerifiedEnrollment:
+    defaults: list
+    entry: dict
+    has_custom_nick: bool
+    custom_nick: str
+
+
 class LoginJobs:
     def __init__(self, defaults_for=None):
         self._jobs = {}
@@ -191,18 +200,26 @@ class LoginJobs:
             defaults = self._defaults_for(backend)
         except (KeyError, ValueError):
             return None
+        if "hasCustomNickname" in record:
+            has_custom_nick = bool(record.get("hasCustomNickname"))
+            custom_nick = str(record.get("customNickname") or "")
+        else:
+            raw_nick = entry.get("nickname")
+            custom_nick = raw_nick if isinstance(raw_nick, str) else ""
+            has_custom_nick = bool(custom_nick.strip())
         job = {"backend": backend, "state": "save_failed",
                "phase": "saving", "errorCode": "pool_save_failed",
                "error": "授权已核验，等待保存", "retainUntil": time.monotonic() + 600,
-               "verified": (defaults, entry)}
+               "verified": _VerifiedEnrollment(defaults, entry, has_custom_nick, custom_nick)}
         if provider := record.get("provider"):
             job["provider"] = provider
         try:
-            if self._already_saved(backend, defaults, reference):
-                job.update(state="connected", phase="complete", account=reference)
-                job.pop("verified")
-                job.pop("error")
-                job.pop("errorCode")
+            if existing_saved := self._saved_account(backend, defaults, reference):
+                saved_account, reconnected = existing_saved
+                job.update(state="connected", phase="complete", account=saved_account, reconnected=reconnected)
+                job.pop("verified", None)
+                job.pop("error", None)
+                job.pop("errorCode", None)
         except (OSError, ValueError):
             pass
         self._jobs[reference] = job
@@ -243,10 +260,11 @@ class LoginJobs:
                            retainUntil=time.monotonic() + 600)
                 self._jobs[reference] = job
                 return self._public(reference, job)
+            timeout_s = max(60, int(getattr(login, "timeout_s", 600)))
             job.update(state="pending", phase="starting", process=process,
-                       expiresAt=int((time.time() + 600) * 1000))
+                       expiresAt=int((time.time() + timeout_s) * 1000))
             self._jobs[reference] = job
-        threading.Thread(target=self._watch, args=(reference, job, login, defaults, nickname, directory),
+        threading.Thread(target=self._watch, args=(reference, job, login, defaults, nickname, directory, timeout_s),
                          daemon=True).start()
         return self.status(reference)
 
@@ -256,13 +274,13 @@ class LoginJobs:
             "backend", "provider", "state", "phase", "loginUrl", "expiresAt", "account", "reconnected", "error", "errorCode") if key in job}}
         return value
 
-    def _watch(self, reference, job, login, defaults, nickname, directory):
+    def _watch(self, reference, job, login, defaults, nickname, directory, timeout_s=600):
         process = job["process"]
-        timer = threading.Timer(600, self._abort, args=(job, "expired"))
+        timer = threading.Timer(timeout_s, self._abort, args=(reference, job, "expired"))
         timer.daemon = True
         timer.start()
         try:
-            output = deque(maxlen=100)
+            output = deque(maxlen=500)
             with process.stdout:
                 for line in process.stdout:
                     output.append(line[:8192])
@@ -272,6 +290,7 @@ class LoginJobs:
                                 job.setdefault("loginUrl", candidate)
                                 job["phase"] = "awaiting_authorization"
             exit_code = process.wait()
+            timer.cancel()
             with self._lock:
                 if job["state"] != "pending":
                     return
@@ -285,14 +304,16 @@ class LoginJobs:
                 job["phase"] = "saving"
                 entry = {key: value for key, value in entry.items() if key in _PROFILE_FIELDS}
                 entry.update(nativeProfile=reference, loginConfirmed=True, nickname=nickname)
-                job["verified"] = (defaults, entry, bool(nickname and nickname.strip()), nickname or "")
+                job["verified"] = _VerifiedEnrollment(
+                    defaults, entry, bool(nickname and nickname.strip()), nickname or "",
+                )
                 job["_saving"] = True
             self._save(reference, job)
         except LoginFailure as exc:
-            self._abort(job, "expired" if exc.code == "expired" else "failed", failure=exc)
+            self._abort(reference, job, "expired" if exc.code == "expired" else "failed", failure=exc)
         except (OSError, ValueError, KeyError, TypeError):
             logging.getLogger(__name__).exception("Login verification failed: %s", reference)
-            self._abort(job, "failed", failure=LoginFailure("identity_unverified"))
+            self._abort(reference, job, "failed", failure=LoginFailure("identity_unverified"))
         finally:
             timer.cancel()
             with self._lock:
@@ -301,49 +322,66 @@ class LoginJobs:
                 _abandon_profile(job["backend"], directory, process)
 
     @staticmethod
-    def _already_saved(backend, defaults, reference):
-        return any(row.get("nativeProfile") == reference
-                   for row in accounts.load_pool(backend, defaults, include_disabled=True))
+    def _saved_account(backend, defaults, reference) -> tuple[str, bool] | None:
+        for row in accounts.load_pool(backend, defaults, include_disabled=True):
+            if row.get("nativeProfile") == reference:
+                account_id = str(row["account"])
+                return account_id, account_id != reference
+        return None
 
     def _save(self, reference, job):
-        with self._lock:
-            defaults, entry, has_custom_nick, custom_nick = job["verified"]
-            backend = job["backend"]
-            record = {key: job[key] for key in ("backend", "provider") if key in job}
+        state = None
         reconnected = False
         saved_account = reference
         try:
-            with file_lock(_enrollment_path(reference).with_suffix(".lock")):
-                write_json(_enrollment_path(reference), {**record, "entry": entry})
-                if not self._already_saved(backend, defaults, reference):
-                    saved_account, reconnected = accounts.upsert_login_account(
-                        backend, defaults, reference, entry,
-                        custom_nickname=custom_nick if has_custom_nick else "",
-                    )
-        except accounts.AccountAlreadyConnected:
-            state = "duplicate"
+            with self._lock:
+                verified = job["verified"]
+                backend = job["backend"]
+                record = {key: job[key] for key in ("backend", "provider") if key in job}
             try:
-                _enrollment_path(reference).unlink(missing_ok=True)
-            except OSError:
-                logging.getLogger(__name__).exception("Duplicate enrollment cleanup failed: %s", reference)
-        except (OSError, ValueError, sqlite3.Error):
-            logging.getLogger(__name__).exception("Login enrollment failed: %s", reference)
-            state = "save_failed"
-        else:
-            state = "connected"
-        with self._lock:
-            job.pop("_saving")
-            job["retainUntil"] = time.monotonic() + 600
-            job["state"] = state
-            if state == "connected":
-                job.update(phase="complete", account=saved_account, reconnected=reconnected)
-                job.pop("error", None)
-                job.pop("errorCode", None)
-            if state != "save_failed":
-                job.pop("verified")
-                return
-            failure = LoginFailure("pool_save_failed")
-            job.update(state="save_failed", phase="saving", error=str(failure), errorCode=failure.code)
+                with file_lock(_enrollment_path(reference).with_suffix(".lock")):
+                    write_json(
+                        _enrollment_path(reference),
+                        {
+                            **record,
+                            "entry": verified.entry,
+                            "hasCustomNickname": verified.has_custom_nick,
+                            "customNickname": verified.custom_nick,
+                        },
+                    )
+                    if existing_saved := self._saved_account(backend, verified.defaults, reference):
+                        saved_account, reconnected = existing_saved
+                    else:
+                        saved_account, reconnected = accounts.upsert_login_account(
+                            backend, verified.defaults, reference, verified.entry,
+                            custom_nickname=verified.custom_nick if verified.has_custom_nick else "",
+                        )
+            except accounts.AccountAlreadyConnected:
+                state = "duplicate"
+                try:
+                    _enrollment_path(reference).unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).exception("Duplicate enrollment cleanup failed: %s", reference)
+            except (OSError, ValueError, sqlite3.Error):
+                logging.getLogger(__name__).exception("Login enrollment failed: %s", reference)
+                state = "save_failed"
+            else:
+                state = "connected"
+        finally:
+            with self._lock:
+                job.pop("_saving", None)
+                if state is not None:
+                    job["retainUntil"] = time.monotonic() + 600
+                    job["state"] = state
+                    if state == "connected":
+                        job.update(phase="complete", account=saved_account, reconnected=reconnected)
+                        job.pop("error", None)
+                        job.pop("errorCode", None)
+                    if state != "save_failed":
+                        job.pop("verified", None)
+                    else:
+                        failure = LoginFailure("pool_save_failed")
+                        job.update(state="save_failed", phase="saving", error=str(failure), errorCode=failure.code)
 
     def retry_save(self, reference):
         with self._lock:
@@ -365,22 +403,55 @@ class LoginJobs:
         with self._lock:
             return self._public(reference, job)
 
-    def _abort(self, job, state, *, failure=None):
+    def _abort(self, reference, job, state, *, failure=None):
+        process = None
+        directory = None
+        discard_enrollment = False
+        verified = None
+        backend = None
         with self._lock:
-            if job["state"] != "pending" or job.get("_saving"):
+            if job.get("_saving"):
                 return
-            job["state"] = state
-            if failure:
-                job.update(error=str(failure), errorCode=failure.code)
-            job["retainUntil"] = time.monotonic() + 600
-            job.pop("loginUrl", None)
-            process = job["process"]
-            directory = job.get("directory")
+            current_state = job["state"]
+            if current_state == "pending":
+                job["state"] = state
+                if failure:
+                    job.update(error=str(failure), errorCode=failure.code)
+                job["retainUntil"] = time.monotonic() + 600
+                job.pop("loginUrl", None)
+                process = job["process"]
+                directory = job.get("directory")
+                backend = job["backend"]
+            elif current_state == "save_failed" and state == "cancelled":
+                job["state"] = "cancelled"
+                job["retainUntil"] = time.monotonic() + 600
+                job.pop("error", None)
+                job.pop("errorCode", None)
+                verified = job.pop("verified", None)
+                backend = job["backend"]
+                discard_enrollment = True
+            else:
+                return
+        if discard_enrollment:
+            try:
+                with file_lock(_enrollment_path(reference).with_suffix(".lock")):
+                    _enrollment_path(reference).unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).exception("Cancelled enrollment cleanup failed: %s", reference)
+            already_in_pool = False
+            if verified is not None:
+                try:
+                    already_in_pool = self._saved_account(backend, verified.defaults, reference) is not None
+                except (OSError, ValueError):
+                    already_in_pool = True
+            if not already_in_pool:
+                _clean_profile(backend, reference, profile_directory(backend, reference))
+            return
         if directory is None:
             # 非 start 建档的 job 没有目录，只收进程。
             _kill_process(process)
         else:
-            _abandon_profile(job["backend"], directory, process)
+            _abandon_profile(backend, directory, process)
 
     def active(self):
         with self._lock:
@@ -416,12 +487,13 @@ class LoginJobs:
         if job is None:
             raise LoginNotFound("找不到此登录请求")
         if cancel:
-            self._abort(job, "cancelled")
+            self._abort(reference, job, "cancelled")
         with self._lock:
             return self._public(reference, job)
 
     def close(self):
         with self._lock:
-            jobs = list(self._jobs.values())
-        for job in jobs:
-            self._abort(job, "cancelled")
+            items = list(self._jobs.items())
+        for reference, job in items:
+            if job.get("state") == "pending":
+                self._abort(reference, job, "cancelled")

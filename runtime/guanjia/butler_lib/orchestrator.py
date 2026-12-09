@@ -287,7 +287,7 @@ class Orchestrator:
             t = tasks.get(tid)
             if not t or t["status"] not in ("failed", "blocked"):
                 continue
-            if str(t.get("error") or "").startswith("E_EXECUTION_UNKNOWN"):
+            if str(t.get("error") or "").startswith(("E_EXECUTION_UNKNOWN", "E_RUNNER_IDLE_TIMEOUT", "E_RUNNER_TIMEOUT")):
                 continue
             deps = self._all_deps(tid)
             if not deps.issubset(done):
@@ -297,7 +297,6 @@ class Orchestrator:
                 {"run_id": t.get("run_id"), "status": t["status"],
                  "error": t.get("error", ""), "attempts": t.get("attempts", 0), "at": _now()}
             )
-            t["attempts"] = t.get("attempts", 0) + 1
             t["status"] = "pending"
             run_id = orders.new_run_id()
             workflow_index.register_retry(t.get("run_id"), run_id)

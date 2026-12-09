@@ -11,7 +11,7 @@ import uuid
 from contextlib import nullcontext
 from pathlib import Path
 
-from . import db, process_identity, runs_store
+from . import db, process_identity, process_usage, runs_store
 from .backend_runtime import redact
 from .fs_safety import is_link_or_junction, rmtree_force
 from .parent_chain import RUN_ID_RE
@@ -368,7 +368,7 @@ def _decode_paths(data: bytes) -> list[str]:
     return [os.fsdecode(path) for path in data.split(b"\0") if path]
 
 
-def abandon(order: dict, run_dir: Path, *, conn) -> dict | None:
+def abandon(order: dict, run_dir: Path, *, conn=None) -> dict | None:
     task_id = _workcopy_id(order)
     # Durable run settlement also handles rows that could not create a workcopy.
     if not RUN_ID_RE.fullmatch(task_id):
@@ -376,6 +376,16 @@ def abandon(order: dict, run_dir: Path, *, conn) -> dict | None:
     directory = _workcopies() / task_id
     if not directory.exists():
         return None
+    if in_use := process_usage.directory_in_use(directory):
+        return {
+            "state": "deferred",
+            "cleanup": {
+                "state": "deferred",
+                "error": "E_WORKCOPY_IN_USE",
+                "directory": str(directory),
+                "detail": in_use,
+            },
+        }
     if not (directory / "baseline").is_file() or not Path(order["cwd"]).is_dir():
         cleanup = _release(directory, order["runId"], conn=conn)
         return {"cleanup": cleanup} if cleanup is not None else None

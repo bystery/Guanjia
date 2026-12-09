@@ -55,7 +55,7 @@ def credentials(directory: Path) -> dict:
     path = directory / "auth.json"
     if path.is_symlink() or not path.is_file():
         return {}
-    if os.path.realpath(path) != os.path.realpath(str(path)):
+    if path.resolve() != path.parent.resolve() / path.name:
         return {}
     try:
         value = json.loads(path.read_text(encoding="utf-8"))

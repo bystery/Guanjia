@@ -373,3 +373,29 @@ def profile_usage(backend: str, profile: Path, snapshot) -> str | None:
             if any(marker in name.casefold() for name in command_names for marker in markers):
                 return f"执行者进程 {pid} 的占用无法判定：{record['error']}"
     return None
+
+
+def directory_in_use(directory: Path, snapshot=None) -> str | None:
+    """Return a reason if any other live process references `directory` via cwd, open files, or cmdline."""
+    target = normalized_path(directory)
+    if not target:
+        return None
+    records = usage_snapshot() if snapshot is None else snapshot
+    if not records:
+        return None
+    self_pid = os.getpid()
+    for record in records:
+        if not isinstance(record, dict) or record.get("pid") == self_pid:
+            continue
+        pid = record.get("pid", "?")
+        values = (record.get("cwd"), *(record.get("openFiles") or ()))
+        for value in values:
+            if not isinstance(value, str) or not os.path.isabs(value):
+                continue
+            path = normalized_path(value)
+            if path and within(path, [target]):
+                return f"进程 {pid} 正在占用工作目录"
+        cmdline = str(record.get("cmdline") or "")
+        if target in os.path.normcase(cmdline):
+            return f"进程 {pid} 命令行仍引用工作目录"
+    return None

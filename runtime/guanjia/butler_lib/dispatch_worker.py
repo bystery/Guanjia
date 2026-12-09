@@ -91,14 +91,13 @@ def run(run_id: str, *, on_launch=None, on_wait=None, use_watchdog=False) -> dic
     watcher = None
 
     def launched():
-        nonlocal watcher
-        if use_watchdog:
-            watcher = supervisor.submit(watchdog, directory, run_id, time.time(), control.stop,
-                                        on_timeout=control.expire)
         if on_launch is not None:
             on_launch()
 
     with run_control.bind(control), ThreadPoolExecutor(max_workers=1, thread_name_prefix="guanjia-watchdog") as supervisor:
+        if use_watchdog:
+            watcher = supervisor.submit(watchdog, directory, run_id, time.time(), control.stop,
+                                        on_timeout=control.expire)
         try:
             chain = _execute(order, directory, on_launch=launched, on_wait=on_wait)
             if not isinstance(chain, dict):

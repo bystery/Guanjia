@@ -48,6 +48,8 @@ _FAILURE_ACTIONS = {
     "E_DELIVERY_UNCERTAIN": ("已发送，结果待本地证实", "继续查询同一 runId 对账，勿重派"),
     "E_EVIDENCE_INTEGRITY": ("回复证据校验失败", "重试一次；持续出现请查看运行日志"),
     "E_RUN_STALLED": ("任务长时间无响应，已按失联收口", "核对同一 runId 的投递证据"),
+    "E_RUNNER_IDLE_TIMEOUT": ("本地看门狗空闲超时，执行进程已中止", "核对 task.diff 与已有部分回复后决定是否重新派工"),
+    "E_RUNNER_TIMEOUT": ("超出绝对运行上限，执行进程已中止", "核对 task.diff 与已有部分回复后决定是否重新派工"),
 }
 _INTERNAL_CODES = {
     "E_INTERNAL",

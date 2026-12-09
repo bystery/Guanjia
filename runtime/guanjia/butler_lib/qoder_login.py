@@ -30,8 +30,9 @@ def profile_env(directory: Path, product: str | None = None) -> dict:
     env.update(QODERCN_CONFIG_DIR=str(directory), QODER_CONFIG_DIR=str(directory))
     if product == "qoder" and directory is not None:
         # 国际版 CLI 在 QODER_CONFIG_DIR 缺失的分支会回退 os.homedir()
-        # 解析 ~/.qoder，注入 HOME 指向账号隔离目录兜底（仅 qoder 需要）。
+        # 解析 ~/.qoder；Windows 上 Node os.homedir() 优先读 USERPROFILE，两侧同时注入。
         env["HOME"] = str(directory)
+        env["USERPROFILE"] = str(directory)
     return env
 
 

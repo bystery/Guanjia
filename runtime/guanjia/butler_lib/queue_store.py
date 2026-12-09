@@ -34,23 +34,35 @@ def fresh_account_row() -> dict:
         "skipReason": "",
         "failureTimes": {},
         "modelSkippedUntil": {},
+        "modelBusyUntil": {},
         "lastLaunchAt": 0.0,
     }
 
 
 def normalize_state(astate: dict, now: float) -> dict:
+    astate.setdefault("modelBusyUntil", {})
+    astate.setdefault("modelSkippedUntil", {})
+    astate.setdefault("failureTimes", {})
+    expired_any = False
     skipped = as_float(astate.get("skippedUntil"))
     if 0 < skipped <= now:
         astate["skippedUntil"] = 0.0
         astate["failureTimes"].pop("account", None)
         astate["skipReason"] = ""
+        expired_any = True
     busy = as_float(astate.get("busyUntil"))
     if 0 < busy <= now:
         astate["busyUntil"] = 0.0
-    for model_id, until in list((astate.get("modelSkippedUntil") or {}).items()):
+        expired_any = True
+    for model_id, until in list(astate["modelSkippedUntil"].items()):
         if as_float(until) <= now:
             astate["modelSkippedUntil"].pop(model_id, None)
             astate["failureTimes"].pop(f"model:{model_id}", None)
+            expired_any = True
+    for model_id, until in list(astate["modelBusyUntil"].items()):
+        if as_float(until) <= now:
+            astate["modelBusyUntil"].pop(model_id, None)
+            expired_any = True
     failures = astate["failureTimes"]
     for key, times in list(failures.items()):
         recent = [at for at in times if at >= now - FAILURE_WINDOW_S]
@@ -58,6 +70,12 @@ def normalize_state(astate: dict, now: float) -> dict:
             failures[key] = recent
         else:
             del failures[key]
+            expired_any = True
+    if (expired_any and as_float(astate.get("skippedUntil")) <= now
+            and as_float(astate.get("busyUntil")) <= now
+            and not astate["modelSkippedUntil"] and not astate["modelBusyUntil"]
+            and not failures.get("account")):
+        astate["skipReason"] = ""
     return astate
 
 
@@ -107,6 +125,7 @@ def account_state(conn, backend: str, account: str) -> dict:
         "skipReason": row["skip_reason"],
         "failureTimes": json.loads(row["failure_times_json"]),
         "modelSkippedUntil": json.loads(row["model_skipped_until_json"]),
+        "modelBusyUntil": json.loads(row["model_busy_until_json"]),
         "lastLaunchAt": row["last_launch_at"],
     }
 
@@ -115,17 +134,19 @@ def save_account_state(conn, backend: str, account: str, state: dict) -> None:
     conn.execute(
         """INSERT INTO account_states (
                backend, account, busy_until, skipped_until, skip_reason, failure_times_json,
-               model_skipped_until_json, last_launch_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               model_skipped_until_json, model_busy_until_json, last_launch_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(backend, account) DO UPDATE SET
                busy_until = excluded.busy_until,
                skipped_until = excluded.skipped_until,
                skip_reason = excluded.skip_reason,
                failure_times_json = excluded.failure_times_json,
                model_skipped_until_json = excluded.model_skipped_until_json,
+               model_busy_until_json = excluded.model_busy_until_json,
                last_launch_at = excluded.last_launch_at""",
         (backend, account, state["busyUntil"], state["skippedUntil"], state["skipReason"],
-         json.dumps(state["failureTimes"]), json.dumps(state["modelSkippedUntil"]), state["lastLaunchAt"]),
+         json.dumps(state["failureTimes"]), json.dumps(state["modelSkippedUntil"]),
+         json.dumps(state.get("modelBusyUntil") or {}), state["lastLaunchAt"]),
     )
 
 
@@ -237,11 +258,17 @@ def remove_pending(conn, run_id: str) -> bool:
 
 def waiter_identities(conn, orphan_cutoff: float) -> list:
     return conn.execute(
-        """SELECT 'active_slots', run_id, runner_pid, runner_create_time, acquired_at FROM active_slots
-           WHERE runner_pid > 0
+        """SELECT 'active_slots', a.run_id, a.runner_pid, a.runner_create_time, a.acquired_at,
+                  (r.finished_at IS NOT NULL) AS finished
+           FROM active_slots a
+           LEFT JOIN runs r ON r.run_id = a.run_id
+           WHERE a.runner_pid > 0 OR r.finished_at IS NOT NULL
            UNION ALL
-           SELECT 'pending_queue', run_id, runner_pid, runner_create_time, created_at FROM pending_queue
-           WHERE runner_pid > 0 OR created_at < ?""",
+           SELECT 'pending_queue', p.run_id, p.runner_pid, p.runner_create_time, p.created_at,
+                  (r.finished_at IS NOT NULL) AS finished
+           FROM pending_queue p
+           LEFT JOIN runs r ON r.run_id = p.run_id
+           WHERE p.runner_pid > 0 OR p.created_at < ? OR r.finished_at IS NOT NULL""",
         (orphan_cutoff,),
     ).fetchall()
 

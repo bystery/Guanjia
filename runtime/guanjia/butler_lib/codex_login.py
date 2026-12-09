@@ -95,16 +95,18 @@ def run(executable: str, home: str) -> None:
         if completed.get("success") is not True:
             report_failure("authorization_failed")
             sys.exit(1)
-        probe = server.probe_static(executable, account_home)
-        if probe.get("status") == "authenticated" and isinstance(probe.get("email"), str) \
-                and probe["email"].strip():
+        if has_credentials(account_home):
             sys.exit(0)
         report_failure("identity_unverified")
         sys.exit(1)
     except SystemExit:
         raise
     except Exception as exc:
-        print(f"codex login error: {redact(str(exc))}", file=sys.stderr, flush=True)
+        detail = redact(str(exc))
+        print(f"codex login error: {detail}", file=sys.stderr, flush=True)
+        if "1455" in detail and any(hint in detail.lower() for hint in ("in use", "eaddrinuse", "bind")):
+            print("codex login hint: callback port 1455 is busy (another Codex login/app may hold it)",
+                  file=sys.stderr, flush=True)
         report_failure("authorization_failed")
         sys.exit(1)
     finally:
