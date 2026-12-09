@@ -38,11 +38,7 @@ def default_panel_entry() -> Path:
 
 
 def panel_js_paths(entry: Path) -> list[Path]:
-    parts = [entry.with_name(name) for name in PANEL_JS_PARTS]
-    if all(path.is_file() for path in parts):
-        return parts
-    legacy = entry.with_name("panel.js")
-    return [legacy] if legacy.is_file() else parts
+    return [entry.with_name(name) for name in PANEL_JS_PARTS]
 
 
 def render_panel_html(

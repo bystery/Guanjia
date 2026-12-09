@@ -307,12 +307,7 @@ class LoginJobs:
 
     def _save(self, reference, job):
         with self._lock:
-            verified = job["verified"]
-            if len(verified) == 4:
-                defaults, entry, has_custom_nick, custom_nick = verified
-            else:
-                defaults, entry = verified
-                has_custom_nick, custom_nick = False, ""
+            defaults, entry, has_custom_nick, custom_nick = job["verified"]
             backend = job["backend"]
             record = {key: job[key] for key in ("backend", "provider") if key in job}
         reconnected = False
