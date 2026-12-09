@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 from importlib.metadata import PackageNotFoundError, version
-from importlib.resources import files
 from pathlib import Path
 
 PANEL_JS_PARTS = (
@@ -34,7 +33,7 @@ def app_version() -> str:
 
 
 def default_panel_entry() -> Path:
-    return Path(files("runtime.mcp").joinpath("panel").joinpath("index.html"))
+    return Path(__file__).resolve().parents[2] / "mcp" / "panel" / "index.html"
 
 
 def panel_js_paths(entry: Path) -> list[Path]:
