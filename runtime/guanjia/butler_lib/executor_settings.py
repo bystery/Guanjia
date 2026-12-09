@@ -1,7 +1,7 @@
 """Executor policy and account settings shared by both picker transports."""
 from concurrent.futures import ThreadPoolExecutor
 
-from . import accounts, catalog, executor_policy
+from . import accounts, catalog, dispatch_queue, executor_policy
 from .backends import account_pool, get_backend
 from .tool_errors import ToolError
 
@@ -112,9 +112,12 @@ def configure(backend: str, args: dict) -> dict:
             "accounts": status}
 
 
-def _quota_probe_entry(adapter, entry: dict, model: str | None) -> tuple[dict, str]:
+def _quota_probe_entry(backend: str, adapter, entry: dict, model: str | None) -> tuple[dict, str]:
     probe = adapter.quota({**entry, "quotaModel": model}) if adapter.quota else {"status": "unsupported"}
     state = probe.get("status")
+    if state == "authentication_required":
+        dispatch_queue.record_outcome(backend, entry["account"], category="account_unavailable",
+                                     auth_invalid=True, reason="额度查询返回登录失效")
     login_status = (
         "authentication_required" if state == "authentication_required"
         else "observed" if state in ("observed", "authenticated")
@@ -137,7 +140,7 @@ def quota_test(backend: str, account: str) -> dict:
         row = executor_policy.read(backend)
         models = catalog.dispatch_models(backend, row, cache_only=True)
         model = next(iter(models), None)
-    probe, login_status = _quota_probe_entry(adapter, entry, model)
+    probe, login_status = _quota_probe_entry(backend, adapter, entry, model)
     accounts.record_quota_observation(backend, account, probe)
     return {
         "backend": backend,
@@ -160,7 +163,7 @@ def quota_refresh_all(backend: str) -> dict:
     if adapter.quota and enabled:
         with ThreadPoolExecutor(max_workers=min(6, len(enabled))) as pool_exec:
             results = list(pool_exec.map(
-                lambda item: (item["account"], _quota_probe_entry(adapter, item, model)[0]),
+                lambda item: (item["account"], _quota_probe_entry(backend, adapter, item, model)[0]),
                 enabled,
             ))
         for acct, probe in results:

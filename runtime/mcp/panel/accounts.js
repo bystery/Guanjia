@@ -305,6 +305,7 @@ async function testAccount(account) {
         : compactQuota(result.quota, product);
     showToast(`${accountName(account)}：${text}`, ok ? "success" : "error");
     void refreshReadiness(product);
+    void refreshQueue().then(renderAccounts);
   } catch (error) {
     if (backend.value === product) {
       const shown = accountRows.find(item => item.account === account.account);
