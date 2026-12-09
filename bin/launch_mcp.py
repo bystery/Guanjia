@@ -32,20 +32,8 @@ def main(argv: list[str] | None = None) -> int:
         from butler_lib.workflow_runner import main as run_workflow
 
         return run_workflow(argv[1:])
-    if argv and argv[0] == "--migrate-data":
-        import argparse
-        from butler_lib import data_migrate
-
-        parser = argparse.ArgumentParser(prog="launch_mcp.py --migrate-data")
-        parser.add_argument("old_dir", help="旧数据目录路径（例如 ~/.qoder-cn/guanjia）")
-        parser.add_argument("--apply", action="store_true", help="真正执行迁移（默认为 dry-run）")
-        parser.add_argument("--cleanup", action="store_true", help="同时清理旧目录重复项与遗留文件")
-        parsed = parser.parse_args(argv[1:])
-        result = data_migrate.migrate(parsed.old_dir, apply=parsed.apply, cleanup=parsed.cleanup)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
     if argv not in ([], ["--probe"], ["--panel"], ["--no-panel"]):
-        print("usage: python launch_mcp.py [--probe | --panel | --no-panel | --migrate-data <old_dir> [--apply] [--cleanup]]", file=sys.stderr)
+        print("usage: python launch_mcp.py [--probe | --panel | --no-panel]", file=sys.stderr)
         return 2
 
     from butler_lib import runtime_config

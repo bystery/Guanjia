@@ -49,7 +49,7 @@
 | `guanjia_workflow_resume` | 从工作流目录恢复未完成的 DAG。 |
 | `guanjia_stop` | 请求停止在途任务或未启动的 DAG 子任务。 |
 
-## 常用配置与迁移
+## 常用配置
 
 - **环境变量**：
   - `GUANJIA_DATA_DIR`：数据目录，默认 `~/.guanjia`
@@ -57,11 +57,6 @@
   - `GUANJIA_PICKER_PORT`：面板端口，默认 `18765`（启动加 `--no-panel` 可禁用监听）
   - `GUANJIA_ALLOWED_ROOTS`：允许的工作区根目录（优先读 `<GUANJIA_DATA_DIR>/mcp-allowed-roots.json`）
   - `GUANJIA_NODE`：指定 `node.exe` 路径
-- **从旧版 `~/.qoder-cn/guanjia` 迁移到 `~/.guanjia`**：
-  ```bash
-  python -X utf8 bin/launch_mcp.py --migrate-data ~/.qoder-cn/guanjia          # 先预览清单
-  python -X utf8 bin/launch_mcp.py --migrate-data ~/.qoder-cn/guanjia --apply --cleanup
-  ```
 - **常见排查**：
   - **执行者不可用**：调用 `guanjia_panel` 检查安装路径、登录状态或网页调试浏览器。
   - **工作目录被拒**：把项目根目录加入 `<GUANJIA_DATA_DIR>/mcp-allowed-roots.json`。
