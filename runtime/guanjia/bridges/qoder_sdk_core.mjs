@@ -122,7 +122,13 @@ export class QoderSDKCore {
     const overrides = new Set([
       'QODERCN_PERSONAL_ACCESS_TOKEN', 'QODER_PERSONAL_ACCESS_TOKEN', 'QODER_SDK_AUTH_PAYLOAD_FILE',
       'QODER_AGENT_SDK_ENTRYPOINT', 'QODERCLI_SITE', 'QODER_ENV', 'QODER_SITES_ROOT',
+      'QODER_NODE_RUNTIME', 'QODER_PLUGIN_ROOT', 'QODER_PLUGIN_DATA', 'QODER_PRODUCT_ID',
+      'QODER_AGENT_SDK_DAEMON', 'ELECTRON_RUN_AS_NODE',
     ]);
+    if (this.product === 'qoder') {
+      overrides.add('HOME');
+      overrides.add('USERPROFILE');
+    }
     for (const name of Object.keys(env)) {
       if (overrides.has(name.toUpperCase())) delete env[name];
     }
@@ -150,7 +156,7 @@ export class QoderSDKCore {
       env: {
         ...env, ...this._profile.env,
         QODERCN_CONFIG_DIR: this.configDir, QODER_CONFIG_DIR: this.configDir,
-        ...(this.product === 'qoder' ? {HOME: this.configDir} : {}),
+        ...(this.product === 'qoder' ? {HOME: this.configDir, USERPROFILE: this.configDir} : {}),
         QODER_EXPOSE_TOKEN_USAGE: '1',
         QODER_AGENT_SDK_VERSION: this._profile.sdkVersion,
         QODER_AGENT_SDK_LANGUAGE: this._profile.language || 'zh-CN',

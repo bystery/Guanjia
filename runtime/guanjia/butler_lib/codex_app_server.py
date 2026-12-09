@@ -567,7 +567,16 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
                                       error=redact(_error_message(state.turn_error)
                                                    or f"停止请求已转发，原生终态为 {state.turn_status or 'unknown'}"),
                                       **_turn_reply(state, False)))
-            session.handle(session.poll(deadline), state)
+            poll_deadline = time.monotonic() + POLL_S
+            if deadline is not None:
+                poll_deadline = min(poll_deadline, deadline)
+            try:
+                frame = session.poll(poll_deadline)
+            except WaitTimeout:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise
+                continue
+            session.handle(frame, state)
         return _terminal_receipt()
 
     try:

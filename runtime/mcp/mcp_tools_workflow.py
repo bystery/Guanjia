@@ -36,6 +36,14 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
     if roots and not _within(top_real, roots):
         return {"ok": False, "error": "E_CWD_OUTSIDE_ALLOWED_ROOTS",
                 "detail": "顶层 cwd 不在任何允许根内: %s" % cwd_raw}
+    for att in (plan.get("attachments") or []):
+        if not isinstance(att, str) or not att.strip():
+            return {"ok": False, "error": "E_BAD_ATTACHMENT",
+                    "detail": "plan.attachments 项必须是非空路径: %r" % (att,)}
+        q = anchor_path(att, top_real)
+        if roots and not _within(q, roots):
+            return {"ok": False, "error": "E_ATTACHMENT_OUTSIDE_ROOTS",
+                    "detail": "plan.attachments 项不在任何允许根内: %s" % att}
     try:
         orders.validate_input_fields(plan)
     except _ToolError as exc:
@@ -117,6 +125,14 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
                                       % (t.get("id"), ps)}
                 new_ap.append(q)
             t["allowedPaths"] = new_ap
+        for att in (t.get("attachments") or []):
+            if not isinstance(att, str) or not att.strip():
+                return {"ok": False, "error": "E_BAD_ATTACHMENT",
+                        "detail": "task[%s].attachments 项必须是非空路径: %r" % (t.get("id"), att)}
+            q_raw = anchor_path(att, effective)
+            if roots and not _within(q_raw, roots):
+                return {"ok": False, "error": "E_ATTACHMENT_OUTSIDE_ROOTS",
+                        "detail": "task[%s].attachments 项不在任何允许根内: %s" % (t.get("id"), att)}
     plan["cwd"] = top_real
     return {"ok": True, "plan": plan}
 
@@ -139,6 +155,12 @@ def _validate_resume_plan_paths(plan: dict, roots: list) -> str | None:
     if roots and not _within(plan_cwd, roots):
         return ("plan.cwd 不在任何允许根内或无法解析: %s（resolved=%r）"
                 % (plan_cwd, _realpath(plan_cwd)))
+    for att in (plan.get("attachments") or []):
+        if not isinstance(att, str) or not att.strip():
+            return "plan.attachments 项必须是非空路径: %r" % (att,)
+        q_raw = anchor_path(att, plan_cwd)
+        if roots and not _within(q_raw, roots):
+            return "plan.attachments 项不在任何允许根内或无法解析: %s（resolved=%r）" % (att, _realpath(q_raw))
     for t in (plan.get("tasks") or []):
         if not isinstance(t, dict):
             continue
@@ -157,6 +179,13 @@ def _validate_resume_plan_paths(plan: dict, roots: list) -> str | None:
             if roots and not _within(q_raw, roots):
                 return ("task[%s].allowedPaths 项不在任何允许根内: %s（resolved=%r）"
                         % (t.get("id"), ps, _realpath(q_raw)))
+        for att in (t.get("attachments") or []):
+            if not isinstance(att, str) or not att.strip():
+                return "task[%s].attachments 项必须是非空路径: %r" % (t.get("id"), att)
+            q_raw = anchor_path(att, eff)
+            if roots and not _within(q_raw, roots):
+                return ("task[%s].attachments 项不在任何允许根内: %s（resolved=%r）"
+                        % (t.get("id"), att, _realpath(q_raw)))
     return None
 
 

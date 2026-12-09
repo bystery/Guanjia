@@ -186,21 +186,29 @@ for (const target of [webCards, cliCards]) {
       void openExecutorFolder(id, item);
     }
   });
-  target.addEventListener("change", async e => {
+  let accessChain = Promise.resolve();
+  target.addEventListener("change", e => {
     if (!e.target.matches("input.allow-check")) return;
     const id = e.target.dataset.id;
-    const previous = accessState.allowed == null ? [...executors.keys()] : [...accessState.allowed];
-    const next = e.target.checked ? [...new Set([...previous, id])] : previous.filter(x => x !== id);
-    try {
-      const result = await call("session-access", "", { allowed: next });
-      accessState.allowed = result.sessionAllowed || next;
-      readinessRows = result.readiness || readinessRows;
-      renderSidebar();
-    } catch (err) {
-      accessState.allowed = previous;
-      renderSidebar();
-      showToast(err.message, "error");
-    }
+    const checked = e.target.checked;
+    const base = accessState.allowed == null ? [...executors.keys()] : [...accessState.allowed];
+    const next = checked ? [...new Set([...base, id])] : base.filter(x => x !== id);
+    accessState.allowed = next;
+    renderSidebar();
+    accessChain = accessChain.then(async () => {
+      try {
+        const result = await call("session-access", "", { allowed: next });
+        if (accessState.allowed === next) {
+          accessState.allowed = result.sessionAllowed || next;
+        }
+        readinessRows = result.readiness || readinessRows;
+        renderSidebar();
+      } catch (err) {
+        accessState.allowed = base;
+        renderSidebar();
+        showToast(err.message, "error");
+      }
+    });
   });
 }
 

@@ -146,10 +146,12 @@ def serve():
     endpoint = _endpoint()
     pid = os.getpid()
     document = {"url": f"{server.url}#{server.key}", "pid": pid, "created": create_time(pid)}
+    wrote_endpoint = False
     try:
         if document["created"] is None:
             raise OSError("无法识别登录服务进程")
         write_json(endpoint, document)
+        wrote_endpoint = True
         while True:
             time.sleep(1)
             with state_lock:
@@ -161,10 +163,11 @@ def serve():
         try:
             jobs.close()
         finally:
-            with file_lock(endpoint.with_suffix(".lock")):
-                try:
-                    recorded = json.loads(endpoint.read_text(encoding="utf-8"))
-                except FileNotFoundError:
-                    recorded = None
-                if recorded == document:
-                    endpoint.unlink(missing_ok=True)
+            if wrote_endpoint:
+                with file_lock(endpoint.with_suffix(".lock")):
+                    try:
+                        recorded = json.loads(endpoint.read_text(encoding="utf-8"))
+                    except FileNotFoundError:
+                        recorded = None
+                    if recorded == document:
+                        endpoint.unlink(missing_ok=True)

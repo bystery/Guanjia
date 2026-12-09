@@ -138,8 +138,11 @@ def quota(region: str, entry: dict, *, refresh_on_auth: bool = True, deadline: f
     except HTTPError as exc:
         if exc.code in (401, 403) and refresh_on_auth and entry.get("authSource") and (deadline - time.monotonic()) >= 3.0:
             refreshed = ensure(entry, region, force=True, deadline=deadline)
-            if refreshed.get("refreshed"):
+            if refreshed.get("refreshed") or refreshed.get("syncedFromSource"):
                 return quota(region, entry, refresh_on_auth=False, deadline=deadline)
+            if refreshed.get("status") == "unavailable":
+                return {"status": "unknown", **_diagnostic(exc, stage="quota"), "httpStatus": exc.code,
+                        "reason": refreshed.get("reason") or "refresh_unavailable"}
         status = authentication_required(entry) if exc.code in (401, 403) else {"status": "unknown"}
         return {**status, **_diagnostic(exc, stage="quota"), "httpStatus": exc.code}
     except TimeoutError as exc:

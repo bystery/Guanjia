@@ -99,10 +99,21 @@ def dispatch_antigravity_cli(prompt: str, cwd: Path, run_dir: Path, model: str,
         init, response, conversation_id = {}, None, None
         chunks = []
         timeout = False
+        cancelled_local = False
         try:
             while True:
+                if files.cancel_requested():
+                    cancelled_local = True
+                    break
                 remaining = None if deadline is None else max(0, deadline - time.monotonic())
-                frame = transport.receive(remaining)
+                if remaining is not None and remaining <= 0:
+                    timeout = True
+                    break
+                step = 0.25 if remaining is None else min(0.25, remaining)
+                try:
+                    frame = transport.receive(step)
+                except queue.Empty:
+                    continue
                 if frame is None:
                     break
                 event = frame.get("event")
@@ -120,15 +131,16 @@ def dispatch_antigravity_cli(prompt: str, cwd: Path, run_dir: Path, model: str,
                     response = frame["result"]
                     if not isinstance(response, dict):
                         raise ValueError("Antigravity terminal result must be an object")
-            child.wait(timeout=None if deadline is None else max(0, deadline - time.monotonic()))
+            if not timeout and not cancelled_local:
+                child.wait(timeout=None if deadline is None else max(0, deadline - time.monotonic()))
         except (queue.Empty, subprocess.TimeoutExpired):
             timeout = True
         finally:
-            transport.close(grace=0 if child.returncode is None else 1)
+            transport.close(grace=0 if (child.returncode is None or cancelled_local) else 1)
 
     response = response or {}
     status = str(response.get("status") or "").upper()
-    accepted = not timeout and child.returncode == 0 and status == "SUCCESS"
+    accepted = not timeout and not cancelled_local and child.returncode == 0 and status == "SUCCESS"
     final_reply = response.get("response")
     stream_reply = redact("".join(chunks))
     reply = redact(final_reply) if isinstance(final_reply, str) else stream_reply

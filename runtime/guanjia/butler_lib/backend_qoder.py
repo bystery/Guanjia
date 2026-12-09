@@ -12,7 +12,7 @@ from . import qoder_login, qoder_session
 from .account_login import BrowserLogin, profile_directory
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, not_sent_refusal
 from .backend_runtime import (Backend, BRIDGES_DIR, CatalogPolicy, DRIVERS_DIR, NODE,
-                              ProfileSpec, attach_facts, discover_models,
+                              NativeTurnFiles, ProfileSpec, attach_facts, discover_models,
                               hidden_console_kwargs, node_preload_args, redact, run_driver)
 
 from .install_paths import InstallPath, windows_product_path
@@ -156,8 +156,10 @@ def _run(command: tuple[InstallPath, ...], product: str,
     cfg["prompt"] = prompt
     # 驱动等待：None=完成驱动（协议桥 等原生 result 事件，无任务截止）；
     # 显式预算仅作为本地观察窗口，保留收尾宽限。
+    files = NativeTurnFiles(run_dir)
     result = run_driver(_TURN_DRIVER, run_dir / _TURN_CONFIG, cfg,
-                        None if timeout_s is None else timeout_s + 60)
+                        None if timeout_s is None else timeout_s + 60,
+                        cancel_requested=files.cancel_requested)
     result = _qoder_receipt(result, cfg)
     result["argv_flags"] = {"permissionMode": cfg["permissionMode"], "model": model,
                             "reusedConversation": False, "adapter": product}

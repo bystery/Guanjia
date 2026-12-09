@@ -45,8 +45,13 @@ def home(entry: dict) -> Path | None:
     return profile_directory("miaoshou", reference) if reference else None
 
 
-def identity_digest(token: str) -> str:
-    """Hash one Miaoshou passport token into a deterministic credential fingerprint."""
+def identity_digest(uid: str) -> str:
+    """Hash one Miaoshou stable userId into a deterministic account identity digest."""
+    return hashlib.sha256(b"miaoshou-uid:" + str(uid).strip().encode("utf-8")).hexdigest()
+
+
+def token_digest(token: str) -> str:
+    """Hash one Miaoshou passport access token for short-lived cache keying."""
     return hashlib.sha256(b"miaoshou-token:" + token.encode("utf-8")).hexdigest()
 
 
@@ -309,7 +314,7 @@ def browser_login() -> BrowserLogin:
             "authSource": str(auth_file),
             "uid": uid,
             "identityName": name,
-            "identityDigest": identity_digest(token),
+            "identityDigest": identity_digest(uid),
         }
 
     return BrowserLogin(launch, allowed_link, confirm, failure_message=reported_failure)

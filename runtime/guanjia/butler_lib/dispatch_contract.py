@@ -130,10 +130,13 @@ def dispatch_state(receipt: DispatchReceipt) -> str:
         return NOT_SENT
     # 其余（unknown/缺失）才看 facts.execution.status：看门狗/收口补账写入的
     # 原生执行终态必须在该层生效，否则僵尸 run 永远无法定态。
+    # 但已被投递边界降级为 deliveryUncertain=True 的回执绝不得被旧 facts.not_sent 还原成 not_sent。
     facts = receipt.get("facts")
     execution = facts.get("execution") if isinstance(facts, dict) else None
     status = execution.get("status") if isinstance(execution, dict) else None
-    if status in (FAILED, NOT_SENT, COMPLETED):
+    if status in (FAILED, COMPLETED):
+        return status
+    if status == NOT_SENT and receipt.get("deliveryUncertain") is not True:
         return status
     return UNKNOWN
 

@@ -28,7 +28,7 @@ from .backend_runtime import (
     timeout_receipt,
     verify_project,
 )
-from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED, not_sent_refusal
+from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN, not_sent_refusal
 from .miaoshou_account import resolve_account_token
 from .miaoshou_login import AGENT_BASE, identity_digest
 from .process_identity import end_process
@@ -291,7 +291,7 @@ class _SseStream:
             if self._sock is not None:
                 self._sock.settimeout(None)
             while not self._closed.is_set():
-                raw = resp.fp.readline()
+                raw = resp.readline()
                 if not raw:
                     break
                 line = raw.decode("utf-8", "replace").strip()
@@ -718,12 +718,12 @@ def run(executable: str, prompt: str, cwd: Path, run_dir: Path,
         profile: dict, timeout_s: int | None) -> dict:
     """Run one CatPaw CLI server turn (fresh or resumed managed conversation)."""
     entry = profile["accountEntry"]
-    token, profile_dir, _, refusal = resolve_account_token(entry)
-    if refusal or not token or profile_dir is None:
+    token, profile_dir, uid, refusal = resolve_account_token(entry)
+    if refusal or not token or not uid or profile_dir is None:
         return attach_facts(refusal or not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED"),
                             requested_model=profile["model"])
 
-    fingerprint = identity_digest(token)
+    fingerprint = identity_digest(uid)
     resume = profile.get("nativeSessionId") if profile.get("managedSession") else None
     if resume:
         if profile.get("managedCredentialFingerprint") != fingerprint:
@@ -758,6 +758,7 @@ def run(executable: str, prompt: str, cwd: Path, run_dir: Path,
     sse: _SseStream | None = None
     server: _CatpawServerProcess | None = None
     setup_error: dict | None = None
+    start_dispatched = False
 
     with tempfile.TemporaryDirectory(prefix="ms-attempt-", dir=run_dir) as attempt_tmp:
         temp_home = Path(attempt_tmp) / "home"
@@ -808,13 +809,23 @@ def run(executable: str, prompt: str, cwd: Path, run_dir: Path,
                             projectPath=state.observed_project,
                             resumeMode="native_resume" if resume else "fresh_managed",
                         )
+                        start_dispatched = True
                         server.request_json("POST", f"/v2/conversation/{conv_id}/start", {
                             "message": prompt, "permissionMode": mode, "config": cfg_payload,
                         }, timeout=10.0)
                         _drive_sse_turn(server, sse, files, conv_id, state)
         except (OSError, ValueError) as exc:
             if setup_error is None and not state.timed_out:
-                setup_error = not_sent_refusal("E_BACKEND_UNAVAILABLE", error=redact(str(exc)))
+                if start_dispatched:
+                    setup_error = {
+                        "accepted": False,
+                        "dispatchState": UNKNOWN,
+                        "deliveryUncertain": True,
+                        "error_code": "E_BACKEND_UNAVAILABLE",
+                        "error": redact(str(exc)),
+                    }
+                else:
+                    setup_error = not_sent_refusal("E_BACKEND_UNAVAILABLE", error=redact(str(exc)))
         finally:
             if sse is not None:
                 sse.close()

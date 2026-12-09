@@ -220,8 +220,15 @@ class _Context:
                 remaining.append(entry)
                 self.report["errors"] += 1
                 continue
+            if candidate.newest is None or candidate.newest > self.cutoff:
+                continue  # 仍在保留期内或重新活跃：不再沿用旧台账删除
             if self._protected(candidate):
                 entry["reason"] = "protected"
+                entry["at"] = now_iso()
+                remaining.append(entry)
+                continue
+            if candidate.profile and candidate.backend and self.profile_busy(Path(candidate.profile), candidate.backend):
+                entry["reason"] = "profile_busy"
                 entry["at"] = now_iso()
                 remaining.append(entry)
                 continue
@@ -300,7 +307,7 @@ def _scan_references(runs_root: Path, data_dir: Path) -> _References:
         order = runs_store.decode(row["order_json"])
         receipt = runs_store.decode(row["receipt_json"])
         meta = runs_store.decode(row["result_meta_json"])
-        backend = row["backend"] or order.get("backend") or receipt.get("backend")
+        backend = row["backend"] or order.get("backend") or order.get("pinnedBackend") or receipt.get("backend")
         adapter = REGISTRY.get(backend)
         directory = backend if adapter and adapter.profile_spec else None
         for sid in (
@@ -317,7 +324,8 @@ def _scan_references(runs_root: Path, data_dir: Path) -> _References:
             continue
         names = {
             value for value in (
-                row["account"], order.get("account"), order.get("managedAccount"), receipt.get("account"),
+                row["account"], order.get("account"), order.get("pinnedAccount"),
+                order.get("managedAccount"), receipt.get("account"),
             ) if isinstance(value, str) and value
         }
         for name in names:

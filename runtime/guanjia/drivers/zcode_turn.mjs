@@ -147,10 +147,22 @@ try {
   }
   out.dispatchState = 'unknown';
   observe(null, 'sending');
+  const extractNativeError = (e) => {
+    if (!e || typeof e !== 'object') return null;
+    if (e.nativeError && typeof e.nativeError === 'object') return e.nativeError;
+    if ('code' in e || 'data' in e || 'providerCode' in e || 'providerBusinessCode' in e) {
+      const obj = {};
+      for (const k of ['code', 'message', 'data', 'providerCode', 'providerBusinessCode']) {
+        if (e[k] !== undefined) obj[k] = e[k];
+      }
+      if (Object.keys(obj).length) return obj;
+    }
+    return null;
+  };
   const pending = a.sendTurn(cfg.prompt).then(
     (t) => ({ resolved: t }), (e) => ({
       rejected: String((e && e.message) || e), requestAccepted: e?.requestAccepted,
-      nativeError: e?.nativeError,
+      nativeError: extractNativeError(e),
     }));
   let turn = await waitForTurn([pending, cancelSignal], TURN_TIMEOUT_MS);
   const cancelForwarded = turn === CANCEL;
@@ -207,7 +219,13 @@ try {
   out.accepted = false;
   const message = typeof e?.message === 'string' ? e.message : 'ZCode 原生请求失败';
   out.error = redactSecrets(message);
-  if (typeof e?.code === 'number') out.nativeError = {code: e.code};
+  if (e && typeof e === 'object' && ('code' in e || 'data' in e || 'providerCode' in e || 'providerBusinessCode' in e)) {
+    const obj = {};
+    for (const k of ['code', 'message', 'data', 'providerCode', 'providerBusinessCode']) {
+      if (e[k] !== undefined) obj[k] = e[k];
+    }
+    if (Object.keys(obj).length) out.nativeError = obj;
+  }
   if (out.dispatchState === 'not_sent' && /Provider Registry.*不存在.*(?:Model|Provider)/i.test(message)) {
     out.error_code = 'E_ACCOUNT_MODEL_UNAVAILABLE';
   }

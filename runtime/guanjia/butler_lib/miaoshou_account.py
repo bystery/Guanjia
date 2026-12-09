@@ -20,6 +20,7 @@ from .miaoshou_login import (
     gateway_get,
     home,
     identity_digest,
+    token_digest,
     token_from_credentials,
     uid_from_credentials,
 )
@@ -58,11 +59,11 @@ def resolve_account_token(entry: dict) -> tuple[str | None, Path | None, str | N
     cred = credentials(profile_dir)
     token = token_from_credentials(cred)
     uid = uid_from_credentials(cred)
-    if not token:
+    if not token or not uid:
         return None, profile_dir, uid, not_sent_refusal(
             "E_ACCOUNT_AUTH_REQUIRED", error="妙手账号凭据缺失或格式无效，请重新登录"
         )
-    digest = identity_digest(token)
+    digest = identity_digest(uid)
     expected = entry.get("identityDigest")
     if expected and expected != digest:
         return None, profile_dir, uid, not_sent_refusal(
@@ -237,7 +238,7 @@ def model_catalog(entry: dict) -> tuple[list[dict], list[dict]]:
         reason = "identity_mismatch" if code == "E_MANAGED_ACCOUNT_CHANGED" else "credential_missing"
         return [], [{"stage": "local_credentials", "reason": reason, "error_code": code}]
 
-    cache_key = (str(profile_dir.resolve()), identity_digest(token))
+    cache_key = (str(profile_dir.resolve()), token_digest(token))
     now = time.monotonic()
     with _catalog_lock:
         cached = _catalog_cache.get(cache_key)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import sys
 import traceback
@@ -12,21 +13,41 @@ from pathlib import Path
 from threading import Thread
 
 from . import panel_assets
-from .backend_runtime import redact
-from .runtime_config import panel_port, panel_url
+from .backend_runtime import NoRedirect, redact
+from .process_identity import create_time, is_alive
+from .runtime_config import data_dir, panel_port, panel_url
+from .storage import write_json
 
 
 PANEL_MARKER = b"guanjia-model-picker"  # 页面标记：探测端口上是否已有健康的管家面板
 
 
+def _panel_endpoint_path(port: int) -> Path:
+    return data_dir() / f"panel-endpoint-{port}.json"
+
+
 def _panel_healthy(port: int) -> bool:
-    """GET / 探测（1.5s 超时）：响应 HTML 含面板标记即视为健康的管家面板。"""
+    """无代理 /health 探测（1.5s 超时）：须同时匹配本地端点文件的活进程身份与 probe nonce。"""
+    endpoint = _panel_endpoint_path(port)
     try:
-        with urllib.request.urlopen(panel_url(port), timeout=1.5) as response:
-            body = response.read()
+        meta = json.loads(endpoint.read_text(encoding="utf-8"))
+        pid = meta["pid"]
+        created = meta["created"]
+        probe = meta["probe"]
+        if (type(pid) is not int or type(created) is not int
+                or not isinstance(probe, str) or not probe
+                or not is_alive(pid, created)):
+            return False
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    req = urllib.request.Request(f"{panel_url(port).rstrip('/')}/health", headers={"Host": f"127.0.0.1:{port}"})
+    try:
+        with opener.open(req, timeout=1.5) as response:
+            got = response.headers.get("X-Guanjia-Panel-Probe", "")
+            return response.status == 204 and secrets.compare_digest(got, probe)
     except (OSError, http_client.HTTPException):
         return False
-    return PANEL_MARKER in body
 
 
 class _PanelServer(ThreadingHTTPServer):
@@ -54,6 +75,7 @@ class _ReusedPicker:
 class LocalPicker:
     def __init__(self, page: Path | None, actions: dict, port: int | None = None):
         key = secrets.token_urlsafe(32)
+        probe = secrets.token_urlsafe(24)
         self.key = key
         self.actions = dict(actions)
         self_actions = self.actions  # 供嵌套 Handler 闭包读取合并后的动作表（含队列 API）
@@ -89,7 +111,20 @@ class LocalPicker:
                            "application/json; charset=utf-8")
 
             def do_GET(self):
-                if document is None or self.headers.get("Host") != host or self.path != "/":
+                if self.headers.get("Host") != host:
+                    self._json(404, {"error": "找不到页面"})
+                    return
+                if self.path == "/health" and document is not None:
+                    self.send_response(204)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Guanjia-Panel-Probe", probe)
+                    self.end_headers()
+                    return
+                fetch_site = self.headers.get("Sec-Fetch-Site")
+                if fetch_site and fetch_site not in ("none", "same-origin"):
+                    self._json(403, {"error": "禁止跨站读取面板页面"})
+                    return
+                if document is None or self.path != "/":
                     self._json(404, {"error": "找不到页面"})
                     return
                 self._send(200, document, "text/html; charset=utf-8")
@@ -130,6 +165,19 @@ class LocalPicker:
         host = f"127.0.0.1:{self._server.server_port}"
         origin = f"http://{host}"
         self.url = f"{origin}/"
+        self._endpoint_path: Path | None = None
+        self._endpoint_doc: dict | None = None
+        if document is not None:
+            pid = os.getpid()
+            created = create_time(pid)
+            if created is not None:
+                self._endpoint_path = _panel_endpoint_path(self._server.server_port)
+                self._endpoint_doc = {"pid": pid, "created": created, "port": self._server.server_port, "probe": probe}
+                try:
+                    write_json(self._endpoint_path, self._endpoint_doc)
+                except OSError:
+                    self._endpoint_path = None
+                    self._endpoint_doc = None
         self._thread = Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
 
@@ -157,3 +205,10 @@ class LocalPicker:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join()
+        if self._endpoint_path is not None and self._endpoint_doc is not None:
+            try:
+                recorded = json.loads(self._endpoint_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                recorded = None
+            if recorded == self._endpoint_doc:
+                self._endpoint_path.unlink(missing_ok=True)

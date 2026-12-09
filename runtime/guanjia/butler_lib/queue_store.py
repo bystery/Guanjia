@@ -211,9 +211,38 @@ def pending_entry(conn, run_id: str):
     ).fetchone()
 
 
+def encode_exclusions(excluded_accounts=None, excluded_backends=()) -> str:
+    accounts = sorted([b, a] for b, a in (excluded_accounts or ()))
+    backends = sorted(set(excluded_backends or ()))
+    if not accounts and not backends:
+        return "{}"
+    return json.dumps({"accounts": accounts, "backends": backends})
+
+
+def decode_exclusions(raw) -> tuple[set[tuple[str, str]], frozenset[str]]:
+    if not isinstance(raw, str) or not raw or raw == "{}":
+        return set(), frozenset()
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return set(), frozenset()
+    if not isinstance(data, dict):
+        return set(), frozenset()
+    accounts = {
+        (item[0], item[1])
+        for item in (data.get("accounts") or ())
+        if isinstance(item, list) and len(item) == 2
+        and isinstance(item[0], str) and isinstance(item[1], str)
+    }
+    backends = frozenset(
+        item for item in (data.get("backends") or ()) if isinstance(item, str)
+    )
+    return accounts, backends
+
+
 def pending_before(conn, entry, now):
     return conn.execute(
-        """SELECT pinned_backend, pinned_account FROM pending_queue
+        """SELECT pinned_backend, pinned_account, excluded_json FROM pending_queue
            WHERE ready_at <= ? AND (seq, created_at, rowid) < (?, ?, ?)
            ORDER BY seq, created_at, rowid""",
         (now, entry["seq"], entry["created_at"], entry["rowid"]),
@@ -231,12 +260,22 @@ def pending_entries(conn):
     return conn.execute("SELECT * FROM pending_queue ORDER BY seq, created_at, rowid").fetchall()
 
 
-def enqueue(conn, run_id, now, backend=None, account=None, *, pid=None, created=None, ready_at=0.0) -> None:
+def enqueue(conn, run_id, now, backend=None, account=None, *, pid=None, created=None, ready_at=0.0,
+            excluded_accounts=None, excluded_backends=()) -> None:
     conn.execute(
         """INSERT INTO pending_queue (
-               run_id, seq, pinned_backend, pinned_account, runner_pid, runner_create_time, created_at, ready_at
-           ) SELECT ?, coalesce(max(seq), 0) + 1, ?, ?, ?, ?, ?, ? FROM pending_queue""",
-        (run_id, backend, account, pid, created, now, ready_at),
+               run_id, seq, pinned_backend, pinned_account, runner_pid, runner_create_time, created_at, ready_at,
+               excluded_json
+           ) SELECT ?, coalesce(max(seq), 0) + 1, ?, ?, ?, ?, ?, ?, ? FROM pending_queue""",
+        (run_id, backend, account, pid, created, now, ready_at,
+         encode_exclusions(excluded_accounts, excluded_backends)),
+    )
+
+
+def set_excluded(conn, run_id: str, excluded_accounts=None, excluded_backends=()) -> None:
+    conn.execute(
+        "UPDATE pending_queue SET excluded_json = ? WHERE run_id = ?",
+        (encode_exclusions(excluded_accounts, excluded_backends), run_id),
     )
 
 

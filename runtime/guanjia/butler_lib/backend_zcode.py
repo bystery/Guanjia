@@ -320,10 +320,14 @@ def _quota_receipt(result: dict) -> dict:
                "error_code": QUOTA_EXHAUSTED if exhausted else RATE_LIMITED,
                "quotaKind": "exhausted" if exhausted else "rate_limit",
                "dispatchState": NOT_SENT if result.get("requestAccepted") is False else UNKNOWN}
-    # 单模型限额/该模型未开通：折叠成统一契约标准错误码（归类 model_unavailable）。
+    # 单模型限额/该模型未开通：配额耗尽折叠为 E_ACCOUNT_MODEL_UNAVAILABLE，
+    # 瞬时单模型限流保持 RATE_LIMITED + modelScopedLimit=True（走短退避而非 12h 硬跳过）。
     if model_scoped_only(native) or model_scoped_only(data):
-        receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
-                       modelScopedLimit=True)
+        if limited and not exhausted:
+            receipt["modelScopedLimit"] = True
+        else:
+            receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
+                           modelScopedLimit=True)
     return receipt
 
 

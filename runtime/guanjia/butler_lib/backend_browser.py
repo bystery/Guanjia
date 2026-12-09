@@ -21,7 +21,7 @@ from .runtime_config import data_dir as _data_dir
 from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NODE,
                               Backend, CatalogPolicy, ModelDiscovery, redact)
 from .dispatch_contract import (BACKEND_UNAVAILABLE, CANCELLED, COMPLETED, NOT_SENT, UNKNOWN,
-                                DispatchReceipt, ExecutionProfile)
+                                DispatchReceipt, ExecutionProfile, dispatch_state)
 from .web_browser import deepseek, gemini, transport
 from .web_browser.cdp_stream import (CdpError, CommandTimeout, ConditionContractError,
                                      SessionClosed)
@@ -776,6 +776,11 @@ def _settle_recovered(run_dir: Path, receipt: DispatchReceipt) -> None:
     order = runs_store.order_of(row) or chain.get("order") or {"runId": run_id}
     # The previous accepted flag described the old observation. Keep its artifact evidence.
     chain.pop("accepted", None)
+    if dispatch_state(receipt) == COMPLETED:
+        from . import acceptance as _acceptance
+
+        if _acceptance.has_declared_acceptance(order):
+            chain["acceptance"] = _acceptance.accept_order(order, run_dir, receipt=receipt)
     outcome = RunOutcome.settle(receipt, chain, order)
     receipt["runOutcome"] = outcome.document()
     updated = {**chain, "schema": chain.get("schema") or "butler-entry-execution/1",

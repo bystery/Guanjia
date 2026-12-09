@@ -46,7 +46,9 @@ def _previous_context(runs_root: Path, profile: dict, cwd: Path) -> tuple[dict |
     prev_dir = runs_root / prev_id
     chain = runs_store.result_of(runs_store.get(prev_id)) or {}
     receipt = chain.get("receipt") or {}
-    if receipt.get("dispatchState") == "not_sent":
+    if (receipt.get("dispatchState") == "not_sent"
+            or (receipt.get("dispatchState") == "cancelled"
+                and receipt.get("error_code") == "E_CANCELLED_BEFORE_SEND")):
         try:
             receipt, confirmed_id = managed_cli.resumable_turn(
                 runs_root, managed_cli.prior_order(runs_root, prev_id))

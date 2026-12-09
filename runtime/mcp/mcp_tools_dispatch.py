@@ -94,7 +94,7 @@ DISPATCH_INPUT_SCHEMA = {
                             "cmd": {
                                 "type": "array",
                                 "items": {"type": "string"},
-                                "description": "命令与参数数组（仅允许 python/pytest/node/npm/git 等受支持命令）",
+                                "description": "命令与参数数组（仅允许 python/python3/py、node 或 cwd 内相对 .py 脚本）",
                             },
                             "path": {"type": "string", "description": "可选：限制在允许目录内的相关路径"},
                         },
@@ -285,6 +285,12 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
         q = anchor_path(p, cwd_raw)
         if roots and not _within(q, roots):
             return {"accepted": False, "error": "E_ALLOWED_PATH_OUTSIDE_ROOTS", "detail": f"allowedPaths 项不在允许根内: {p}", "isError": True}
+    for att in (args.get("attachments") or []):
+        if not isinstance(att, str) or not att.strip():
+            return {"accepted": False, "error": "E_BAD_ATTACHMENT", "detail": f"attachments 项必须是非空路径: {att!r}", "isError": True}
+        q = anchor_path(att, cwd_raw)
+        if roots and not _within(q, roots):
+            return {"accepted": False, "error": "E_ATTACHMENT_OUTSIDE_ROOTS", "detail": f"attachments 项不在允许根内: {att}", "isError": True}
 
     resolved_cwd = canonical_display(cwd_raw)
     if resolved_cwd is None:

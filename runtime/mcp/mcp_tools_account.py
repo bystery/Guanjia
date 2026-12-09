@@ -384,7 +384,13 @@ def _tool_picker_action(ctx: McpContext, args: dict) -> dict:
     with ctx.local_picker_lock:
         picker = ctx.local_picker
     if picker is not None and picker.key is None:
-        return {"panelUrl": picker.url, "reused": True, "openHint": "已有运行中的管家面板，请直接访问 panelUrl。"}
+        return {
+            "isError": True,
+            "error": "E_PICKER_REUSED",
+            "panelUrl": picker.url,
+            "reused": True,
+            "openHint": "已有运行中的管家面板，请直接访问 panelUrl 操作。",
+        }
     if picker is None or picker.key != key:
         raise _ToolError("E_PICKER_SCOPE", "面板链接已失效，请重新打开设置")
     try:

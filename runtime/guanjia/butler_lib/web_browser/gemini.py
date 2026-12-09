@@ -203,7 +203,9 @@ class GeminiAdapter(SiteAdapterBase):
         stop_js = (
             "(function(){var btns=document.querySelectorAll('button[aria-label]');"
             "for(var i=0;i<btns.length;i++){var l=(btns[i].getAttribute('aria-label')||'').trim();"
-            "if(l.indexOf('停止')>=0||l==='Stop'||l==='Stop generating')return btns[i];}"
+            "var ll=l.toLowerCase();"
+            "if(l.indexOf('停止')>=0||ll==='stop'||ll.indexOf('stop generating')>=0"
+            "||ll.indexOf('stop response')>=0||ll.indexOf('stop streaming')>=0)return btns[i];}"
             "return null;})()")
         return await cdp_click(self.s, stop_js)
 
@@ -266,7 +268,8 @@ class GeminiAdapter(SiteAdapterBase):
             var send=document.querySelector('button[aria-label="发送"]')||document.querySelector('button[aria-label="Send"]');
             var stop=0;var btns=document.querySelectorAll('button[aria-label]');
             for(var i=0;i<btns.length;i++){var l=(btns[i].getAttribute('aria-label')||'').trim();
-                if(l.indexOf('停止')>=0||l==='Stop'||l==='Stop generating'){stop++;}}
+                var ll=l.toLowerCase();
+                if(l.indexOf('停止')>=0||ll==='stop'||ll.indexOf('stop generating')>=0||ll.indexOf('stop response')>=0||ll.indexOf('stop streaming')>=0){stop++;}}
             return JSON.stringify({href:location.href, composerFound:!!editor, sendFound:!!send,
                 stopVisible:stop});
         })()"""
@@ -289,7 +292,8 @@ class GeminiAdapter(SiteAdapterBase):
                  "return {key:keyOf(n.e),index:i,userIndex:n.userIndex,assistant:n.assistant,text:t,blockText:n.assistant?t:''};});"
                  "var stop=0;var btns=document.querySelectorAll('button[aria-label]');"
                  "for(var i=0;i<btns.length;i++){var l=(btns[i].getAttribute('aria-label')||'').trim();"
-                 "if(l.indexOf('停止')>=0||l==='Stop'||l==='Stop generating'){stop++;}}"
+                 "var ll=l.toLowerCase();"
+                 "if(l.indexOf('停止')>=0||ll==='stop'||ll.indexOf('stop generating')>=0||ll.indexOf('stop response')>=0||ll.indexOf('stop streaming')>=0){stop++;}}"
                  # 编辑器已清空是发送被站点接受的最强页效应之一（编辑框内容被
                  # 站点取走），页效应兜底必须与面板增长同时成立。
                  # title 供 lifecycle 第三验收信号（标题变化+编辑器已清空双条件）
@@ -381,19 +385,26 @@ class GeminiAdapter(SiteAdapterBase):
     async def bind_turn(self, user_ref: dict, *, prompt: str, request_id: str,
                         baseline: dict | None = None) -> Binding:
         """Bind the observed user query using its index in the user-query list."""
-        probe = f"""(function(){{var PROMPT={json.dumps(prompt)};
+        baseline = baseline or {}
+        min_uq = baseline.get("uqCount") if type(baseline.get("uqCount")) is int else 0
+        probe = f"""(function(){{var PROMPT={json.dumps(prompt)};var MIN_UQ={min_uq};
+            function norm(s){{return (s||'').replace(/\\s+/g,' ').trim();}}
+            function compact(s){{return norm(s).replace(/\\s+/g,'');}}
+            var PN=norm(PROMPT);var PC=compact(PROMPT);
             var uqs=document.querySelectorAll('user-query');var idx=-1;
-            for(var i=uqs.length-1;i>=0;i--){{var t=(uqs[i].textContent||'').trim();
-                if(t.indexOf(PROMPT)>=0){{idx=i;break;}}}}
+            for(var i=uqs.length-1;i>=MIN_UQ;i--){{var t=norm(uqs[i].textContent);var tc=compact(uqs[i].textContent);
+                if((PN&&t.indexOf(PN)>=0)||(PC.length>=10&&tc.indexOf(PC)>=0)){{idx=i;break;}}}}
             return JSON.stringify({{url:location.href,uqCount:uqs.length,uqIdx:idx}});
         }})()"""
         d = await self._probe_json(probe) or {}
-        baseline = baseline or {}
         uq_count = int(d.get("uqCount") or 0)
         observed_index = user_ref.get("userIndex")
         uq_idx = observed_index if type(observed_index) is int and 0 <= observed_index < uq_count else d.get("uqIdx", -1)
         if type(uq_idx) is not int or not 0 <= uq_idx < uq_count:
-            raise ConditionContractError("Gemini could not identify the accepted user query")
+            if uq_count > min_uq and user_ref.get("titleBefore") is not None:
+                uq_idx = uq_count - 1
+            else:
+                raise ConditionContractError("Gemini could not identify the accepted user query")
         user_message_id = (f"gemi-uq#{d.get('uqCount', '-')}"
                            f"@i={uq_idx if uq_idx >= 0 else '-'}@fp={short_hash(prompt)}")
         return Binding(
@@ -475,7 +486,7 @@ class GeminiAdapter(SiteAdapterBase):
                     if(ut===FULL_STRIP||(FULL_STRIP.length>=10&&ut.indexOf(FULL_STRIP)>=0)){{ourUqIdx=i;matchKind='full-stripped';break;}}
                     if(FULL_C.length>=10&&utC.indexOf(FULL_C)>=0){{ourUqIdx=i;matchKind='full-compact';break;}}
                 }}
-                if(ANCHOR>=0&&ANCHOR<uqs.length){{var at=norm(uqs[ANCHOR].textContent);
+                if(ourUqIdx<0&&ANCHOR>=0&&ANCHOR<uqs.length){{var at=norm(uqs[ANCHOR].textContent);
                     if(at.indexOf(FULLN)>=0){{ourUqIdx=ANCHOR;matchKind='anchor-full';}}}}
                 if(ourUqIdx<0){{for(var i=uqs.length-1;i>=0;i--){{if(ANCHOR>=0&&i<ANCHOR){{continue;}}
                     var t=norm(uqs[i].textContent);
@@ -514,7 +525,8 @@ class GeminiAdapter(SiteAdapterBase):
                 var stopPresent=false;
                 var btns=document.querySelectorAll('button[aria-label]');
                 for(var i=0;i<btns.length;i++){{var l=(btns[i].getAttribute('aria-label')||'').trim();
-                    if(l.indexOf('停止')>=0||l==='Stop'||l==='Stop generating'){{stopPresent=true;break;}}}}
+                    var ll=l.toLowerCase();
+                    if(l.indexOf('停止')>=0||ll==='stop'||ll.indexOf('stop generating')>=0||ll.indexOf('stop response')>=0||ll.indexOf('stop streaming')>=0){{stopPresent=true;break;}}}}
                 var html=boundNode.outerHTML;
                 var rawText=(boundNode.textContent||'').trim();
                 var panelKey=boundNode.getAttribute?(boundNode.getAttribute('data-message-id')||boundNode.getAttribute('data-id')||boundNode.getAttribute('id')||''):'';
@@ -547,6 +559,9 @@ class GeminiAdapter(SiteAdapterBase):
                 "anchor-full", "full", "full-stripped",
                 "full-compact", "anchor-bounds") else "unverified"
             bound_panel_idx = d.get("boundPanelIdx", -1)
+            if bound_panel_idx < len(binding.prior_reply_ids):
+                adapter.log(f"[sample] ignoring pre-send panel idx={bound_panel_idx} < prior={len(binding.prior_reply_ids)}")
+                return None
             reply_id = f"gemi-reply@panel#{bound_panel_idx}@u={binding.user_message_id}@fp={prompt_fp}"
             # raw textContent concatenates MathML + TeX + fallback spans; extract cleaned HTML instead
             cleaned_html = _clean_gemini_panel_html(d.get("html", ""))
@@ -557,21 +572,28 @@ class GeminiAdapter(SiteAdapterBase):
             if bool(d.get("stopPresent")):
                 adapter._stop_seen_present = True
                 adapter._no_stop_last_markup = None
+                adapter._no_stop_stable_count = 0
             elif adapter._stop_seen_present:
                 status = "completed"
                 evidence = completion_proof(
                     reply_id, "stop_button_seen_present_then_absent_for_bound_reply",
                     observed_pre_terminal=True)
-            elif cleaned_html.strip():
-                # Require stable reply markup when observation starts after the stop button disappeared.
+            elif text.strip():
+                # Require consecutive stable non-empty reply markup when observation starts after stop disappears.
                 if getattr(adapter, "_no_stop_last_markup", None) == cleaned_html:
-                    adapter._first_sample_already_terminal = True
-                    status = "completed"
-                    evidence = completion_proof(
-                        reply_id, "stable_reply_markup_with_no_stop_button_observed",
-                        observed_pre_terminal=False)
+                    adapter._no_stop_stable_count = getattr(adapter, "_no_stop_stable_count", 0) + 1
+                    if adapter._no_stop_stable_count >= 2:
+                        adapter._first_sample_already_terminal = True
+                        status = "completed"
+                        evidence = completion_proof(
+                            reply_id, "stable_reply_markup_with_no_stop_button_observed",
+                            observed_pre_terminal=False)
                 else:
                     adapter._no_stop_last_markup = cleaned_html
+                    adapter._no_stop_stable_count = 0
+            else:
+                adapter._no_stop_last_markup = None
+                adapter._no_stop_stable_count = 0
             assistant_key = d.get("panelKey") or turn_scoped_key("gemi", binding.user_message_id)
             return bound_frame(binding, reply_id, text=text, raw_html=d.get("html", ""),
                                status=status, evidence=evidence,

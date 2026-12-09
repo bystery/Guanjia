@@ -172,7 +172,8 @@ class MiaoshouBackendContractTests(unittest.TestCase):
         self.entry = {
             "account": "acc1",
             "nativeProfile": self.ref,
-            "identityDigest": miaoshou_login.identity_digest(self.token),
+            "uid": "1001",
+            "identityDigest": miaoshou_login.identity_digest("1001"),
         }
 
     def _restore_env(self) -> None:
@@ -190,7 +191,7 @@ class MiaoshouBackendContractTests(unittest.TestCase):
         confirmed = adapter.browser_login.confirm(self.profile, "")
         self.assertEqual(confirmed["uid"], "1001")
         self.assertEqual(confirmed["identityName"], "tester")
-        self.assertEqual(confirmed["identityDigest"], miaoshou_login.identity_digest(self.token))
+        self.assertEqual(confirmed["identityDigest"], miaoshou_login.identity_digest("1001"))
 
     def test_catalog_and_quota_envelopes(self) -> None:
         with mock.patch("butler_lib.miaoshou_account.build_opener") as opener:

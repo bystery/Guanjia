@@ -303,7 +303,7 @@ def _execution_profile(adapter, options: dict, account) -> dict:
 
 
 _MODEL_SELECTION_MESSAGE = "未发现可派工模型，请在管家面板刷新目录并选择模型。"
-_LOCAL_MODEL_REFUSAL_CODES = frozenset({"E_MODEL_NOT_ALLOWED", "E_ACCOUNT_MODEL_UNAVAILABLE"})
+_LOCAL_MODEL_REFUSAL_CODES = frozenset({"E_MODEL_NOT_ALLOWED"})
 
 
 def _model_until(cooldowns: dict, model: str) -> float:
@@ -401,7 +401,8 @@ def _dispatch_once(
     if not adapter.reply_only:
         offer = catalog.account_model_offers(backend, resolved_model).get(account, {})
         if not options.get("nativeSessionId") and offer.get("selectable") is False:
-            return {**base, "error_code": "E_ACCOUNT_MODEL_UNAVAILABLE", "error": str(offer.get("dispatchReason") or "该账号不支持此模型")}
+            return {**base, "error_code": "E_ACCOUNT_MODEL_UNAVAILABLE", "localModelRefusal": True,
+                    "error": str(offer.get("dispatchReason") or "该账号不支持此模型")}
     profile_options = {
         **options,
         "model": resolved_model,
@@ -456,6 +457,9 @@ def _dispatch_once(
     if not retry and state == contract.NOT_SENT:
         receipt.update(dispatchState=contract.UNKNOWN, deliveryUncertain=True,
                        error_code=contract.DELIVERY_UNCERTAIN)
+        facts = receipt.get("facts")
+        if isinstance(facts, dict) and isinstance(facts.get("execution"), dict):
+            receipt["facts"] = {**facts, "execution": {**facts["execution"], "status": contract.UNKNOWN}}
     run_control.check()
     return receipt
 
@@ -562,7 +566,10 @@ def orchestrate_order(
         model_limited = category == CATEGORY_RATE_LIMITED and model_scoped_only(receipt)
         local_model_refusal = (
             category == CATEGORY_MODEL_UNAVAILABLE
-            and receipt.get("error_code") in _LOCAL_MODEL_REFUSAL_CODES
+            and (
+                receipt.get("error_code") in _LOCAL_MODEL_REFUSAL_CODES
+                or receipt.get("localModelRefusal") is True
+            )
         )
         if (category in (CATEGORY_ACCOUNT_UNAVAILABLE, CATEGORY_MODEL_UNAVAILABLE,
                          CATEGORY_RATE_LIMITED, CATEGORY_TRANSIENT)
@@ -692,6 +699,8 @@ def orchestrate_order(
                     if not _poll_wait(run_dir, delay):
                         return _cancel_terminal()
                     continue
+                if state == "cancelled":
+                    return _cancel_terminal()
                 if state != "launch":
                     raise ValueError(f"E_BAD_REPICK_STATE: repick_slot 返回非法 state: {state!r}")
                 new_backend, account = decision["backend"], decision["account"]
@@ -717,7 +726,8 @@ def orchestrate_order(
                 if entry is None or state["status"] in ("SKIPPED_12H", "DISABLED"):
                     kind, value = "transfer", CATEGORY_ACCOUNT_UNAVAILABLE
                 elif remaining > 0:
-                    kind, value = "defer", remaining
+                    queue_event("busy_yield", backend=backend, account=account, waitUntil=state["busyUntil"])
+                    continue
                 else:
                     result = _run_model(account, entry, bound=bool(bound))
                     if isinstance(result, dict):
@@ -741,7 +751,8 @@ def orchestrate_order(
                         return _final(attempts[-1], accepted=False) if attempts else _terminal(
                             "E_QUEUE_DEFER_LIMIT", "队列连续重排等待次数超限，已停止重试", account=account
                         )
-                    dispatch_queue.defer_slot(run_id, value, pinned_backend=pinned_backend, pinned_account=bound)
+                    dispatch_queue.defer_slot(run_id, value, pinned_backend=pinned_backend, pinned_account=bound,
+                                              excluded_accounts=excluded, excluded_backends=excluded_backends)
                     continue
                 if cap := _SOFT_ATTEMPTS_PER_ACCOUNT.get(value):
                     total_soft_retries += 1
@@ -758,7 +769,8 @@ def orchestrate_order(
                             busy_until = max(busy_until, dispatch_queue.skipped_models(backend, account).get(norm_model, 0.0))
                         wait_s = max(1.0, min(120.0, busy_until - time.time()))
                         queue_event("retry_wait", backend=backend, account=account, delay=wait_s)
-                        dispatch_queue.defer_slot(run_id, wait_s, pinned_backend=pinned_backend, pinned_account=bound)
+                        dispatch_queue.defer_slot(run_id, wait_s, pinned_backend=pinned_backend, pinned_account=bound,
+                                                  excluded_accounts=excluded, excluded_backends=excluded_backends)
                     elif counts[value] >= cap:
                         excluded.add((backend, account))
                     continue

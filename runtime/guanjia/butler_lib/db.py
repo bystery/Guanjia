@@ -13,7 +13,7 @@ from .runtime_config import data_dir
 from .runs_schema import DDL as _RUNS_DDL, WORKFLOW_DDL
 
 DB_FILENAME = "guanjia.db"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _BUSY_TIMEOUT_MS = 10_000
 
 _DDL = """
@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS pending_queue (
     runner_pid         INTEGER,
     runner_create_time INTEGER,
     created_at         REAL NOT NULL,
-    ready_at           REAL NOT NULL DEFAULT 0.0
+    ready_at           REAL NOT NULL DEFAULT 0.0,
+    excluded_json      TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE INDEX IF NOT EXISTS active_slots_by_account ON active_slots (backend, account);
@@ -125,7 +126,7 @@ def _initialize(conn: sqlite3.Connection) -> None:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version == SCHEMA_VERSION:
         return
-    if version not in (0, 1, 2, 3):
+    if version not in (0, 1, 2, 3, 4):
         raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
     _enable_wal(conn)
     try:
@@ -147,7 +148,7 @@ def _initialize(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE runs DROP COLUMN {column}")
             for column in ("prepared_at", "sent_at", "settled_at"):
                 conn.execute(f"ALTER TABLE attempts DROP COLUMN {column}")
-        elif version not in (2, 3, SCHEMA_VERSION):
+        elif version not in (2, 3, 4, SCHEMA_VERSION):
             raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
         if version != SCHEMA_VERSION:
             if version == 0:
@@ -164,6 +165,12 @@ def _initialize(conn: sqlite3.Connection) -> None:
                     if "model_busy_until_json" not in cols:
                         conn.execute(
                             "ALTER TABLE account_states ADD COLUMN model_busy_until_json TEXT NOT NULL DEFAULT '{}'"
+                        )
+                if version < 5:
+                    cols = {row[1] for row in conn.execute("PRAGMA table_info(pending_queue)").fetchall()}
+                    if "excluded_json" not in cols:
+                        conn.execute(
+                            "ALTER TABLE pending_queue ADD COLUMN excluded_json TEXT NOT NULL DEFAULT '{}'"
                         )
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",

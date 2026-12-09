@@ -143,7 +143,7 @@ def account_model_offers(backend: str, model: str) -> dict[str, dict]:
         return {}
     matching: dict[str, list[dict]] = {}
     now = time()
-    for row in cached["models"]:
+    for row in cached.get("models") or ():
         if not isinstance(row, dict) or row.get("id") != model or not isinstance(row.get("offers"), list):
             continue
         for offer in row["offers"]:
@@ -225,7 +225,7 @@ def snapshot(
         }
     fingerprint = _catalog_fingerprint(adapter, pool)
     cached = _cache_read(key)
-    if cache_only and not cached:
+    if not cached and (cache_only or (not refresh and not fresh_required)):
         return {"backend": backend, "models": [], "stale": True, "needsProbe": True}
     requested_at = time() if refresh else None
     if not cache_only and _refresh_due(cached, fingerprint, fresh_required=fresh_required,
@@ -258,7 +258,7 @@ def snapshot(
     enabled = {str(entry["account"]) for entry in pool}
     models = []
     now = time()
-    for row in cached["models"]:
+    for row in cached.get("models") or ():
         row = dict(row)
         if isinstance(row.get("offers"), list):
             row["offers"] = [

@@ -376,19 +376,20 @@ def profile_usage(backend: str, profile: Path, snapshot) -> str | None:
 
 
 def directory_in_use(directory: Path, snapshot=None) -> str | None:
-    """Return a reason if any other live process references `directory` via cwd, open files, or cmdline."""
+    """Return a reason if any other live process references `directory` via cwd, env, open files, or cmdline."""
     target = normalized_path(directory)
     if not target:
         return None
     records = usage_snapshot() if snapshot is None else snapshot
-    if not records:
-        return None
+    if records is None:
+        return "无法枚举进程，按占用保留"
     self_pid = os.getpid()
     for record in records:
         if not isinstance(record, dict) or record.get("pid") == self_pid:
             continue
         pid = record.get("pid", "?")
-        values = (record.get("cwd"), *(record.get("openFiles") or ()))
+        env = record.get("env") or {}
+        values = (record.get("cwd"), *env.values(), *(record.get("openFiles") or ()))
         for value in values:
             if not isinstance(value, str) or not os.path.isabs(value):
                 continue

@@ -203,8 +203,14 @@ def _read_quota_observations(backend: str) -> dict:
 def _carry_over_sessions(backend: str, old_dir: Path, new_dir: Path) -> None:
     """Preserve isolated native session history when re-logging into the same account."""
     rel_paths = {
-        "zcode": (Path(".zcode/v2/sessions"),),
+        "zcode": (Path(".zcode/cli/db"), Path(".zcode/v2/sessions")),
         "codex": (Path("sessions"),),
+        "antigravity": (
+            Path(".gemini/antigravity-cli/conversations"),
+            Path(".gemini/antigravity-cli/brain"),
+            Path(".gemini/config/projects"),
+        ),
+        "miaoshou": (Path(".meituan-catpaw/data"),),
     }.get(backend, ())
     for rel in rel_paths:
         src = old_dir / rel
@@ -213,6 +219,12 @@ def _carry_over_sessions(backend: str, old_dir: Path, new_dir: Path) -> None:
             try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(src, dst)
+            except OSError:
+                pass
+        elif src.is_file() and not dst.exists():
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
             except OSError:
                 pass
 
@@ -228,11 +240,9 @@ def upsert_login_account(
     """Insert a new login account, or update an existing matching account's credentials in place."""
     digest = entry.get("identityDigest")
     uid = entry.get("uid")
-    old_profile = None
-    in_flight = 0
-    with db.transaction() as conn:
-        pool = _read_pool_rows(conn, backend, defaults)
-        existing = next(
+
+    def _find_existing(pool: list[dict]) -> dict | None:
+        return next(
             (
                 row for row in pool
                 if row["account"] == reference
@@ -241,6 +251,23 @@ def upsert_login_account(
             ),
             None,
         )
+
+    # Carry over native session history BEFORE the DB commit switches nativeProfile
+    # and re-enables the account so queued dispatches cannot race ahead of copytree.
+    with db.connect() as conn:
+        pre_existing = _find_existing(_read_pool_rows(conn, backend, defaults))
+    pre_old_profile = pre_existing.get("nativeProfile") if pre_existing else None
+    if isinstance(pre_old_profile, str) and pre_old_profile and pre_old_profile != reference:
+        old_dir = native_account_dir(backend, pre_old_profile)
+        new_dir = native_account_dir(backend, reference)
+        if old_dir.is_dir() and new_dir.is_dir():
+            _carry_over_sessions(backend, old_dir, new_dir)
+
+    old_profile = None
+    in_flight = 0
+    with db.transaction() as conn:
+        pool = _read_pool_rows(conn, backend, defaults)
+        existing = _find_existing(pool)
         if existing is None:
             pool.append(_normalize_entry(backend, {"account": reference, **entry}))
             _write_pool_rows(conn, backend, pool)
@@ -277,7 +304,7 @@ def upsert_login_account(
         old_dir = native_account_dir(backend, old_profile)
         new_dir = native_account_dir(backend, reference)
         if old_dir.is_dir():
-            if new_dir.is_dir():
+            if old_profile != pre_old_profile and new_dir.is_dir():
                 _carry_over_sessions(backend, old_dir, new_dir)
             if in_flight == 0:
                 _remove_native_profile_dir(backend, old_profile)

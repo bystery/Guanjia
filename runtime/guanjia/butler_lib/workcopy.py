@@ -19,16 +19,19 @@ from .path_security import canonical_cwd, canonical_display, same_cwd, scoped_fi
 from .runtime_config import data_dir
 from .storage import site_lock
 
-_COPY_IGNORE_DIRS = {
+_INTERNAL_IGNORE_DIRS = {
     ".git", "__pycache__", ".pytest_cache", ".mypy_cache", "node_modules",
-    ".venv", "venv", ".tox", ".idea", "workcopies", "runs", "dist", "build",
-    "out", "target", ".next", ".nuxt", ".cache", "coverage", ".turbo",
+    ".venv", "venv", ".tox", ".idea", "workcopies", ".next", ".nuxt",
+    ".cache", ".turbo",
 }
+_OUTPUT_IGNORE_DIRS = {"runs", "dist", "build", "out", "target", "coverage"}
+_COPY_IGNORE_DIRS = _INTERNAL_IGNORE_DIRS | _OUTPUT_IGNORE_DIRS
 _SENSITIVE_COPY_FILES = (".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "id_rsa*")
 
 
-def wc_ignore(directory, names) -> set:
-    return {name for name in names if name in _COPY_IGNORE_DIRS
+def wc_ignore(directory, names, *, include_output_dirs: bool = False) -> set:
+    ignored_dirs = _INTERNAL_IGNORE_DIRS if include_output_dirs else _COPY_IGNORE_DIRS
+    return {name for name in names if name in ignored_dirs
             or name.startswith(".butler-workflow")
             or any(fnmatch.fnmatch(name.lower(), pattern) for pattern in _SENSITIVE_COPY_FILES)
             or is_link_or_junction(Path(directory) / name)}
@@ -56,7 +59,9 @@ def _git(cwd: Path, *args, check=True, input=None, index=None) -> subprocess.Com
         env["GIT_INDEX_FILE"] = str(index)
     command = ["git", "--no-optional-locks", "-C", str(cwd), "-c", f"core.hooksPath={os.devnull}",
                "-c", "user.name=Guanjia", "-c", "user.email=guanjia@localhost",
-               "-c", "commit.gpgSign=false", "-c", "gc.auto=0", *map(str, args)]
+               "-c", "commit.gpgSign=false", "-c", "gc.auto=0",
+               "-c", "diff.noprefix=false", "-c", "color.diff=false", "-c", "color.ui=false",
+               *map(str, args)]
     result = subprocess.run(command, input=input, capture_output=True, timeout=300,
                             env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if check and result.returncode:
@@ -103,8 +108,12 @@ def _project_write_lock(root: Path):
     return site_lock(data_dir().resolve() / "locks" / f"project-write-{key}.lock", poll_s=0.01)
 
 
-def _copy_ignore(source: Path, directory, names) -> set:
-    excluded = wc_ignore(directory, names)
+def _workspace_lock(workspace_id: str):
+    return site_lock(data_dir().resolve() / "locks" / f"workcopy-{workspace_id}.lock", poll_s=0.02)
+
+
+def _copy_ignore(source: Path, directory, names, *, include_output_dirs: bool = False) -> set:
+    excluded = wc_ignore(directory, names, include_output_dirs=include_output_dirs)
     if Path(directory).relative_to(source).parts == ("runtime",):
         excluded.update({"node", "python"}.intersection(names))
     return excluded
@@ -217,21 +226,35 @@ class Workspace:
         return (f"--git-dir={self.directory / 'objects.git'}", f"--work-tree={cwd}",
                 "-c", "core.autocrlf=false")
 
-    def _tree(self, cwd: Path, index: Path, seed: str | None = None) -> str:
+    def _tree(self, cwd: Path, index: Path, *, include_output_dirs: bool = False,
+              extra_paths: list[str] = ()) -> str:
         options = self._options(cwd)
-        _git(cwd, *options, "read-tree", seed or "--empty", index=index)
+        _git(cwd, *options, "read-tree", "--empty", index=index)
         if self.git_root is not None:
             entries = _git(cwd, "ls-files", "--stage", "-z").stdout
             if entries:
                 _git(cwd, "update-index", "-z", "--index-info", input=entries, index=index)
             _git(cwd, "add", "-A", "--", *_GIT_PATHS, index=index)
         else:
+            seen: set[bytes] = set()
             paths = []
             for directory, dirs, files in os.walk(cwd):
-                excluded = _copy_ignore(cwd, directory, [*dirs, *files])
+                excluded = _copy_ignore(cwd, directory, [*dirs, *files],
+                                        include_output_dirs=include_output_dirs)
                 dirs[:] = [name for name in dirs if name not in excluded]
-                paths.extend(os.fsencode((Path(directory) / name).relative_to(cwd).as_posix())
-                             for name in files if name not in excluded)
+                for name in files:
+                    if name not in excluded:
+                        rel = os.fsencode((Path(directory) / name).relative_to(cwd).as_posix())
+                        seen.add(rel)
+                        paths.append(rel)
+            for rel_str in extra_paths:
+                candidate = cwd / rel_str
+                if (candidate.is_file() and not is_link_or_junction(candidate)
+                        and candidate.resolve().is_relative_to(cwd.resolve())):
+                    rel = os.fsencode(Path(rel_str).as_posix())
+                    if rel not in seen:
+                        seen.add(rel)
+                        paths.append(rel)
             if paths:
                 _git(cwd, *options, "--literal-pathspecs", "add", "-f",
                      "--pathspec-from-file=-", "--pathspec-file-nul",
@@ -239,25 +262,28 @@ class Workspace:
         return _git(cwd, *options, "write-tree", index=index).stdout.decode("ascii").strip()
 
     def _create_directory(self) -> None:
-        if not self.directory.exists():
-            self.directory.mkdir(parents=True)
-            return
-        previous_id = self.order.get("managedPreviousRunId")
-        if not previous_id:
-            raise FileExistsError(f"E_WORKCOPY_EXISTS: {self.directory}")
         workspace_id = self.directory.name
-        run_id = self.order["runId"]
-        with db.transaction() as conn:
-            session = runs_store.session(conn, workspace_id)
-            rows = {row["run_id"]: row for row in runs_store.workspace_runs(conn, workspace_id)}
-            current, previous = rows.get(run_id), rows.get(previous_id)
-            if (session is None or session["last_run_id"] != run_id or current is None
-                    or current["session_key"] != workspace_id or current["runner_pid"] != os.getpid()
-                    or current["finished_at"] is not None or previous is None
-                    or previous["session_key"] != workspace_id):
-                raise RuntimeError(f"E_WORKCOPY_OWNERSHIP: {run_id} cannot reclaim {self.directory}")
-            if any(_owns_workspace(row, ignore_pid=os.getpid())
-                   for other_id, row in rows.items() if other_id != run_id):
+        with _workspace_lock(workspace_id):
+            if not self.directory.exists():
+                self.directory.mkdir(parents=True)
+                return
+            previous_id = self.order.get("managedPreviousRunId")
+            if not previous_id:
+                raise FileExistsError(f"E_WORKCOPY_EXISTS: {self.directory}")
+            run_id = self.order["runId"]
+            with db.connect() as conn:
+                session = runs_store.session(conn, workspace_id)
+                rows = {row["run_id"]: row for row in runs_store.workspace_runs(conn, workspace_id)}
+                current, previous = rows.get(run_id), rows.get(previous_id)
+                if (session is None or session["last_run_id"] != run_id or current is None
+                        or current["session_key"] != workspace_id or current["runner_pid"] != os.getpid()
+                        or current["finished_at"] is not None or previous is None
+                        or previous["session_key"] != workspace_id):
+                    raise RuntimeError(f"E_WORKCOPY_OWNERSHIP: {run_id} cannot reclaim {self.directory}")
+                if any(_owns_workspace(row, ignore_pid=os.getpid())
+                       for other_id, row in rows.items() if other_id != run_id):
+                    raise RuntimeError(f"E_WORKCOPY_IN_USE: {self.directory}")
+            if process_usage.directory_in_use(self.directory):
                 raise RuntimeError(f"E_WORKCOPY_IN_USE: {self.directory}")
             _remove(self.directory, self.git_root)
             self.directory.mkdir()
@@ -270,7 +296,7 @@ class Workspace:
                 if head.returncode not in (0, 1):
                     raise RuntimeError(f"E_WORKCOPY_GIT_HEAD: {head.stderr!r}")
                 parent = head.stdout.decode("ascii").strip() or None
-                base = self._tree(self.git_root, self.directory / "base.index", parent)
+                base = self._tree(self.git_root, self.directory / "base.index")
                 parents = ("-p", parent) if parent else ()
                 commit = _git_text(self.git_root, "commit-tree", base, *parents,
                                    "-m", f"Guanjia baseline {self.order['runId']}")
@@ -288,14 +314,15 @@ class Workspace:
 
     def _diff(self, before: str, after: str, *flags: str) -> subprocess.CompletedProcess:
         return _git(self.task, *self._options(self.task), "diff", "--no-ext-diff",
-                    "--no-textconv", *flags, before, after)
+                    "--no-textconv", "--no-color", *flags, before, after)
 
-    def _merge(self, base: str, task: str, run_dir: Path) -> dict:
+    def _merge(self, base: str, task: str, run_dir: Path, *, changed_files: list[str] = ()) -> dict:
         index = self.directory / "merge.index"
         project = self.project_root
         options = self._options(project)
         with _project_write_lock(project):
-            current = self._tree(project, index, base if self.git_root else None)
+            extra = [p for p in changed_files if Path(p).parts and any(part in _OUTPUT_IGNORE_DIRS for part in Path(p).parts)] if self.git_root is None else ()
+            current = self._tree(project, index, extra_paths=extra)
             merge = _git(project, *options, "merge-tree", "--write-tree", "--name-only",
                          "--no-messages", "-z", "--merge-base", base, current, task, check=False)
             oid, _, conflict_paths = merge.stdout.partition(b"\0")
@@ -326,18 +353,20 @@ class Workspace:
         return _decode_paths(self._diff(before, after, "--name-only", "-z").stdout)
 
     def settle(self, base: str, run_dir: Path, *, accepted: bool) -> dict:
-        task = self._tree(self.task, self.directory / "task.index", base if self.git_root else None)
+        task = self._tree(self.task, self.directory / "task.index",
+                          include_output_dirs=(self.git_root is None))
         patch = run_dir / "task.diff"
         patch.write_bytes(self._diff(base, task, "--binary", "--full-index").stdout)
+        changed_files = self._changed_files(base, task)
         delivery = {
             "path": str(self.source),
             "taskDiffFile": str(patch),
             "taskSummary": self._diff(base, task, "--stat").stdout.decode("utf-8").rstrip("\n"),
-            "changedFiles": self._changed_files(base, task),
+            "changedFiles": changed_files,
         }
         if not accepted:
             return {**delivery, "state": "rejected"}
-        state = self._merge(base, task, run_dir) if task != base else {"state": "unchanged"}
+        state = self._merge(base, task, run_dir, changed_files=changed_files) if task != base else {"state": "unchanged"}
         return {**delivery, **state}
 
     def snapshot_artifacts(self, chain: dict, run_dir: Path) -> None:
@@ -374,29 +403,34 @@ def abandon(order: dict, run_dir: Path, *, conn=None) -> dict | None:
     if not RUN_ID_RE.fullmatch(task_id):
         return None
     directory = _workcopies() / task_id
-    if not directory.exists():
-        return None
-    if in_use := process_usage.directory_in_use(directory):
-        return {
-            "state": "deferred",
-            "cleanup": {
+    with _workspace_lock(task_id):
+        if not directory.exists():
+            return None
+        with (db.connect() if conn is None else nullcontext(conn)) as reader:
+            rows = runs_store.workspace_runs(reader, task_id)
+            if any(row["run_id"] != order["runId"] and _owns_workspace(row) for row in rows):
+                return None
+        if in_use := process_usage.directory_in_use(directory):
+            return {
                 "state": "deferred",
-                "error": "E_WORKCOPY_IN_USE",
-                "directory": str(directory),
-                "detail": in_use,
-            },
-        }
-    if not (directory / "baseline").is_file() or not Path(order["cwd"]).is_dir():
-        cleanup = _release(directory, order["runId"], conn=conn)
-        return {"cleanup": cleanup} if cleanup is not None else None
-    workspace = Workspace(order)
-    try:
-        delivery = workspace.settle(workspace.baseline.read_text(encoding="ascii"), run_dir, accepted=False)
-    finally:
-        cleanup = workspace.release_after_run(conn=conn)
-    if cleanup is not None:
-        delivery["cleanup"] = cleanup
-    return delivery
+                "cleanup": {
+                    "state": "deferred",
+                    "error": "E_WORKCOPY_IN_USE",
+                    "directory": str(directory),
+                    "detail": in_use,
+                },
+            }
+        if not (directory / "baseline").is_file() or not Path(order["cwd"]).is_dir():
+            cleanup = _release(directory, order["runId"], conn=conn)
+            return {"cleanup": cleanup} if cleanup is not None else None
+        workspace = Workspace(order)
+        try:
+            delivery = workspace.settle(workspace.baseline.read_text(encoding="ascii"), run_dir, accepted=False)
+        finally:
+            cleanup = workspace.release_after_run(conn=conn)
+        if cleanup is not None:
+            delivery["cleanup"] = cleanup
+        return delivery
 
 
 def collect_expired(cutoff: float, *, dry_run: bool) -> dict:
@@ -408,10 +442,13 @@ def collect_expired(cutoff: float, *, dry_run: bool) -> dict:
         try:
             if not RUN_ID_RE.fullmatch(directory.name):
                 continue
-            with db.transaction() as conn:
-                if directory.stat().st_mtime >= cutoff:
+            with _workspace_lock(directory.name):
+                if not directory.exists() or directory.stat().st_mtime >= cutoff:
                     continue
-                if any(_owns_workspace(row) for row in runs_store.workspace_runs(conn, directory.name)):
+                with db.connect() as conn:
+                    if any(_owns_workspace(row) for row in runs_store.workspace_runs(conn, directory.name)):
+                        continue
+                if process_usage.directory_in_use(directory):
                     continue
                 if dry_run:
                     report["wouldRemove"] += 1

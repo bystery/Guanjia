@@ -211,23 +211,30 @@ def _python_exe(token: str, cwd=None) -> tuple[str, str]:
 def script_argv(cmd, cwd=None, allowed_paths=None) -> tuple[list[str] | None, str]:
     import sys
 
-    if not isinstance(cmd, str) or not cmd.strip():
-        return None, "cmd 必须是非空文字"
-    c = cmd.strip()
-    if ".." in c:
-        return None, "路径逃逸（..）"
-    try:
-        tokens = shlex.split(c, posix=False)
-    except ValueError as exc:
-        return None, f"命令引号不完整：{exc}"
-    args = []
-    for token in tokens:
-        if token[0] in ('"', "'") and token[-1] == token[0]:
-            token = token[1:-1]
-        elif '"' in token or "'" in token:
-            return None, "带引号的参数须完整引用，选项与值之间须留空格"
-        args.append(token)
-    tokens = args
+    if isinstance(cmd, list):
+        if not cmd or not all(isinstance(tok, str) and tok.strip() for tok in cmd):
+            return None, "cmd 数组必须由非空字符串组成"
+        if any(".." in tok for tok in cmd):
+            return None, "路径逃逸（..）"
+        tokens = [tok.strip() for tok in cmd]
+    elif isinstance(cmd, str) and cmd.strip():
+        c = cmd.strip()
+        if ".." in c:
+            return None, "路径逃逸（..）"
+        try:
+            tokens = shlex.split(c, posix=False)
+        except ValueError as exc:
+            return None, f"命令引号不完整：{exc}"
+        args = []
+        for token in tokens:
+            if token[0] in ('"', "'") and token[-1] == token[0]:
+                token = token[1:-1]
+            elif '"' in token or "'" in token:
+                return None, "带引号的参数须完整引用，选项与值之间须留空格"
+            args.append(token)
+        tokens = args
+    else:
+        return None, "cmd 必须是非空字符串或非空字符串数组"
     head = tokens[0].lower()
     arg_tokens: list[str] = []
     if head in _PY_INTERPRETERS:

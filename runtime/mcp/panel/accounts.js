@@ -262,6 +262,8 @@ async function editAccount(changes) {
     }
     accountDialog.close();
     showToast(changes.operation === "remove" ? "已移出账号池" : "账号设置已保存");
+    void refreshQueue();
+    void refreshReadiness(product);
   } catch (error) {
     showToast(error.message, "error");
   } finally {

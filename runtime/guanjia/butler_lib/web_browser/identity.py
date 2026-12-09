@@ -102,12 +102,19 @@ def user_message_matches(text: str, prompt_norm: str, *, min_prefix: int = MIN_P
     return False
 
 def attribute_user_message(items: List[Dict[str, Any]], prompt: str, *,
-                           min_prefix: int = MIN_PREFIX_LEN) -> Optional[Dict[str, Any]]:
+                           min_prefix: int = MIN_PREFIX_LEN,
+                           min_user_index: Optional[int] = None,
+                           min_item_index: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """Return the last non-assistant snapshot item matching this turn's prompt."""
     prompt_norm = normalize_text(prompt)
     match = None
     for it in items or []:
         if it.get("assistant"):
+            continue
+        if type(it.get("userIndex")) is int:
+            if min_user_index is not None and it["userIndex"] < min_user_index:
+                continue
+        elif min_item_index is not None and type(it.get("index")) is int and it["index"] < min_item_index:
             continue
         text = normalize_text(it.get("text") or "")
         if user_message_matches(text, prompt_norm, min_prefix=min_prefix):

@@ -383,13 +383,18 @@ class ChatLifecycle:
                 mismatch = self._chat_mismatch(journal, snap.get("href"))
                 if mismatch:
                     return None, ("E_CHAT_MISMATCH", mismatch)
-                ref = attribute_user_message(snap.get("items", []), prompt)
+                base = (journal.data.get("baseline") or {}).get("adapter") or {}
+                base_core = (journal.data.get("baseline") or {}).get("core") or {}
+                min_uq = base.get("uqCount") if type(base.get("uqCount")) is int else None
+                min_item = base_core.get("itemCount") if type(base_core.get("itemCount")) is int else None
+                ref = attribute_user_message(
+                    snap.get("items", []), prompt, min_user_index=min_uq, min_item_index=min_item,
+                )
                 if ref is not None:
                     ref["observedAt"] = self._clock()
                     return ref, None
                 # 文本身份匹配失败（站点截断/加标签/重组 DOM）后，用"编辑器已清空 +
                 # 面板/助手节点新增"双条件兜底；单条件或未增长一律不成立。
-                base = (journal.data.get("baseline") or {}).get("adapter") or {}
                 effect = _page_effect_ref(base, snap, sha256_text(prompt))
                 if effect is not None:
                     effect["observedAt"] = self._clock()
@@ -769,7 +774,13 @@ class ChatLifecycle:
             if prompt is None and self.evidence is not None:
                 prompt = self.evidence.read_prompt()
             if prompt:
-                user_ref = attribute_user_message(snap.get("items", []), prompt)
+                base_adapter = (journal.data.get("baseline") or {}).get("adapter") or {}
+                base_core = (journal.data.get("baseline") or {}).get("core") or {}
+                min_uq = base_adapter.get("uqCount") if type(base_adapter.get("uqCount")) is int else None
+                min_item = base_core.get("itemCount") if type(base_core.get("itemCount")) is int else None
+                user_ref = attribute_user_message(
+                    snap.get("items", []), prompt, min_user_index=min_uq, min_item_index=min_item,
+                )
                 if user_ref is not None:
                     user_ref = {**user_ref, "reconciled": True, "observedAt": self._clock()}
         if not user_ref:
@@ -794,6 +805,8 @@ class ChatLifecycle:
             prompt = self.evidence.read_prompt()
         baseline = (journal.data.get("baseline") or {}).get("adapter") or {}
         binding = await self.adapter.bind_turn(user_ref, prompt=prompt or "", request_id=rid, baseline=baseline)
+        if binding.conversation_id:
+            self._refresh_chat_identity(journal, binding.conversation_id)
         return await self._observe(journal, binding, prompt or "", rid, recovered=True)
 
     def _cached_reply(self, journal: SendJournal, rid: str) -> LifecycleResult:

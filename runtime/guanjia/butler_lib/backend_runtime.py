@@ -458,8 +458,8 @@ class JsonLineSession:
             try:
                 if self.proc.stdin is not None:
                     self.proc.stdin.close()
-            except BrokenPipeError:
-                pass  # The child may already have closed its side of stdin.
+            except OSError:
+                pass  # Child may already have closed stdin (BrokenPipeError / Windows EINVAL).
             try:
                 self.proc.wait(timeout=grace)
                 return "exited"
@@ -468,8 +468,21 @@ class JsonLineSession:
         finally:
             for reader in self._readers:
                 reader.join(timeout=1)
-            for pipe in (self.proc.stdout, self.proc.stderr):
-                pipe.close()
+            if any(reader.is_alive() for reader in self._readers):
+                # A grandchild inherited stdout/stderr after the direct child exited;
+                # terminate the process tree so pipe write-ends close before closing BufferedReaders.
+                try:
+                    end_process(self.proc)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                for reader in self._readers:
+                    reader.join(timeout=1)
+            for reader, pipe in zip(self._readers, (self.proc.stdout, self.proc.stderr)):
+                if pipe is not None and not reader.is_alive():
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
 
 
 def native_path(raw) -> Path | None:

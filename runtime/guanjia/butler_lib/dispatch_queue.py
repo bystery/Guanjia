@@ -373,10 +373,13 @@ def _pick(entry, candidates, reserved, *, preferred_account: tuple[str, str] | N
 
 def _pick_dynamic(entry, candidates, reserved, sim_counts, sim_in_flight, capacity):
     backend, account = entry["pinned_backend"], entry["pinned_account"]
+    excl_accounts, excl_backends = store.decode_exclusions(entry["excluded_json"])
     eligible = [
         candidate for candidate in candidates
         if (backend is None or candidate[0][0] == backend)
         and (account is None or candidate[0][1] == account)
+        and candidate[0] not in excl_accounts
+        and candidate[0][0] not in excl_backends
         and candidate[2] > reserved.get(candidate[0], 0)
     ]
     if not eligible:
@@ -559,7 +562,8 @@ def _repick_evicted(diagnostics: list[dict] | None = None) -> dict:
     }
 
 
-def defer_slot(run_id: str, delay: float, *, pinned_backend=None, pinned_account=None) -> None:
+def defer_slot(run_id: str, delay: float, *, pinned_backend=None, pinned_account=None,
+               excluded_accounts=None, excluded_backends=()) -> None:
     """Yield the active slot and queue this run for a retry after the provider's delay."""
     pid = os.getpid()
     created = create_time(pid)
@@ -567,7 +571,8 @@ def defer_slot(run_id: str, delay: float, *, pinned_backend=None, pinned_account
         now = time.time()
         store.remove_slot(conn, run_id)
         store.enqueue(conn, run_id, now, pinned_backend, pinned_account, pid=pid, created=created,
-                      ready_at=now + delay)
+                      ready_at=now + delay, excluded_accounts=excluded_accounts,
+                      excluded_backends=excluded_backends)
 
 
 def resume_prepared(run_id: str) -> None:
@@ -606,6 +611,13 @@ def repick_slot(
     with db.transaction() as conn:
         now = time.time()
         store.reap_dead(conn, admission.stale_waiters)
+        run_row = conn.execute(
+            "SELECT finished_at, cancel_state FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if run_row is not None and (run_row["finished_at"] is not None or run_row["cancel_state"] != ""):
+            store.remove_slot(conn, run_id)
+            store.remove_pending(conn, run_id)
+            return {"state": "cancelled"}
         if store.active_slot(conn, run_id) is not None:
             counts = store.slot_counts(conn, excluding=run_id)
             candidates, wait_until, capacity_blocked = _candidates(
@@ -619,14 +631,16 @@ def repick_slot(
                 if prepared_backends is not None and backend not in prepared_backends:
                     store.remove_slot(conn, run_id)
                     store.enqueue(conn, run_id, now, backend_only, pinned_account,
-                                  pid=pid, created=created, ready_at=math.inf)
+                                  pid=pid, created=created, ready_at=math.inf,
+                                  excluded_accounts=excluded, excluded_backends=blocked_backends)
                     return {"state": "prepare", "backend": backend}
                 store.reserve_launch(conn, backend, account, now)
                 store.transfer_slot(conn, run_id, backend, account, now)
                 return _launch_decision(backend, account, now)
             store.remove_slot(conn, run_id)
             if wait_until is not None or capacity_blocked:
-                store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created)
+                store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created,
+                              excluded_accounts=excluded, excluded_backends=blocked_backends)
                 return {"state": "queued", "position": store.pending_position(conn, store.pending_entry(conn, run_id)),
                         "waitUntil": None if capacity_blocked else wait_until}
             return _repick_evicted(_rejection_diagnostics(
@@ -638,8 +652,11 @@ def repick_slot(
         if entry is None:
             if not acquire_if_absent:
                 return {"state": "absent"}
-            store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created)
+            store.enqueue(conn, run_id, now, backend_only, pinned_account, pid=pid, created=created,
+                          excluded_accounts=excluded, excluded_backends=blocked_backends)
             entry = store.pending_entry(conn, run_id)
+        else:
+            store.set_excluded(conn, run_id, excluded, blocked_backends)
         store.register_waiter(conn, run_id, pid, created)
         decision = _pending_decision(
             conn, admission, entry, now, excluded, blocked_backends, preferred_account=preferred,

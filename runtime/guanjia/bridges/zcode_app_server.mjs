@@ -182,6 +182,7 @@ export class ZCodeAppServerAdapter {
     this.sessionId = null;
     this.turnIds = [];
     this._failedTurnIds = new Set();
+    this._cancelledTurnIds = new Set();
     this.currentTurnId = null;
     this._stderr = '';
     // _stderr 只是有限预览；完整脱敏 stderr 追加写入 stderrLogPath。
@@ -501,6 +502,10 @@ export class ZCodeAppServerAdapter {
               this.turnIds.push(turnId);
               this._failedTurnIds.add(turnId);
               if (this._onTurnCompleted) this._onTurnCompleted(turnId, true);
+            } else if (kind === 'turn-cancelled') {
+              this.turnIds.push(turnId);
+              this._cancelledTurnIds.add(turnId);
+              if (this._onTurnCompleted) this._onTurnCompleted(turnId, true);
             }
           }
         }
@@ -690,6 +695,7 @@ export class ZCodeAppServerAdapter {
     }
 
     const turnFailed = this._failedTurnIds.has(completedTurnId);
+    const turnCancelled = this._cancelledTurnIds.has(completedTurnId);
 
     // Fetch messages and extract only new assistant text. Retry WITH catch: a
     // transient session/messages timeout right after a heavy turn must not
@@ -722,11 +728,12 @@ export class ZCodeAppServerAdapter {
     const assistantTexts = (finalMessage?.parts || [])
       .filter(part => part.type === 'text' && !part.synthetic && part.text).map(part => part.text);
     const nativeError = assistantMessages.findLast(message => message.info?.error)?.info.error || null;
-    const cancelled = nativeError?.data?.code === 'model_request_cancelled'
+    const cancelled = turnCancelled
+      || nativeError?.data?.code === 'model_request_cancelled'
       || nativeError?.data?.turnResult === 'cancelled';
 
     const replyText = assistantTexts.join('\n');
-    const replyComplete = Boolean(finalMessage && replyText.length && !turnFailed && !nativeError);
+    const replyComplete = Boolean(finalMessage && replyText.length && !turnFailed && !cancelled && !nativeError);
     return {
       turnId: completedTurnId,
       // Surface the native session identity in the turn result: the app-server
@@ -735,7 +742,7 @@ export class ZCodeAppServerAdapter {
       // managed continuation. Omitting it would persist nativeSessionId=null.
       conversationId: this.sessionId,
       nativeSessionId: this.sessionId,
-      accepted: Boolean(sendResult.accepted && !turnFailed && !nativeError && assistantTexts.length),
+      accepted: Boolean(sendResult.accepted && !turnFailed && !cancelled && !nativeError && assistantTexts.length),
       stopReason: cancelled ? 'cancelled' : nativeError || turnFailed ? 'error' : assistantTexts.length ? 'end_turn' : 'unknown',
       nativeError,
       stateRevision: sendResult.stateRevision,

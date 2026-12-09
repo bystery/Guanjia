@@ -252,6 +252,7 @@ class LoginJobs:
                                            stdin=subprocess.DEVNULL,
                                            stdout=subprocess.PIPE,
                                            stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                                           start_new_session=(os.name != "nt"),
                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except (OSError, ValueError):
                 _clean_profile(backend, reference, directory)
@@ -311,7 +312,7 @@ class LoginJobs:
             self._save(reference, job)
         except LoginFailure as exc:
             self._abort(reference, job, "expired" if exc.code == "expired" else "failed", failure=exc)
-        except (OSError, ValueError, KeyError, TypeError):
+        except Exception:
             logging.getLogger(__name__).exception("Login verification failed: %s", reference)
             self._abort(reference, job, "failed", failure=LoginFailure("identity_unverified"))
         finally:
@@ -362,7 +363,7 @@ class LoginJobs:
                     _enrollment_path(reference).unlink(missing_ok=True)
                 except OSError:
                     logging.getLogger(__name__).exception("Duplicate enrollment cleanup failed: %s", reference)
-            except (OSError, ValueError, sqlite3.Error):
+            except (OSError, ValueError, sqlite3.Error, RuntimeError):
                 logging.getLogger(__name__).exception("Login enrollment failed: %s", reference)
                 state = "save_failed"
             else:

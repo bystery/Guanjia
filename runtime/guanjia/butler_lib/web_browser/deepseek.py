@@ -348,8 +348,10 @@ class DeepSeekAdapter(SiteAdapterBase):
                 // BOTH sides (same rule as CORE user attribution; the DOM echo may
                 // be trimmed/re-wrapped, e.g. a trailing newline).
                 for(var i=kids.length-1;i>=0;i--){{
+                    // Never bind an assistant response / thinking node as the user message.
+                    if(kids[i].querySelector('.ds-markdown.ds-assistant-message-main-content,.ds-think-content')){{continue;}}
                     var t=norm(kids[i].textContent);
-                    if(t && (t===PN||(PN.length>=20&&t.indexOf(PN)>=0))&&t.length>=Math.min(PN.length,5)){{userIdx=i;break;}}
+                    if(t && (t===PN||(PN.length>=20&&t.indexOf(PN)>=0)||(PN.length>=2&&(' '+t+' ').indexOf(' '+PN+' ')>=0))&&t.length>=Math.min(PN.length,5)){{userIdx=i;break;}}
                 }}
                 if(userIdx<0) return JSON.stringify({{absent:true, why:'user-not-in-vl', vlKids:kids.length, url:location.href}});
                 // bound reply = first assistant markdown node at/after userIdx+1 inside the vl
@@ -399,7 +401,9 @@ class DeepSeekAdapter(SiteAdapterBase):
                     f"conversation url changed: {binding.conversation_id} -> {d.get('url')}")
             if not d.get("parentOk"):
                 return None
-            reply_id = f"ds-vlreply#{d.get('vlReplyIdx','-')}@user={d.get('userIdx','-')}@fp={prompt_fp}"
+            akey = d.get("assistantKey") or ""
+            reply_id = (f"ds-vlreply#key={akey}@fp={prompt_fp}" if akey
+                        else f"ds-vlreply#{d.get('vlReplyIdx','-')}@user={d.get('userIdx','-')}@fp={prompt_fp}")
             cleaned_html = d.get("cleanedHtml", "") or d.get("html", "")
             extraction = extract_reply(cleaned_html)
             text = extraction.text

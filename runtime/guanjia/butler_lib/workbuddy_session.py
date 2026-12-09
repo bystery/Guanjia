@@ -248,10 +248,14 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
         # None=完成驱动：只由 result 终态事件/进程退出/用户停止收尾，不设任务截止。
         while timeout_s is None or time.monotonic() - started < timeout_s:
             now = time.monotonic()
-            if active and not cancel_at and files.cancel_requested():
+            if not cancel_at and files.cancel_requested():
                 cancel_at = now
-                transport.send({"type": "control_request", "request_id": INTERRUPT_REQUEST_ID,
-                      "request": {"subtype": "interrupt"}})
+                if active:
+                    transport.send({"type": "control_request", "request_id": INTERRUPT_REQUEST_ID,
+                          "request": {"subtype": "interrupt"}})
+                else:
+                    error = "E_CANCELLED_BEFORE_SEND"
+                    break
             if cancel_at and now - cancel_at > CANCEL_RESULT_TIMEOUT_S:
                 error = "E_NATIVE_CANCEL_UNVERIFIED"
                 break
@@ -395,8 +399,11 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
                 if key in structured:
                     receipt[key] = structured[key]
             if model_scoped_only(structured):
-                receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
-                               modelScopedLimit=True)
+                if rate_limited:
+                    receipt["modelScopedLimit"] = True
+                else:
+                    receipt.update(error_code="E_ACCOUNT_MODEL_UNAVAILABLE", quotaKind="exhausted",
+                                   modelScopedLimit=True)
             # Only the provider's explicit refusal can establish that no work was accepted.
             if result.get("requestAccepted") is False:
                 receipt["dispatchState"] = "not_sent"
