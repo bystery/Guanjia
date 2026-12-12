@@ -26,7 +26,9 @@ def profile_env(base: dict, directory: Path) -> dict:
         "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
     )}
     return {**env, "HOME": str(directory), "USERPROFILE": str(directory),
-            "SSH_CONNECTION": "127.0.0.1 1234 127.0.0.1 22", "AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
+            "SSH_CONNECTION": "127.0.0.1 1234 127.0.0.1 22",
+            # agy.exe 仅认精确小写 "true"；写 "1" 会继续拉起 --bg-updater/--version 弹出控制台窗口。
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
 
 
 def credentials(directory: Path) -> dict:

@@ -292,8 +292,10 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, *, diag: 
         out["orchestrator"] = {"present": False}
         out["reconcile"] = {"present": False, "state": "not_configured"}
     if diag:
-        out["runtime_source"] = ctx.runtime_source
+        from . import guides
+
         out["processStartedAt"] = _process_started_at()
+        out["guides"] = guides.probe_summary(ctx.visible_tools, worker_role=guides.is_worker_role())
         if cwd is None:
             out["scope"] = "runs_root"
             out["runsRoot"] = str(runs_root)

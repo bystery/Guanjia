@@ -19,7 +19,8 @@ from urllib.parse import urlsplit
 from . import run_control, runs_store
 from .runtime_config import data_dir as _data_dir
 from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NODE,
-                              Backend, CatalogPolicy, ModelDiscovery, redact)
+                              Backend, CatalogPolicy, ModelDiscovery, redact,
+                              tail_text)
 from .dispatch_contract import (BACKEND_UNAVAILABLE, CANCELLED, COMPLETED, NOT_SENT, UNKNOWN,
                                 DispatchReceipt, ExecutionProfile, dispatch_state)
 from .web_browser import deepseek, gemini, transport
@@ -115,7 +116,7 @@ def _safe_error(stage: str, exc: Exception) -> str:
     sanitized detail lives in diagnostics.log (local controlled directory).
     """
     raw = "%s: %s" % (type(exc).__name__, exc)
-    return "stage=%s %s" % (stage, redact(raw)[:400])
+    return "stage=%s %s" % (stage, tail_text(redact(raw), 400))
 
 
 def _origin(url: str) -> str:
@@ -526,9 +527,14 @@ def _cleanup_temp_tab(
 def _run(adapter_class, url: str, prompt: str, _cwd: Path, run_dir: Path,
          profile: ExecutionProfile, timeout_s: int | None, *, attachments=None) -> DispatchReceipt:
     directory = Path(run_dir)
-    with site_lock(directory / "browser" / "observation.lock"):
-        return _run_locked(adapter_class, url, prompt, directory, profile, timeout_s,
-                           attachments=attachments)
+    try:
+        with site_lock(directory / "browser" / "observation.lock", timeout_s=0):
+            return _run_locked(adapter_class, url, prompt, directory, profile, timeout_s,
+                               attachments=attachments)
+    except TimeoutError:
+        return {"accepted": False, "dispatchState": NOT_SENT,
+                "error_code": "E_SITE_BUSY",
+                "error": "同轮浏览器观察锁正被其他执行占用，请稍后重试"}
 
 
 def _run_locked(adapter_class, url: str, prompt: str, run_dir: Path,
@@ -807,16 +813,16 @@ def _settle_recovered(run_dir: Path, receipt: DispatchReceipt) -> None:
     )
 
 
-def _executor(adapter_class, url: str, name: str, *aliases: str) -> Backend:
+def _executor(adapter_class, url: str, name: str) -> Backend:
     return Backend(run=partial(_run, adapter_class, url),
                    discover=_discover_web,
                    required_paths=(), install_paths=(NODE,),
-                   default_model=_MODEL, permission_mode="网页文本咨询", display_name=name, aliases=aliases,
+                   default_model=_MODEL, permission_mode="网页文本咨询", display_name=name,
                    catalog_policy=CatalogPolicy(cache_tag="web-default-v1"),
                    availability_probe=_availability, reply_only=True, stall_seconds=180)
 
 
 BACKENDS = {
-    "deepseek_web": _executor(deepseek.DeepSeekAdapter, "https://chat.deepseek.com/", "DeepSeek 网页", "DeepSeek网页版"),
-    "gemini_web": _executor(gemini.GeminiAdapter, "https://gemini.google.com/app", "Gemini 网页", "Gemini网页版"),
+    "deepseek_web": _executor(deepseek.DeepSeekAdapter, "https://chat.deepseek.com/", "DeepSeek 网页"),
+    "gemini_web": _executor(gemini.GeminiAdapter, "https://gemini.google.com/app", "Gemini 网页"),
 }

@@ -246,13 +246,10 @@ def _quota_driver(request: dict, *, timeout: int = 13) -> dict:
 
 def _backend(product: str, command: tuple[InstallPath, ...], model: str | None) -> Backend:
     display = {"qoder_cn": "Qoder CN", "qoder": "Qoder"}.get(product, "QoderWork CN")
-    alias = {"qoder_cn": (r"qoder\s*cn",), "qoder": (r"qoder(?!\s*cn)",)}.get(
-        product, (r"qoderwork(?:\s*cn)?",))
     return Backend(partial(_run, command, product), partial(_models, product, command),
                    (str(BRIDGES_DIR / "qoder_sdk_core.mjs"), str(DRIVERS_DIR / _TURN_DRIVER)), model, _PERMISSION,
                    permission_options=_PERMISSIONS,
                    display_name=display,
-                   aliases=alias,
                    install_paths=tuple(dict.fromkeys((NODE, *command))),
                    managed_run=partial(_managed_run, command, product),
                    managed_account_selection=True, managed_efforts=_EFFORTS,

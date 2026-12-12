@@ -2,6 +2,7 @@
 """Unified SQLite persistence (WAL mode) for Guanjia runtime state."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -13,7 +14,7 @@ from .runtime_config import data_dir
 from .runs_schema import DDL as _RUNS_DDL, WORKFLOW_DDL
 
 DB_FILENAME = "guanjia.db"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 _BUSY_TIMEOUT_MS = 10_000
 
 _DDL = """
@@ -87,12 +88,6 @@ CREATE TABLE IF NOT EXISTS model_catalogs (
     saved_at     REAL NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS host_contexts (
-    owner_session_id TEXT PRIMARY KEY,
-    cwd              TEXT,
-    updated_at       REAL NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS detected_paths (
     key        TEXT PRIMARY KEY,
     path       TEXT NOT NULL,
@@ -122,11 +117,35 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
             time.sleep(0.025)
 
 
+def _migrate_miaoshou_identity_digests(conn: sqlite3.Connection) -> None:
+    """Upgrade pre-v7 Miaoshou account rows from token-hash to uid-hash identityDigest."""
+    rows = conn.execute(
+        "SELECT account, meta_json FROM account_pools WHERE backend = 'miaoshou'"
+    ).fetchall()
+    for row in rows:
+        meta = json.loads(row["meta_json"])
+        if not isinstance(meta, dict):
+            continue
+        uid = meta.get("uid")
+        if isinstance(uid, int) and not isinstance(uid, bool):
+            uid = str(uid)
+        if not isinstance(uid, str) or not uid.strip():
+            continue
+        expected = hashlib.sha256(b"miaoshou-uid:" + uid.strip().encode("utf-8")).hexdigest()
+        if meta.get("identityDigest") == expected:
+            continue
+        meta["identityDigest"] = expected
+        conn.execute(
+            "UPDATE account_pools SET meta_json = ? WHERE backend = 'miaoshou' AND account = ?",
+            (json.dumps(meta, ensure_ascii=False), row["account"]),
+        )
+
+
 def _initialize(conn: sqlite3.Connection) -> None:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version == SCHEMA_VERSION:
         return
-    if version not in (0, 1, 2, 3, 4):
+    if version not in (0, 1, 2, 3, 4, 5, 6):
         raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
     _enable_wal(conn)
     try:
@@ -148,7 +167,7 @@ def _initialize(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE runs DROP COLUMN {column}")
             for column in ("prepared_at", "sent_at", "settled_at"):
                 conn.execute(f"ALTER TABLE attempts DROP COLUMN {column}")
-        elif version not in (2, 3, 4, SCHEMA_VERSION):
+        elif version not in (2, 3, 4, 5, 6, SCHEMA_VERSION):
             raise RuntimeError(f"Unsupported guanjia.db schema version {version}")
         if version != SCHEMA_VERSION:
             if version == 0:
@@ -172,6 +191,10 @@ def _initialize(conn: sqlite3.Connection) -> None:
                         conn.execute(
                             "ALTER TABLE pending_queue ADD COLUMN excluded_json TEXT NOT NULL DEFAULT '{}'"
                         )
+                if version < 6:
+                    conn.execute("DROP TABLE IF EXISTS host_contexts")
+                if version < 7:
+                    _migrate_miaoshou_identity_digests(conn)
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),

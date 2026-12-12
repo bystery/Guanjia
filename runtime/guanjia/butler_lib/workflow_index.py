@@ -35,8 +35,7 @@ def state_path(cwd: Path, directory: Path) -> Path | None:
 
 
 def task_run_id(task: dict) -> str | None:
-    legacy_wait = task.get("queueWait")
-    return task.get("run_id") or (legacy_wait.get("runId") if isinstance(legacy_wait, dict) else None)
+    return task.get("run_id")
 
 
 def _register(conn, cwd: str, directory: Path, tasks: dict) -> None:

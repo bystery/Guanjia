@@ -132,34 +132,3 @@ def acknowledge_run(run_id: str) -> None:
             "UPDATE run_events SET acked_at=coalesce(acked_at, ?) WHERE run_id=? AND kind LIKE 'turn_%'",
             (time.time(), run_id),
         )
-
-
-_PENDING_SELECT = """
-    SELECT r.*, e.event_id, e.kind, e.payload_json
-    FROM runs AS r
-    JOIN run_events AS e ON e.event_id = (
-        SELECT event_id FROM run_events WHERE run_id=r.run_id AND kind LIKE 'turn_%'
-        ORDER BY event_id DESC LIMIT 1
-    )
-"""
-
-
-def pending_for_project(conn, root: Path, cwd: Path, owner: str) -> list:
-    """Fetch unacknowledged managed results for the first-prompt hook."""
-    rows = runs_store.query_by_paths(
-        conn,
-        _PENDING_SELECT,
-        [("r.run_root", "run_root", root), ("r.cwd", "cwd", cwd)],
-        where=("r.session_key IS NOT NULL", "r.owner_session_id=?", "e.acked_at IS NULL"),
-        params=(owner,),
-        order_by="r.created_at DESC",
-        limit=20,
-        row_key="run_id",
-        sort_key=lambda row: row["created_at"],
-    )
-    return [{
-        "runId": row["run_id"],
-        "eventId": runs_store.decode(row["payload_json"]).get("eventId"),
-        "cursor": row["event_id"], "type": row["kind"],
-        "verified": dispatch_contract.verification_status(runs_store.result_of(row)),
-    } for row in rows]

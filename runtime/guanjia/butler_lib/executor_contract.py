@@ -67,8 +67,7 @@ _ACCOUNT_AUTH_INVALID_CODES = frozenset({
 })
 
 # 明确判为"账号不可用"的原生错误码（各后端特有码由 Backend.account_unavailable_codes 注入）。
-# E_ZCODE_GUARD_IO 是本地状态读写失败而非登录失效，仍按次数累计。
-_ACCOUNT_UNAVAILABLE_CODES = _ACCOUNT_AUTH_INVALID_CODES | frozenset({"E_ZCODE_GUARD_IO"})
+_ACCOUNT_UNAVAILABLE_CODES = _ACCOUNT_AUTH_INVALID_CODES
 
 # 本轮未送达，执行者的能力或环境无法承接，不计入账号失败。
 _EXECUTOR_REFUSAL_CODES = frozenset({
@@ -83,6 +82,7 @@ _EXECUTOR_REFUSAL_CODES = frozenset({
     "E_NATIVE_SESSION_UNSUPPORTED",
     "E_WEB_DEFAULT_ONLY",
     "E_ATTACHMENT_UNSUPPORTED",
+    "E_MIAOSHOU_AGENT_ERROR",
 })
 
 # 本地 ZCode 保持窗按账号生效，沿用限流退避与换账号语义。
@@ -217,7 +217,7 @@ def outcome_from_receipt(
     status = next((str(receipt[key]).removeprefix("HTTP ") for key in _429_STATUS_KEYS
                    if key in receipt and str(receipt[key]).removeprefix("HTTP ").isdigit()), "")
     transient = (code in ("E_BACKEND_TRANSIENT", "E_NATIVE_SESSION_CLOSED", "E_NETWORK_ERROR",
-                          "E_TRANSPORT_ERROR", "E_STREAM_INTERRUPTED")
+                          "E_TRANSPORT_ERROR", "E_STREAM_INTERRUPTED", "E_ZCODE_GUARD_IO")
                  or (len(status) == 3 and status.startswith("5")))
     now = time.time()
     retry = _retry_after_seconds(receipt)

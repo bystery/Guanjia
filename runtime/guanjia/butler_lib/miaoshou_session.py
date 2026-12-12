@@ -21,7 +21,9 @@ import uuid
 from .backend_runtime import (
     NO_WINDOW,
     NativeTurnFiles,
+    StreamReplyAccumulator,
     attach_facts,
+    extract_message_text,
     redact,
     reply_fields,
     same_path,
@@ -62,6 +64,9 @@ _AUTH_CODES = frozenset({"2003010001", "2003010002", "2003020001", "401", "403",
 _MODEL_MISSING_CODES = frozenset({"2004020003"})
 _RATE_LIMIT_CODES = frozenset({"2004020002", "429"})
 _QUOTA_CODES = frozenset({QUOTA_EXHAUSTED, "quota_exhausted", "insufficient_quota"})
+# External CatPaw (妙手) gateway rejects CatPawCLI/catpaw-app; desktop product.json uses CatX / CATX_APP.
+_CATPAW_SOURCE = "CatX"
+_CATPAW_MODE = "CATX_APP"
 
 
 def permission_mode_for(access: str) -> str:
@@ -76,8 +81,8 @@ def _isolated_env(profile_dir: Path, temp_home: Path, logs_dir: Path, token: str
         "authTokens": {"x-passport-token": token},
         "baseURL": AGENT_BASE,
         "env": "prod",
-        "mode": "external",
-        "source": "catpaw-app",
+        "mode": _CATPAW_MODE,
+        "source": _CATPAW_SOURCE,
         "dataFolderName": ".meituan-catpaw",
         "enableAskQuestion": False,
         "enableLogReport": False,
@@ -98,64 +103,6 @@ def _isolated_env(profile_dir: Path, temp_home: Path, logs_dir: Path, token: str
         "CATPAW_ENABLE_METRICS_REPORT": "0",
         "CATPAW_LOG_REPORT_LEVEL": "silent",
     }
-
-
-class _ReplyAccumulator:
-    """Track chunked SSE deltas alongside authoritative model_end messages."""
-
-    def __init__(self) -> None:
-        self._order: list[str] = []
-        self._segments: dict[str, str] = {}
-        self._superseded: set[str] = set()
-        self._authoritative: dict[str, bool] = {}
-        self._generation = 0
-        self._anonymous = 0
-
-    def add(self, key: str | None, text: str, *, append: bool, authoritative: bool = False) -> bool:
-        if not text:
-            return False
-        if authoritative:
-            self._superseded.add(f"__stream__-{self._generation}")
-            if not key or key == "__stream__":
-                self._anonymous += 1
-                key = f"authoritative-{self._anonymous}"
-        elif not key or key == "__stream__":
-            key = f"__stream__-{self._generation}"
-        self._segments[key] = self._segments.get(key, "") + text if append else text
-        self._authoritative.pop(key, None)
-        self._authoritative[key] = authoritative
-        if key not in self._order:
-            self._order.append(key)
-        if authoritative:
-            self._generation += 1
-        return True
-
-    def tool_boundary(self) -> None:
-        self._authoritative.clear()
-        self._generation += 1
-
-    def text(self) -> str:
-        return "\n".join(self._segments[k] for k in self._order if k not in self._superseded)
-
-    def final_message(self) -> tuple[str, bool]:
-        for key in reversed(self._authoritative):
-            if key not in self._superseded:
-                return self._segments[key], self._authoritative[key]
-        return "", False
-
-
-def _assistant_text_from_message(message: dict) -> str:
-    content = message.get("content")
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return ""
-    return "".join(
-        block["text"]
-        for block in content
-        if isinstance(block, dict) and block.get("type") in ("text", "output_text")
-        and isinstance(block.get("text"), str)
-    )
 
 
 class _CatpawServerProcess:
@@ -308,7 +255,7 @@ class _SseStream:
                     self.ready.set()
                     continue
                 self.events.put(event)
-        except (OSError, ValueError, http.client.HTTPException) as exc:
+        except (OSError, ValueError, http.client.HTTPException, AttributeError) as exc:
             if not self._closed.is_set():
                 self.connect_error = redact(str(exc))
         finally:
@@ -449,7 +396,7 @@ class _TurnOutcome:
         self.started = started
         self.deadline = deadline
         self.run_dir = run_dir
-        self.stream = _ReplyAccumulator()
+        self.stream = StreamReplyAccumulator()
         self.seen_model: str | None = None
         self.model_type: int | None = None
         self.observed_project: str | None = None
@@ -557,7 +504,7 @@ def _drive_sse_turn(
             msg = data.get("message")
             if isinstance(msg, dict):
                 msg_id = data.get("messageId") or msg.get("messageId")
-                text = _assistant_text_from_message(msg)
+                text = extract_message_text(msg)
                 if text and state.stream.add(str(msg_id) if msg_id else None, text,
                                              append=False, authoritative=True):
                     state.persist_reply()
@@ -600,6 +547,7 @@ def _build_receipt(
     resume: str | None,
     timeout_s: int | None,
     fingerprint: str,
+    sse_error: str | None = None,
 ) -> dict:
     stream_text = redact(state.stream.text())
     final_text, final_authoritative = state.stream.final_message()
@@ -699,8 +647,9 @@ def _build_receipt(
         receipt.update(error_code="E_NATIVE_IDENTITY_UNVERIFIED", error="妙手会话工作目录未核实或与请求 cwd 不一致")
         execution_status, execution_detail = "failed", "原生会话工作目录未核实"
     elif not accepted:
-        receipt.update(error_code="E_NATIVE_RESULT_UNVERIFIED", error="妙手未返回 agent_end 终态事件")
-        execution_detail = "未返回 agent_end 终态"
+        detail = f"妙手事件流中断（{sse_error}），未返回 agent_end 终态事件" if sse_error else "妙手未返回 agent_end 终态事件"
+        receipt.update(error_code="E_NATIVE_RESULT_UNVERIFIED", error=detail)
+        execution_detail = detail if sse_error else "未返回 agent_end 终态"
 
     verify_project(receipt, cwd, state.observed_project)
     files.write_progress(
@@ -788,7 +737,7 @@ def run(executable: str, prompt: str, cwd: Path, run_dir: Path,
                 if model_err:
                     setup_error = not_sent_refusal("E_ACCOUNT_MODEL_UNAVAILABLE", error=model_err)
                 else:
-                    cfg_payload = {"model": state.model_type, "mode": "external", "enableAskQuestion": False}
+                    cfg_payload = {"model": state.model_type, "mode": _CATPAW_MODE, "enableAskQuestion": False}
                     server.request_json("POST", "/v2/conversation", {
                         "conversationId": conv_id, "directory": str(cwd),
                         "workspaceMode": "mono", "permissionMode": mode, "config": cfg_payload,
@@ -846,4 +795,5 @@ def run(executable: str, prompt: str, cwd: Path, run_dir: Path,
         state=state, profile=profile, cwd=cwd, io_log=io_log, files=files,
         server=server, conv_id=conv_id, mode=mode, resume=resume,
         timeout_s=timeout_s, fingerprint=fingerprint,
+        sse_error=sse.connect_error if sse else None,
     )

@@ -476,6 +476,40 @@ class QueueAndRotationTests(unittest.TestCase):
         self.assertEqual(dispatch_queue.account_skip_state(backend, account_b)["status"],
                          dispatch_queue.STATUS_ACTIVE)
 
+    def test_orchestrate_order_session_lost_hands_off_with_full_prompt(self):
+        backend, account = "codex", "acct-a"
+        entries = {backend: [{"account": account, "enabled": True}]}
+        run_dir = self.tmp / "run-handoff"
+        run_dir.mkdir()
+        order = {
+            "runId": "run-handoff", "backend": backend, "cwd": str(self.tmp),
+            "promptFile": str(run_dir / "order-prompt.md"),
+            "goal": "继续验证", "originalGoal": "原始需求目标",
+            "continueFrom": "r1", "nativeSessionId": "s1",
+        }
+        sent = []
+
+        def fake_dispatch(_backend, prompt, *args):
+            sent.append(prompt)
+            if len(sent) == 1:
+                return {"accepted": False, "dispatchState": contract.NOT_SENT,
+                        "error_code": "E_NATIVE_SESSION_NOT_FOUND", "error": "gone"}
+            return {"accepted": True, "dispatchState": contract.COMPLETED, "reply": "ok"}
+
+        with self._isolated_pool(entries), \
+                mock.patch.object(dispatch_runner, "_pool_entry", side_effect=lambda _b, a: {"account": a, "enabled": True}), \
+                mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=fake_dispatch), \
+                mock.patch.object(executor_policy, "read", return_value={"allowedModels": ["test-model"]}):
+            result = dispatch_runner.orchestrate_order(order, run_dir, "case-A-prompt")
+
+        self.assertTrue(result["accepted"])
+        self.assertEqual(sent[0], "case-A-prompt")
+        self.assertIn("按照 AGENTS.md 中的规则完成目标", sent[1])
+        self.assertIn("原始需求目标", sent[1])
+        self.assertIn("原会话异常/失效", sent[1])
+        self.assertEqual(sent[1], (run_dir / "order-prompt.md").read_text(encoding="utf-8"))
+        self.assertNotIn("nativeSessionId", order)
+
     def test_pinned_continue_issue(self):
         backend, account = "codex", "acct-pinned"
         entries = {backend: [{"account": account, "enabled": True}]}
@@ -799,6 +833,126 @@ class QueueAndRotationTests(unittest.TestCase):
             verdict_refused = self._admit("run-autodiscover-cooled")
             self.assertFalse(verdict_refused["accepted"])
             self.assertEqual(verdict_refused["error_code"], "E_QUEUE_ZERO_ACCOUNTS")
+
+    def test_rate_limited_single_account_transfers_immediately_even_with_rejected_model(self):
+        """非续聊单号在有已拒模型且其余模型全限流时，应立刻转移他号而非原地 defer 干等。"""
+        from butler_lib import catalog
+
+        entries = {
+            "codex": [{"account": "acct-a", "enabled": True}, {"account": "acct-b", "enabled": True}],
+        }
+        policy = {"orderedModels": True, "allowedModels": ["M1", "M2"], "defaultModel": "M1"}
+        run_dir = self.tmp / "run-rate-transfer"
+        run_dir.mkdir()
+        clock = mock.Mock()
+        clock.time.return_value = NOW
+        clock.monotonic.side_effect = lambda: clock.time.return_value
+        seen = []
+
+        def dispatch_impl(backend, _prompt, _cwd, _run_dir, _order, entry, model, _timeout):
+            account = entry["account"]
+            seen.append((backend, account, model))
+            if account == "acct-a":
+                if model == "M1":
+                    return {
+                        "accepted": False,
+                        "dispatchState": contract.NOT_SENT,
+                        "error_code": "E_ACCOUNT_MODEL_UNAVAILABLE",
+                        "localModelRefusal": True,
+                        "error": "M1 unavailable on acct-a",
+                    }
+                return {
+                    "accepted": False,
+                    "dispatchState": contract.NOT_SENT,
+                    "error_code": contract.RATE_LIMITED,
+                    "modelScopedLimit": True,
+                    "retryAfterSeconds": 45,
+                    "error": "M2 rate limited on acct-a",
+                }
+            return {"accepted": True, "dispatchState": contract.COMPLETED, "reply": "ok on acct-b"}
+
+        with (
+            self._isolated_pool(entries),
+            mock.patch.object(dispatch_queue, "time", clock),
+            mock.patch.object(dispatch_runner, "time", clock),
+            mock.patch.object(dispatch_runner, "_pool_entry", side_effect=lambda _, a: {"account": a, "enabled": True}),
+            mock.patch.object(catalog, "prepare_dispatch", return_value=None),
+            mock.patch.object(catalog, "dispatch_models", return_value=["M1", "M2"]),
+            mock.patch.object(executor_policy, "read", return_value=policy),
+            mock.patch.object(dispatch_runner, "_poll_wait", side_effect=AssertionError("should not defer/wait")),
+            mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=dispatch_impl),
+        ):
+            # 预先将 acct-a 的 M2 打进 soft_busy，同时 M1 触发一次 model_unavailable，确保再次轮到 acct-a 时走 _run_model 的 not available 分支
+            dispatch_queue.record_outcome(
+                "codex", "acct-a", category="rate_limited", model="M2", retry_after_s=45, model_scoped=True,
+            )
+            result = dispatch_runner.orchestrate_order({"runId": "run-rate-transfer", "cwd": str(self.tmp)}, run_dir, "do task")
+
+        self.assertTrue(result["accepted"], result)
+        self.assertEqual(seen, [("codex", "acct-a", "M1"), ("codex", "acct-b", "M1")])
+
+    def test_executor_unavailable_cools_down_backend_across_dispatches(self):
+        """执行者级不可用应写入跨请求冷却，后续新派工不再先抽中坏后端，成功后自动清冷却。"""
+        from butler_lib import catalog
+
+        entries = {
+            "miaoshou": [{"account": "ms-1", "enabled": True}],
+            "codex": [{"account": "cx-1", "enabled": True}],
+        }
+        policy = {"orderedModels": True, "allowedModels": ["M1"], "defaultModel": "M1"}
+        clock = mock.Mock()
+        clock.time.return_value = NOW
+        clock.monotonic.side_effect = lambda: clock.time.return_value
+        seen = []
+
+        def dispatch_impl(backend, _prompt, _cwd, _run_dir, _order, entry, model, _timeout):
+            seen.append((backend, entry["account"], model))
+            if backend == "miaoshou":
+                return {
+                    "accepted": False,
+                    "dispatchState": contract.NOT_SENT,
+                    "error_code": "E_MIAOSHOU_AGENT_ERROR",
+                    "error": "Source invalid",
+                }
+            return {"accepted": True, "dispatchState": contract.COMPLETED, "reply": f"ok on {backend}"}
+
+        with (
+            self._isolated_pool(entries),
+            mock.patch.object(dispatch_queue, "time", clock),
+            mock.patch.object(dispatch_runner, "time", clock),
+            mock.patch.object(dispatch_runner, "_pool_entry", side_effect=lambda _, a: {"account": a, "enabled": True}),
+            mock.patch.object(catalog, "prepare_dispatch", return_value=None),
+            mock.patch.object(catalog, "dispatch_models", return_value=["M1"]),
+            mock.patch.object(executor_policy, "read", return_value=policy),
+            mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=dispatch_impl),
+        ):
+            r1_dir = self.tmp / "run-exec-1"
+            r1_dir.mkdir()
+            # 优先触发 miaoshou（如通过 lastLaunchAt 或 pinned 之前的自动轮转）：先让 codex 有更晚的 lastLaunchAt
+            with db.transaction() as conn:
+                queue_store.reserve_launch(conn, "codex", "cx-1", NOW - 10)
+            res1 = dispatch_runner.orchestrate_order({"runId": "run-exec-1", "cwd": str(self.tmp)}, r1_dir, "task 1")
+            self.assertTrue(res1["accepted"], res1)
+            self.assertEqual(seen, [("miaoshou", "ms-1", "M1"), ("codex", "cx-1", "M1")])
+
+            # 即使 miaoshou 的 lastLaunchAt 更早，在冷却窗内的新派工也必须直接跳过 miaoshou
+            seen.clear()
+            r2_dir = self.tmp / "run-exec-2"
+            r2_dir.mkdir()
+            res2 = dispatch_runner.orchestrate_order({"runId": "run-exec-2", "cwd": str(self.tmp)}, r2_dir, "task 2")
+            self.assertTrue(res2["accepted"], res2)
+            self.assertEqual(seen, [("codex", "cx-1", "M1")])
+
+            snap = dispatch_queue.snapshot()
+            ms_row = next(r for r in snap["rows"] if r["backend"] == "miaoshou")
+            self.assertEqual(ms_row["status"], dispatch_queue.STATUS_BUSY_PAUSE)
+            self.assertGreater(ms_row["busyRemainingS"], 0)
+
+            # 一旦 miaoshou 成功一次，执行者冷却应立即清除
+            dispatch_queue.record_outcome("miaoshou", "ms-1", category="ok", model="M1")
+            snap_ok = dispatch_queue.snapshot()
+            ms_row_ok = next(r for r in snap_ok["rows"] if r["backend"] == "miaoshou")
+            self.assertEqual(ms_row_ok["status"], dispatch_queue.STATUS_ACTIVE)
 
 
 if __name__ == "__main__":

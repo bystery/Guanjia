@@ -5,23 +5,26 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 import traceback
+import webbrowser
 from functools import partial
 from pathlib import Path
 from threading import Event, Thread
 
-from butler_lib import db, recovery, runs_gc, runtime_config, setup_probe
+from butler_lib import db, dispatch_queue, recovery, runs_gc, runtime_config, setup_probe
 from butler_lib.backend_runtime import redact
 from butler_lib.backends import REGISTRY
 from butler_lib.jsonrpc import response as _resp, serve
 from butler_lib.panel_assets import app_version, render_panel_html
-from butler_lib.picker_http import LocalPicker
+from butler_lib.picker_http import LocalPicker, _panel_endpoint_path, _panel_healthy
+from butler_lib.process_identity import is_alive
 from butler_lib.tool_errors import ToolError as _ToolError
 
-from . import mcp_tools_dispatch
+from . import guides, mcp_tools_dispatch, mcp_tools_query
 from .mcp_context import McpContext, allowed_roots
 from .mcp_tools_account import (
     PICKER_ACTION_NAMES as _PICKER_ACTION_NAMES,
@@ -49,9 +52,10 @@ def _log(*args) -> None:
     print("[guanjia-mcp]", *(redact(str(arg)) for arg in args), file=sys.stderr, flush=True)
 
 
-def _detached_popen_kwargs(extra_env: dict | None = None) -> dict:
+def _detached_popen_kwargs(extra_env: dict | None = None, *, worker_role: bool = True) -> dict:
     env = os.environ.copy()
-    env.setdefault("GUANJIA_HOOK_ROLE", "worker")
+    if worker_role:
+        env.setdefault("GUANJIA_HOOK_ROLE", "worker")
     env["GUANJIA_RUNS_ROOT"] = str(runtime_config.runs_root())
     env["GUANJIA_DATA_DIR"] = str(runtime_config.data_dir())
     if extra_env:
@@ -69,15 +73,18 @@ def _detached_popen_kwargs(extra_env: dict | None = None) -> dict:
     return kwargs
 
 
-def _spawn_runner_detached(cmd: list, log_path, extra_env: dict | None = None) -> tuple[subprocess.Popen, bool]:
+def _spawn_runner_detached(cmd: list, log_path, extra_env: dict | None = None, *, worker_role: bool = True) -> tuple[subprocess.Popen, bool]:
     log_fh = log_path.open("ab")
     try:
         try:
-            return subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **_detached_popen_kwargs(extra_env)), True
+            return subprocess.Popen(
+                cmd, stdout=log_fh, stderr=subprocess.STDOUT,
+                **_detached_popen_kwargs(extra_env, worker_role=worker_role),
+            ), True
         except PermissionError:
             if os.name != "nt":
                 raise
-            kwargs = _detached_popen_kwargs(extra_env)
+            kwargs = _detached_popen_kwargs(extra_env, worker_role=worker_role)
             kwargs["creationflags"] = int(kwargs.get("creationflags") or 0) & ~0x01000000
             return subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **kwargs), False
     finally:
@@ -92,38 +99,7 @@ _context = McpContext(
     log=_log,
     picker_page=PICKER_PAGE,
     version=SERVER_INFO["version"],
-    runtime_source="plugin_layout" if os.environ.get("GUANJIA_RUNTIME_ROOT") else "repo_fallback",
 )
-
-
-_OWNER_AUTOFILL_TOOLS = frozenset({
-    "guanjia_dispatch",
-    "guanjia_workflow",
-    "guanjia_workflow_resume",
-    "guanjia_status",
-    "guanjia_model_picker",
-    "guanjia_picker_action",
-})
-
-
-def _autofill_host_context(args: dict, tool: str | None = None) -> dict:
-    want_owner = tool is None or tool in _OWNER_AUTOFILL_TOOLS
-    skip_cwd = tool == "guanjia_dispatch" and bool(args.get("continueFrom"))
-    if (args.get("cwd") or skip_cwd) and (args.get("ownerSessionId") or not want_owner):
-        return args
-    try:
-        hint = os.getcwd()
-    except OSError:
-        hint = None
-    ctx = runtime_config.host_context(cwd_hint=hint) or {}
-    if not ctx:
-        return args
-    filled = dict(args)
-    if want_owner and not filled.get("ownerSessionId") and ctx.get("ownerSessionId"):
-        filled["ownerSessionId"] = ctx["ownerSessionId"]
-    if not skip_cwd and not filled.get("cwd") and ctx.get("cwd") and Path(ctx["cwd"]).is_dir():
-        filled["cwd"] = ctx["cwd"]
-    return filled
 
 
 def _schema(properties: dict, required: list) -> dict:
@@ -198,14 +174,15 @@ TOOLS = [
                     "type": "object",
                     "description": "静态 DAG 计划，支持 tasks 或分阶段 stages。",
                     "properties": {
+                        "original_request": {"type": "string", "description": "工作流原始总需求（readOnly=true 子节点可省略 goal 自动继承）"},
                         "maxParallel": {"type": "integer", "minimum": 1, "maximum": 16},
                         "tasks": {"type": "array", "items": _schema({
                             "id": {"type": "string"},
-                            "goal": {"type": "string"},
+                            "goal": {"type": "string", "description": "任务目标（readOnly=true 时可省略并自动继承 plan.original_request）"},
                             "deps": {"type": "array", "items": {"type": "string"}},
                             "stage": {"type": "integer", "minimum": 0},
                             "readOnly": {"type": "boolean", "default": False},
-                        }, ["id", "goal"])},
+                        }, ["id"])},
                     },
                 },
                 "cwd": {"type": "string", "description": "工作目录（绝对路径）"},
@@ -215,7 +192,7 @@ TOOLS = [
     },
     {
         "name": "guanjia_workflow_resume",
-        "description": "按工作区/workflowId 恢复。",
+        "description": "按 cwd 或 workflowId 恢复未完成工作流。",
         "inputSchema": _schema(
             {"cwd": {"type": "string", "description": "工作目录（须在允许根内且与提交一致）"}, "workflowId": {"type": "string", "description": "可选；缺省取该 cwd 最新"}, "ownerSessionId": {"type": "string", "description": _OWNER_DESC}},
             [],
@@ -285,10 +262,25 @@ _VISIBLE_TOOLS = frozenset({
     "guanjia_workflow",
     "guanjia_workflow_resume",
 })
+_context.visible_tools = tuple(tool for tool in TOOLS if tool["name"] in _VISIBLE_TOOLS)
+
+_is_worker_role = guides.is_worker_role
 
 
 def _tools_for_host() -> list[dict]:
-    return [tool for tool in TOOLS if tool["name"] in _VISIBLE_TOOLS]
+    if _is_worker_role():
+        return []
+    return list(_context.visible_tools)
+
+
+def guides_summary() -> dict:
+    return guides.probe_summary(_tools_for_host(), worker_role=_is_worker_role())
+
+
+def _dispatchable_backends_snapshot() -> list[str]:
+    snap = dispatch_queue.snapshot()
+    rows = mcp_tools_query._all_backend_readiness(snap)
+    return [name for name, _, rd in rows if rd["state"] == "ready"]
 
 
 _PANEL_FAILOVER_INTERVAL_S = 10.0
@@ -314,12 +306,14 @@ def _ensure_fixed_panel() -> None:
 
 
 def _tools_call(params) -> dict:
+    if _is_worker_role():
+        payload = {"error": "E_WORKER_RECURSION_BLOCKED", "detail": "worker 子进程禁止调用管家工具，防止递归派工"}
+        return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": True}
     params = params if isinstance(params, dict) else {}
     name = str(params.get("name") or "")
     args = params.get("arguments")
     if not isinstance(args, dict):
         args = {}
-    args = _autofill_host_context(args, name)
     try:
         handler = _TOOL_HANDLERS.get(name)
         if handler is None:
@@ -351,23 +345,58 @@ def _handle(req: dict):
     if method == "initialize":
         runtime_config.observe_client(params.get("clientInfo") if isinstance(params, dict) else None)
         client_v = params.get("protocolVersion") if isinstance(params, dict) else None
-        return _resp(
-            rid,
-            {
-                "protocolVersion": client_v if isinstance(client_v, str) and client_v else PROTOCOL_VERSION,
-                "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": dict(SERVER_INFO),
-            },
-        )
+        payload = {
+            "protocolVersion": client_v if isinstance(client_v, str) and client_v else PROTOCOL_VERSION,
+            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+            "serverInfo": dict(SERVER_INFO),
+        }
+        if instructions := guides.initialize_instructions(worker_role=_is_worker_role()):
+            payload["instructions"] = instructions
+        return _resp(rid, payload)
     if method == "ping":
         return _resp(rid, {})
     if method == "resources/list":
-        return _resp(rid, {"resources": [{"uri": PICKER_URI, "name": "管家配置面板", "mimeType": PICKER_MIME}]})
+        if _is_worker_role():
+            return _resp(rid, {"resources": []})
+        return _resp(
+            rid,
+            {
+                "resources": [
+                    {"uri": PICKER_URI, "name": "管家配置面板", "mimeType": PICKER_MIME},
+                    *guides.list_resources(worker_role=False),
+                ]
+            },
+        )
     if method == "resources/read":
-        if not isinstance(params, dict) or params.get("uri") != PICKER_URI:
-            return _resp(rid, error={"code": -32602, "message": "Unknown resource"})
-        text = render_panel_html(PICKER_PAGE, version=SERVER_INFO["version"])
-        return _resp(rid, {"contents": [{"uri": PICKER_URI, "mimeType": PICKER_MIME, "text": text}]})
+        if _is_worker_role():
+            return _resp(rid, error={"code": -32602, "message": "worker 子进程禁止读取管家资源"})
+        uri = params.get("uri") if isinstance(params, dict) else None
+        if uri == PICKER_URI:
+            text = render_panel_html(PICKER_PAGE, version=SERVER_INFO["version"])
+            return _resp(rid, {"contents": [{"uri": PICKER_URI, "mimeType": PICKER_MIME, "text": text}]})
+        if isinstance(uri, str) and guides.is_guide_uri(uri):
+            _log(f"resources/read {uri}")
+            ready = _dispatchable_backends_snapshot() if uri == guides.TOOLS_URI else None
+            content = guides.read_resource(
+                uri,
+                worker_role=False,
+                tools=_tools_for_host(),
+                dispatchable_backends=ready,
+                panel_url=runtime_config.panel_url(),
+            )
+            return _resp(rid, {"contents": [content]})
+        return _resp(rid, error={"code": -32602, "message": "Unknown resource"})
+    if method == "prompts/list":
+        return _resp(rid, {"prompts": guides.list_prompts(worker_role=_is_worker_role())})
+    if method == "prompts/get":
+        name = str(params.get("name") or "") if isinstance(params, dict) else ""
+        arguments = params.get("arguments") if isinstance(params, dict) else None
+        try:
+            prompt = guides.get_prompt(name, arguments, worker_role=_is_worker_role())
+        except ValueError as exc:
+            return _resp(rid, error={"code": -32602, "message": str(exc)})
+        _log(f"prompts/get {name}")
+        return _resp(rid, prompt)
     if method == "tools/list":
         return _resp(rid, {"tools": _tools_for_host()})
     if method == "tools/call":
@@ -387,11 +416,49 @@ def _start_fixed_panel():
     return picker.url
 
 
-def panel_main() -> int:
-    sys.stdout.reconfigure(encoding="utf-8")
+def _ensure_stdio_streams() -> None:
+    """pythonw.exe 下 stdout/stderr 可能为 None，重定向到 panel.log 避免写日志崩溃。"""
+    if sys.stdout is not None and sys.stderr is not None:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
+        return
+    log_path = runtime_config.data_dir() / "panel.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = log_path.open("a", encoding="utf-8", errors="replace")
+    if sys.stdout is None:
+        sys.stdout = fh
+    elif hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = fh
+    elif hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+
+def _open_panel_url(url: str) -> None:
+    if os.name == "nt":
+        os.startfile(url)
+    else:
+        webbrowser.open(url)
+
+
+def _gui_python_executable() -> Path:
+    exe = Path(sys.executable)
+    if os.name == "nt":
+        pythonw = exe.with_name("pythonw.exe")
+        if pythonw.is_file():
+            return pythonw
+    return exe
+
+
+def panel_main(*, open_browser: bool = False) -> int:
+    _ensure_stdio_streams()
     setup_probe.run(apply=True)
     picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context))
     print(f"管家面板已启动：{picker.url}" if not reused else f"复用管家面板：{picker.url}", flush=True)
+    if open_browser:
+        _open_panel_url(picker.url)
     if not reused:
         try:
             picker.wait()
@@ -400,6 +467,108 @@ def panel_main() -> int:
         finally:
             picker.close()
     return 0
+
+
+def panel_start(launcher: Path | None = None, *, open_browser: bool = True) -> int:
+    """确保管家面板在后台常驻运行，并按需在默认浏览器打开。"""
+    _ensure_stdio_streams()
+    port = runtime_config.panel_port()
+    url = runtime_config.panel_url(port)
+    if _panel_healthy(port):
+        print(f"复用管家面板：{url}", flush=True)
+        if open_browser:
+            _open_panel_url(url)
+        return 0
+    program = _gui_python_executable()
+    if launcher is not None:
+        cmd = [str(program), "-X", "utf8", str(launcher), "--panel-daemon"]
+    else:
+        cmd = [str(program), "-X", "utf8", "-m", "runtime.mcp.mcp_server", "--panel-daemon"]
+    log_path = runtime_config.data_dir() / "panel.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    proc, _ = _spawn_runner_detached(cmd, log_path, worker_role=False)
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        if _panel_healthy(port):
+            print(f"管家面板已常驻启动：{url}", flush=True)
+            if open_browser:
+                _open_panel_url(url)
+            return 0
+        if proc.poll() is not None:
+            raise RuntimeError(f"管家面板后台进程提前退出（exit={proc.returncode}），请查看 {log_path}")
+        time.sleep(0.1)
+    raise RuntimeError(f"管家面板启动超时，请查看 {log_path}")
+
+
+def panel_stop() -> int:
+    """停止正在后台运行的管家面板进程。"""
+    _ensure_stdio_streams()
+    port = runtime_config.panel_port()
+    endpoint = _panel_endpoint_path(port)
+    try:
+        meta = json.loads(endpoint.read_text(encoding="utf-8"))
+        pid = meta["pid"]
+        created = meta["created"]
+    except (OSError, ValueError, KeyError, TypeError):
+        print("管家面板未在运行", flush=True)
+        return 0
+    if type(pid) is not int or type(created) is not int or not is_alive(pid, created):
+        endpoint.unlink(missing_ok=True)
+        print("管家面板未在运行（已清理过期端点记录）", flush=True)
+        return 0
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill.exe", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=10,
+        )
+    else:
+        os.kill(pid, signal.SIGTERM)
+    endpoint.unlink(missing_ok=True)
+    print(f"已停止管家面板 (PID {pid})", flush=True)
+    return 0
+
+
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_VALUE_NAME = "GuanjiaPanel"
+
+
+def autostart_command(launcher: Path) -> str:
+    program = _gui_python_executable()
+    return f'"{program}" -X utf8 "{launcher.resolve()}" --panel-daemon'
+
+
+def autostart_manage(action: str, launcher: Path) -> int:
+    """管理 Windows 当前用户开机自启（HKCU\\...\\Run）。"""
+    if os.name != "nt":
+        raise RuntimeError("当前仅支持 Windows 开机自启")
+    import winreg
+
+    if action == "on":
+        cmd = autostart_command(launcher)
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, _RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
+        print(f"已开启开机自启：{cmd}", flush=True)
+        return 0
+    if action == "off":
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, _RUN_VALUE_NAME)
+        except FileNotFoundError:
+            pass
+        print("已关闭开机自启", flush=True)
+        return 0
+    if action == "status":
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_READ) as key:
+                value, _ = winreg.QueryValueEx(key, _RUN_VALUE_NAME)
+                print(f"开机自启已开启：{value}", flush=True)
+                return 0
+        except FileNotFoundError:
+            print("开机自启未开启", flush=True)
+            return 0
+    raise ValueError(f"未知 autostart 操作：{action!r}，支持 on / off / status")
 
 
 def _maintain_runs(stop: Event, start_panel: bool) -> None:
@@ -428,6 +597,9 @@ def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
         _context.runner_command = (*command, "--dispatch-worker")
         _context.workflow_runner_command = (*command, "--workflow-worker")
     _log(f"started base={BASE_DIR} runs={_context.runs_root()} pid={os.getpid()}")
+    if _is_worker_role():
+        _log("worker role detected; exposing zero host tools to prevent recursion")
+        return serve(_handle, _log)
     stop_maintenance = Event()
     maintenance = None
     try:
@@ -436,7 +608,7 @@ def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
         try:
             setup_probe.run(apply=True)
         except OSError as exc:
-            _log("installation probe:", type(exc).__name__)
+            _log(f"installation probe: {type(exc).__name__}: {exc}")
         if start_panel:
             _last_panel_check_at = time.monotonic()
             _start_fixed_panel()

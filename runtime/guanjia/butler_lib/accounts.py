@@ -314,14 +314,11 @@ def upsert_login_account(
 def _remove_native_profile_dir(backend: str, native_profile: str) -> None:
     root = (data_dir() / "native-accounts" / backend).resolve()
     target = native_account_dir(backend, native_profile)
-    try:
-        resolved = target.resolve()
-        if resolved.parent != root or resolved == root:
-            return
-        if target.is_dir():
-            shutil.rmtree(target, ignore_errors=True)
-    except OSError:
-        pass
+    resolved = target.resolve()
+    if resolved.parent != root or resolved == root:
+        return
+    if target.is_dir():
+        shutil.rmtree(target)
 
 
 def remove_account(backend: str, defaults: list, account: str) -> None:

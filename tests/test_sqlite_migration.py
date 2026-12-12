@@ -62,16 +62,18 @@ class SqliteStorageTests(unittest.TestCase):
         self.assertEqual(executor_policy.read("codex")["access"], "accept-edits")
         session_access.update_allowed(["codex", "zcode"])
         self.assertEqual(session_access.read_allowed(), ["codex", "zcode"])
-        runtime_config.save_host_context("sess-1", str(self.base))
-        self.assertEqual(runtime_config.host_context("sess-1")["cwd"], str(self.base))
         install_paths.save_detected_paths({"GUANJIA_NODE": "C:/node.exe"})
         self.assertEqual(install_paths.saved_paths(), {"GUANJIA_NODE": "C:/node.exe"})
 
         with db.read_only() as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
-            self.assertIsNone(
-                conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notifications'").fetchone()
-            )
+            for legacy_table in ("notifications", "host_contexts"):
+                self.assertIsNone(
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (legacy_table,),
+                    ).fetchone()
+                )
 
     def test_deleted_database_reinitializes_in_same_process(self) -> None:
         db.set_kv("before_reset", True)
@@ -96,8 +98,29 @@ class SqliteStorageTests(unittest.TestCase):
             self.assertTrue(process_identity.is_alive(os.getpid(), row["runner_create_time"]))
             queue_store.remove_slot(conn, "r-live")
 
+    def test_v6_migrates_miaoshou_identity_digest_to_uid(self) -> None:
+        import hashlib
+        import json
+
+        with db.connect():
+            pass
+        raw = sqlite3.connect(str(db.db_path()))
+        try:
+            raw.execute(
+                "INSERT INTO account_pools (backend, account, enabled, position, meta_json) VALUES (?, ?, 1, 0, ?)",
+                ("miaoshou", "acct-ms", json.dumps({"uid": "1001", "identityDigest": "legacy_token_hash"})),
+            )
+            raw.execute("PRAGMA user_version = 6")
+            raw.commit()
+        finally:
+            raw.close()
+
+        pool = accounts.load_pool("miaoshou")
+        expected = hashlib.sha256(b"miaoshou-uid:1001").hexdigest()
+        self.assertEqual(pool[0]["identityDigest"], expected)
+
     def test_rejects_unexpected_schema_version(self) -> None:
-        for version in (6, 99):
+        for version in (8, 99):
             with self.subTest(version=version):
                 raw = sqlite3.connect(str(db.db_path()))
                 try:

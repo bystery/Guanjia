@@ -27,7 +27,7 @@ from butler_lib.fs_safety import rmtree_force
 from butler_lib.path_security import (
     anchor_path, canonical_display, check_allowed_paths, check_attachments, same_cwd, within as _within,
 )
-from butler_lib.runner_common import cancelled_chain, prepare_run_input, refused_chain
+from butler_lib.runner_common import cancelled_chain, prepare_run_dir, refused_chain
 from butler_lib.tool_errors import ToolError as _ToolError
 from .mcp_context import McpContext, check_session_access, require, require_cwd, require_run_scope, resolve_run_id, wait_budget, watch_command
 
@@ -41,6 +41,7 @@ DISPATCH_INPUT_SCHEMA = {
         "backend": {"type": "string", "description": "指定执行者；留空由队列自动分配"},
         "access": {"type": "string", "enum": ["full", "accept-edits"], "description": "执行权限档"},
         "continueFrom": {"type": "string", "description": "续接的上一轮 runId"},
+        "sessionHandoff": {"type": "boolean", "default": False, "description": "原会话失效/限流时基于 continueFrom 新开会话接力"},
         "expectedArtifacts": {
             "type": "array",
             "description": "文件交付要求（逐个校验文件存在性与内容）",
@@ -170,32 +171,42 @@ def _inherit_continue_from(ctx: McpContext, args: dict) -> tuple[dict, dict | No
     root = ctx.runs_root()
     require_run_scope(root, run_id, args, strict_owner=True)
     recovery.settle_runs(root, run_ids=[run_id])
+    if "sessionHandoff" in args and type(args["sessionHandoff"]) is not bool:
+        raise _ToolError("E_MANAGED_OPTIONS", "sessionHandoff 必须为布尔值")
+    handoff = args.get("sessionHandoff") is True
     try:
-        previous = managed_cli.prior_order(root, run_id)
+        previous = managed_cli.read_order(root, run_id) if handoff else managed_cli.prior_order(root, run_id)
     except (ValueError, TypeError) as exc:
         code = str(exc) if isinstance(exc, ValueError) else "E_BAD_MANAGED_RUN_ID"
         raise _continue_error(code) from exc
+    if handoff and not previous:
+        raise _continue_error("E_MANAGED_RUN_NOT_FOUND")
     explicit_backend = args.get("backend").strip() if isinstance(args.get("backend"), str) and args.get("backend").strip() else None
     explicit_cwd = args.get("cwd")
     if (
         (explicit_cwd is not None and not same_cwd(explicit_cwd, previous["cwd"]))
-        or (explicit_backend is not None and backend_name(explicit_backend) != previous["backend"])
+        or (not handoff and explicit_backend is not None and backend_name(explicit_backend) != previous["backend"])
     ):
         raise _continue_error("E_MANAGED_SCOPE_MISMATCH", args=args, previous=previous)
     prior_read_only = previous.get("readOnly", False)
     if "readOnly" in args and args["readOnly"] != prior_read_only:
         raise _ToolError("E_MANAGED_WORKSPACE_MODE", "续聊须保持上一轮的 readOnly 工作目录模式")
+    original_goal = previous.get("originalGoal") or previous.get("goal")
     merged = {
         **args,
+        "continueFrom": run_id,
         "readOnly": prior_read_only,
         "cwd": previous["cwd"],
         "managedSession": True,
+        **({"originalGoal": original_goal} if isinstance(original_goal, str) and original_goal.strip() else {}),
+        **({"managedPreviousRunId": run_id, "sessionHandoff": True} if handoff else {}),
         "ownerSessionId": (args["ownerSessionId"] if args.get("ownerSessionId") is not None
                            else previous.get("ownerSessionId")),
         "contextWindow": args.get("contextWindow") or previous.get("contextWindow"),
         "access": args.get("access", previous.get("access")),
     }
-    return {key: value for key, value in merged.items() if value is not None}, previous
+    cleaned = {key: value for key, value in merged.items() if value is not None}
+    return cleaned, (None if handoff else previous)
 
 
 def _availability_precheck(backend: str) -> dict | None:
@@ -248,13 +259,10 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
     orders.validate_input_fields(args)
     args, previous = _inherit_continue_from(ctx, args)
     scope = ctx.session_scope(args)
-    raw_backend = args.get("backend")
-    if raw_backend is not None and not isinstance(raw_backend, str):
-        return {"accepted": False, "error": "E_BAD_BACKEND", "detail": "backend 必须是字符串；留空即由统一队列自动分配", "isError": True}
-    requested_backend = raw_backend.strip() if isinstance(raw_backend, str) else ""
-    backend = backend_name(requested_backend) if requested_backend else None
-    if requested_backend and backend is None:
-        return {"accepted": False, "error": "E_BAD_BACKEND", "detail": f"未知执行者 {requested_backend!r}；留空即由统一队列自动分配", "isError": True}
+    try:
+        backend = orders.resolve_requested_backend(args.get("backend"), hint="留空即由统一队列自动分配")
+    except _ToolError as exc:
+        return {"accepted": False, "error": exc.code, "detail": exc.detail, "isError": True}
     web_direct = backend in _WEB_DIRECT_BACKENDS if backend is not None else False
     pinned_cli_backend = backend if (backend is not None and not web_direct) else None
     goal = require(args, "goal")
@@ -340,7 +348,7 @@ def _submit_dispatch(ctx: McpContext, order: dict, previous: dict | None, *,
         order.update(pinnedBackend=pinned_backend, pinnedAccount=pinned_account)
 
     admission = None if web_direct else dispatch_queue.capture_admission()
-    directory = prepare_run_input(order)
+    directory = prepare_run_dir(order)
     recorded = False
     try:
         result = _record_submission(root, order, previous, managed=managed, admission=admission,

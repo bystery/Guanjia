@@ -19,7 +19,7 @@ class Dag:
     def __init__(self, plan: dict) -> None:
         # plan={"original_request":str, "plan_revision":int,
         #       "tasks":[{"id":str,"goal":str,"deps":[str],"stage":int,
-        #                 "outputs":[str],"acceptance":[dict]}]}
+        #                 "expectedArtifacts":[dict],"acceptance":[dict]}]}
         self.plan = plan or {}
         self._tasks = list(self.plan.get("tasks") or [])
         self._by_id: dict[str, dict] = {}
@@ -60,7 +60,13 @@ class Dag:
             if not task_id_ok(tid):
                 errs.append(f"E_BAD_TASK_ID:{tid}")
             goal = t.get("goal")
-            if not isinstance(goal, str) or not goal.strip():
+            original_request = self.plan.get("original_request")
+            inherited_goal = (
+                t.get("readOnly") is True
+                and isinstance(original_request, str)
+                and bool(original_request.strip())
+            )
+            if (not isinstance(goal, str) or not goal.strip()) and not inherited_goal:
                 errs.append(f"E_EMPTY_GOAL:{tid}")
             stage = t.get("stage")
             if not isinstance(stage, int) or isinstance(stage, bool) or stage < 0:

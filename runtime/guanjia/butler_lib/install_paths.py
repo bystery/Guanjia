@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import subprocess
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -74,44 +73,11 @@ def _version_sort_key(path: Path) -> tuple:
     )
 
 
-@lru_cache(maxsize=32)
-def _cli_version_key(path: str, _modified: int, _size: int, arg: str) -> tuple:
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    try:
-        proc = subprocess.run(
-            [path, arg],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            creationflags=flags,
-        )
-    except (OSError, subprocess.SubprocessError):
+def _file_version_key(path: str) -> tuple[int, ...]:
+    version = windows_file_version(path)
+    if not version:
         return ()
-    if proc.returncode != 0:
-        return ()
-    text = (proc.stdout or proc.stderr or "").strip()
-    match = re.search(r"(\d+(?:\.\d+)+)(?:-([A-Za-z0-9.]+))?", text)
-    if not match:
-        return ()
-    core = tuple(int(part) for part in match.group(1).split("."))
-    pre = match.group(2)
-    if not pre:
-        return (core, (1,))
-    pre_parts = tuple(
-        (0, int(tok)) if tok.isdigit() else (1, tok.casefold())
-        for tok in pre.split(".")
-    )
-    return (core, (0, pre_parts))
-
-
-def _executable_version_key(path: str, arg: str) -> tuple:
-    try:
-        info = Path(path).stat()
-        return _cli_version_key(path, info.st_mtime_ns, info.st_size, arg)
-    except OSError:
-        return ()
+    return tuple(int(part) for part in version.split(".") if part.isdigit())
 
 
 def _versioned_product_path(root: Path, relative: str) -> str | None:
@@ -162,7 +128,7 @@ class InstallPath:
     candidate_globs: tuple[tuple[Path, str], ...] = ()
     windows_product: tuple[str, str] | None = None
     msix_product: tuple[str, str] | None = None
-    version_arg: str | None = None
+    prefer_newest: bool = False
 
     def explicit(self) -> str | None:
         for key in (self.key, *self.aliases):
@@ -214,7 +180,7 @@ class InstallPath:
             verified = _existing(explicit)
             return self._report(verified or explicit, "explicit", verified is not None)
         saved_path = _existing(saved.get(self.key))
-        if self.version_arg:
+        if self.prefer_newest:
             auto = self._auto_candidates()
             if saved_path and os.path.normcase(saved_path) not in {os.path.normcase(p) for p in auto}:
                 return self._report(saved_path, "saved", True)
@@ -222,10 +188,9 @@ class InstallPath:
                 p for p in auto if not saved_path or os.path.normcase(p) != os.path.normcase(saved_path)
             ]
             if pool:
-                arg = self.version_arg
                 best = pool[0] if len(pool) == 1 else max(
                     enumerate(pool),
-                    key=lambda item: (_executable_version_key(item[1], arg), -item[0]),
+                    key=lambda item: (_file_version_key(item[1]), -item[0]),
                 )[1]
                 default_norm = os.path.normcase(_existing(self.default) or "")
                 if saved_path and os.path.normcase(best) == os.path.normcase(saved_path):

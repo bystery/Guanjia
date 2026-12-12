@@ -236,10 +236,8 @@ class Backend:
     model_selection: Callable[[str], tuple[str, str | None]] | None = None
     can_set_context: bool = False
     catalog_policy: CatalogPolicy = CatalogPolicy()
-    project_rule_files: tuple[str, ...] = ("AGENTS.md",)
     permission_options: tuple[tuple[str, str], ...] = ()
     display_name: str = ""
-    aliases: tuple[str, ...] = ()
     availability_probe: Callable[[], dict] | None = None
     reply_only: bool = False
     account_unavailable_codes: tuple[str, ...] = ()
@@ -307,6 +305,14 @@ class Backend:
                 evidence.append((value, None, None))
         return hashlib.sha256(json.dumps(evidence).encode()).hexdigest()
 
+def tail_text(value, limit: int) -> str:
+    """Keep the trailing error/output context when truncating to ``limit`` chars."""
+    text = str(value or "")
+    if limit <= 0 or len(text) <= limit:
+        return text
+    return ("…" + text[-(limit - 1):]) if limit > 1 else text[-limit:]
+
+
 def redact(value):
     """Redact free text. Use sanitize_obj for parsed protocol payloads."""
     if not value:
@@ -367,6 +373,66 @@ class NativeTurnFiles:
                 logging.getLogger(__name__).warning("Native progress unavailable at %s: %s: %s",
                                                     self.progress_path, type(exc).__name__, detail)
             self._progress_error = detail
+
+
+def extract_message_text(message: dict) -> str:
+    """Extract user-visible text blocks from a native assistant message payload."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        block["text"]
+        for block in content
+        if isinstance(block, dict) and block.get("type") in ("text", "output_text")
+        and isinstance(block.get("text"), str)
+    )
+
+
+class StreamReplyAccumulator:
+    """Deduplicate streamed assistant deltas against authoritative messages across tool turns."""
+
+    def __init__(self) -> None:
+        self._order: list[str] = []
+        self._texts: dict[str, str] = {}
+        self._superseded: set[str] = set()
+        self._after_tool: dict[str, bool] = {}
+        self._generation = 0
+        self._anonymous = 0
+
+    def add(self, key: str | None, text: str, *, append: bool,
+            authoritative: bool = False) -> bool:
+        if not text:
+            return False
+        if authoritative:
+            self._superseded.add(f"__stream__-{self._generation}")
+            if not key or key == "__stream__":
+                self._anonymous += 1
+                key = f"authoritative-{self._anonymous}"
+        elif not key or key == "__stream__":
+            key = f"__stream__-{self._generation}"
+        self._texts[key] = self._texts.get(key, "") + text if append else text
+        self._after_tool.pop(key, None)
+        self._after_tool[key] = authoritative
+        if key not in self._order:
+            self._order.append(key)
+        if authoritative:
+            self._generation += 1
+        return True
+
+    def tool_boundary(self) -> None:
+        self._after_tool.clear()
+        self._generation += 1
+
+    def text(self) -> str:
+        return "\n".join(self._texts[key] for key in self._order if key not in self._superseded)
+
+    def final_message(self) -> tuple[str, bool]:
+        for key in reversed(self._after_tool):
+            if key not in self._superseded:
+                return self._texts[key], self._after_tool[key]
+        return "", False
 
 
 class JsonLineSession:

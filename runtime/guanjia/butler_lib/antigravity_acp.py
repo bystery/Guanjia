@@ -9,8 +9,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .backend_runtime import (JsonLineSession, LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NO_WINDOW,
-                              NativeTurnFiles, native_path, redact, reply_fields, same_path, verify_project)
+from .backend_runtime import (JsonLineSession, LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED,
+                              NativeTurnFiles, hidden_console_kwargs, native_path, redact,
+                              reply_fields, same_path, verify_project)
 from .executor_contract import model_scoped_only
 from .dispatch_contract import (COMPLETED, NOT_SENT, QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN,
                                 normalize_model_id)
@@ -28,6 +29,10 @@ E_SESSION_SETUP_TIMEOUT = "E_SESSION_SETUP_TIMEOUT"
 E_ACCOUNT_AUTH_REQUIRED = "E_ACCOUNT_AUTH_REQUIRED"
 E_ACCOUNT_MODEL_UNAVAILABLE = "E_ACCOUNT_MODEL_UNAVAILABLE"
 ACP_AUTH_REQUIRED = -32000
+_VERIFICATION_REQUIRED_RE = re.compile(
+    r"^(?:⚠\s*)?Verification Required(?:\s*[:：\-\n].{0,240})?$",
+    re.IGNORECASE | re.DOTALL,
+)
 
 # 单模型限额/该模型未开通只认上游错误结构体的显式标记，不读自由文本、无全局正则层。
 
@@ -127,7 +132,7 @@ class Acp:
         child = popen(
             command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-            creationflags=NO_WINDOW,
+            **hidden_console_kwargs(),
         )
         self.transport = JsonLineSession(child, io_log)
         self.seq = 0
@@ -281,6 +286,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     sent_cancel = False
     cancel_reason = None
     native_active = False
+    tool_or_thought_seen = False
     observed_update = None
     observed_mode = None
     last_heartbeat = 0.0
@@ -304,7 +310,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         return True
 
     def observe(message):
-        nonlocal native_active, observed_update, observed_mode, last_heartbeat
+        nonlocal native_active, tool_or_thought_seen, observed_update, observed_mode, last_heartbeat
         if message and message.get("method") == "session/update":
             params = message.get("params", {})
             if params.get("sessionId") == native:
@@ -312,6 +318,8 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
                 observed_update = update.get("sessionUpdate")
                 if observed_update in ("agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"):
                     native_active = True
+                if observed_update in ("agent_thought_chunk", "tool_call", "tool_call_update"):
+                    tool_or_thought_seen = True
                 if observed_update == "current_mode_update":
                     observed_mode = update.get("currentModeId")
                 if observed_update == "agent_message_chunk":
@@ -383,39 +391,60 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
         usage = result.get("usage")
         token_fields = ("inputTokens", "outputTokens", "cachedReadTokens",
                         "cachedWriteTokens", "thoughtTokens", "totalTokens")
-        receipt.update(reply=redact("".join(chunks)), stopReason=reason,
+        raw_reply = "".join(chunks)
+        receipt.update(reply=redact(raw_reply), stopReason=reason,
                        usage={k: usage[k] for k in token_fields if isinstance(usage, dict)
                               and isinstance(usage.get(k), int)},
                        requestedPermissionMode=mode, cancelForwarded=sent_cancel,
                        effectivePermissionMode=observed_mode)
         if reason == "cancelled":
             receipt.update(dispatchState="cancelled", error_code="E_CANCELLED")
+        elif reason == "end_turn" and not tool_or_thought_seen and _VERIFICATION_REQUIRED_RE.fullmatch(raw_reply.strip()):
+            receipt.update(
+                accepted=False,
+                dispatchState=NOT_SENT,
+                requestAccepted=False,
+                credentialStatus="validation_required",
+                error_code=E_ACCOUNT_AUTH_REQUIRED,
+                error="Antigravity 要求完成账号验证（Verification Required）",
+                reply="",
+            )
+        elif reason == "end_turn" and not tool_or_thought_seen and not raw_reply.strip():
+            receipt.update(
+                accepted=False,
+                dispatchState=NOT_SENT,
+                requestAccepted=False,
+                error_code="E_BACKEND_TRANSIENT",
+                error="Antigravity 未返回任何思考、工具调用或正文输出",
+                reply="",
+            )
         elif reason == "end_turn":
             receipt.update(accepted=True, dispatchState="completed")
         else:
             receipt["error_code"] = "E_NATIVE_TURN_INCOMPLETE"
-        try:
-            # 续聊轮次发送前已核验过项目路径；完成后回读失败不得把它覆盖成 None。
-            observed_path = _project_path(client, native, cwd)
-            if observed_path:
-                receipt["projectPath"] = observed_path
-            observed = client.call("session/resume", {**args, "sessionId": native}, timeout=READBACK_TIMEOUT_S)
-            mode_readback = observed.get("modes", {}).get("currentModeId") or observed_mode
-            receipt["effectivePermissionMode"] = mode_readback
-            observed_model = _model_id(observed)
-            if observed_model:
-                effective["modelId"] = observed_model
-            thought = _thought_level(observed)
-            if thought or verified_effort:
-                effective["thoughtLevelReadBack"] = thought or verified_effort
-            if mode_readback:
-                effective["permissionMode"] = mode_readback
-            if effective:
-                receipt["effectiveConfig"] = effective
-        except (AcpError, OSError, ValueError) as exc:
-            receipt["readbackError"] = {"exception": type(exc).__name__, "error": redact(str(exc))}
-            if effective:
-                receipt["effectiveConfig"] = effective
+        if receipt["dispatchState"] != NOT_SENT:
+            try:
+                # 续聊轮次发送前已核验过项目路径；完成后回读失败不得把它覆盖成 None。
+                observed_path = _project_path(client, native, cwd)
+                if observed_path:
+                    receipt["projectPath"] = observed_path
+                observed = client.call("session/resume", {**args, "sessionId": native}, timeout=READBACK_TIMEOUT_S)
+                mode_readback = observed.get("modes", {}).get("currentModeId") or observed_mode
+                receipt["effectivePermissionMode"] = mode_readback
+                observed_model = _model_id(observed)
+                if observed_model:
+                    effective["modelId"] = observed_model
+                thought = _thought_level(observed)
+                if thought or verified_effort:
+                    effective["thoughtLevelReadBack"] = thought or verified_effort
+                if mode_readback:
+                    effective["permissionMode"] = mode_readback
+                if effective:
+                    receipt["effectiveConfig"] = effective
+            except (AcpError, OSError, ValueError) as exc:
+                receipt["readbackError"] = {"exception": type(exc).__name__, "error": redact(str(exc))}
+                if effective:
+                    receipt["effectiveConfig"] = effective
         if client.denied_permissions:
             receipt["deniedPermissions"] = list(client.denied_permissions)
         verify_project(receipt, cwd, receipt["projectPath"])

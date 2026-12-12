@@ -220,14 +220,13 @@ def encode_exclusions(excluded_accounts=None, excluded_backends=()) -> str:
 
 
 def decode_exclusions(raw) -> tuple[set[tuple[str, str]], frozenset[str]]:
-    if not isinstance(raw, str) or not raw or raw == "{}":
+    if raw is None or raw == "" or raw == "{}":
         return set(), frozenset()
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return set(), frozenset()
+    if not isinstance(raw, str):
+        raise ValueError(f"pending_queue.excluded_json 须为 JSON 字符串: {raw!r}")
+    data = json.loads(raw)
     if not isinstance(data, dict):
-        return set(), frozenset()
+        raise ValueError(f"pending_queue.excluded_json 须为 JSON object: {data!r}")
     accounts = {
         (item[0], item[1])
         for item in (data.get("accounts") or ())

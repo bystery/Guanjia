@@ -146,7 +146,7 @@ def _map_order(order: dict, source: Path, task_root: Path, project_root: Path) -
         return str(path)
 
     local = {**order, "cwd": str(cwd), "originalCwd": str(source)}
-    for key in ("allowedPaths", "expectedArtifacts", "artifacts", "acceptance"):
+    for key in ("allowedPaths", "expectedArtifacts", "acceptance"):
         if key in order:
             local[key] = _path_list(order[key], mapped)
     if not cwd.is_dir():
@@ -332,11 +332,11 @@ class Workspace:
             if merge.returncode == 0:
                 patch = self._diff(current, merged, "--binary", "--full-index").stdout
                 if not patch:
-                    return {"state": "unchanged"}
+                    return {"state": "unchanged", "settledTree": current}
                 apply = _git(project, *options, "apply", "--index", "--binary", "--whitespace=nowarn",
                              "-", input=patch, index=index, check=False)
                 if not apply.returncode:
-                    return {"state": "merged"}
+                    return {"state": "merged", "settledTree": merged}
                 diagnostic = apply.stderr or apply.stdout
                 conflicts = self._changed_files(current, merged)
             else:
@@ -366,7 +366,12 @@ class Workspace:
         }
         if not accepted:
             return {**delivery, "state": "rejected"}
-        state = self._merge(base, task, run_dir, changed_files=changed_files) if task != base else {"state": "unchanged"}
+        if task != base:
+            state = self._merge(base, task, run_dir, changed_files=changed_files)
+        else:
+            with _project_write_lock(self.project_root):
+                settled = self._tree(self.project_root, self.directory / "settled.index")
+            state = {"state": "unchanged", "settledTree": settled}
         return {**delivery, **state}
 
     def snapshot_artifacts(self, chain: dict, run_dir: Path) -> None:

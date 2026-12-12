@@ -8,6 +8,7 @@ from . import acceptance, orders, parent_chain, run_control, runs_store
 from .run_outcome import RunOutcome
 from . import dispatch_contract as contract
 from .dispatch_runner import orchestrate_order
+from .runner_common import write_run_prompt
 from .storage import now_iso
 
 
@@ -58,7 +59,7 @@ def execute(order: dict, timeout_s: int | None = None, *, prepare_workspace=None
         if prepare_workspace is not None:
             order = prepare_workspace(order)
         before = acceptance.snapshot_expected(order)
-        return order, Path(order["promptFile"]).read_text(encoding="utf-8")
+        return order, write_run_prompt(order)
 
     try:
         receipt = orchestrate_order(order, run_dir, "", timeout_s=timeout_s, prepare=prepare, on_wait=on_wait)

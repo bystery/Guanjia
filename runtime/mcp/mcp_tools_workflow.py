@@ -59,23 +59,18 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
         if orders.has_model_settings(t):
             return {"ok": False, "error": orders.PANEL_MODEL_SETTINGS_CODE,
                     "detail": f"task[{t['id']}]：{orders.PANEL_MODEL_SETTINGS_DETAIL}"}
-        raw_backend = t.get("backend")
-        raw_pinned = t.get("pinnedBackend")
-        if raw_backend is not None and not isinstance(raw_backend, str):
-            return {"ok": False, "error": "E_BAD_BACKEND",
-                    "detail": "task[%s].backend 必须是字符串；省略即由统一队列自动分配"
-                              % t.get("id")}
-        if raw_pinned is not None and not isinstance(raw_pinned, str):
-            return {"ok": False, "error": "E_BAD_BACKEND",
-                    "detail": "task[%s].pinnedBackend 必须是字符串" % t.get("id")}
-        explicit_b = (backend_name(raw_backend)
-                      if isinstance(raw_backend, str) and raw_backend.strip() else None)
-        if isinstance(raw_backend, str) and raw_backend.strip() and explicit_b is None:
-            return {"ok": False, "error": "E_BAD_BACKEND", "detail": t.get("id")}
-        pinned_b = (backend_name(raw_pinned)
-                    if isinstance(raw_pinned, str) and raw_pinned.strip() else None)
-        if isinstance(raw_pinned, str) and raw_pinned.strip() and pinned_b is None:
-            return {"ok": False, "error": "E_BAD_BACKEND", "detail": t.get("id")}
+        try:
+            explicit_b = orders.resolve_requested_backend(
+                t.get("backend"),
+                hint="省略即由统一队列自动分配",
+                label=f"task[{t.get('id')}].backend",
+            )
+            pinned_b = orders.resolve_requested_backend(
+                t.get("pinnedBackend"),
+                label=f"task[{t.get('id')}].pinnedBackend",
+            )
+        except _ToolError as exc:
+            return {"ok": False, "error": exc.code, "detail": exc.detail}
         if explicit_b is not None and pinned_b is not None and explicit_b != pinned_b:
             return {"ok": False, "error": "E_BAD_BACKEND", "detail": t.get("id")}
         backend = explicit_b or pinned_b

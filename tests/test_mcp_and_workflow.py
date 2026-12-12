@@ -287,16 +287,13 @@ class McpAndWorkflowTests(unittest.TestCase):
                     self.assertEqual((cwd / "independent.txt").read_text(encoding="utf-8"), "separate file\n")
                 return
             self.assertFalse(cwd.samefile(repo))
-            self.assertIn(str(cwd), prompt)
-            self.assertEqual((cwd / "dirty.txt").read_text(encoding="utf-8"), "working\n")
-            self.assertEqual((cwd / "ignored.txt").read_text(encoding="utf-8"), "stage despite ignore\n")
-            self.assertEqual((cwd / "staged.txt").read_text(encoding="utf-8"), "working-after-stage\n")
-            self.assertEqual((cwd / "private-work.txt").read_text(encoding="utf-8"), "untracked\n")
             if goal == "continuation":
                 self.assertEqual(order["nativeSessionId"], "native-" + first["runId"])
                 self.assertEqual(cwd, paths["file"])
                 self.assertEqual((cwd / "late.txt").read_text(encoding="utf-8"), "user edit\n")
+                self.assertIn("注意：工作区已重置/同步最新基线（上轮未合回改动见 task.diff）。", prompt)
                 return
+            self.assertIn(f"当前目录为 {repo} 的隔离副本", prompt)
             if goal == "single":
                 (cwd / "single.txt").write_text("single\n", encoding="utf-8")
                 self.assertFalse((repo / "single.txt").exists())
@@ -733,7 +730,7 @@ class McpAndWorkflowTests(unittest.TestCase):
             self.assertIsNone(workflow_index.locate(new_rid))
             self.assertTrue(old.state_path.is_file())
 
-    def test_plain_directory_copy_and_pending_hook_session_scope(self):
+    def test_plain_directory_copy_and_pending_session_scope(self):
         from butler_lib import db, managed_cli, orders, runs_store, workcopy
 
         root = self._base / "runs"
@@ -750,20 +747,14 @@ class McpAndWorkflowTests(unittest.TestCase):
                 runs_store.finish(conn, order["runId"], {"accepted": True, "receipt": {"dispatchState": "completed"}})
             orders_by_owner[owner] = order["runId"]
 
-        def first_run(owner):
-            result = subprocess.run(
-                [sys.executable, "-X", "utf8", str(_REPO_ROOT / "bin" / "first_run.py")],
-                input=json.dumps({"session_id": owner, "cwd": str(cwd)}),
-                encoding="utf-8", capture_output=True, check=True, timeout=10,
-            )
-            return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
-
-        for owner, peer in (("window-a", "window-b"), ("window-b", "window-a")):
-            context = first_run(owner)
-            self.assertIn(orders_by_owner[owner], context)
-            self.assertNotIn(orders_by_owner[peer], context)
-            print(context)
-        self.assertNotIn(orders_by_owner["window-a"], first_run("window-a"))
+        with patch.object(mcp_server._context, "runs_root", return_value=root.resolve()):
+            for owner, peer in (("window-a", "window-b"), ("window-b", "window-a")):
+                status = mcp_tools_query._tool_status(
+                    mcp_server._context, {"detail": "full", "cwd": str(cwd.resolve()), "ownerSessionId": owner},
+                )
+                ids = [row["runId"] for row in status["recent_dispatch_journal"]]
+                self.assertIn(orders_by_owner[owner], ids)
+                self.assertNotIn(orders_by_owner[peer], ids)
 
         (cwd / ".env").write_text("ordinary directory filter", encoding="utf-8")
         (cwd / "input.txt").write_text("first\n" + "middle\n" * 20 + "last\n", encoding="utf-8")
@@ -831,48 +822,110 @@ class McpAndWorkflowTests(unittest.TestCase):
         self.assertEqual(self._git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
         print("serial DAG: first merged, second rejected after reading first, downstream blocked")
 
-    def test_launch_mcp_probe_and_first_run_hook(self):
-        import subprocess
+    def test_launch_mcp_probe_and_mcp_guides_protocol(self):
+        from runtime.mcp import guides
+
         env = {**os.environ, "GUANJIA_DATA_DIR": str(self._base / "probe-data"), "GUANJIA_RUNS_ROOT": str(self._base / "probe-runs")}
+        env.pop("GUANJIA_HOOK_ROLE", None)
         probe = subprocess.run(
-            [sys.executable, str(_REPO_ROOT / "bin" / "launch_mcp.py"), "--probe"],
-            capture_output=True, text=True, env=env, timeout=15,
+            [sys.executable, "-X", "utf8", str(_REPO_ROOT / "bin" / "launch_mcp.py"), "--probe"],
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=15,
         )
         self.assertEqual(probe.returncode, 0, probe.stderr)
         payload = json.loads(probe.stdout)
         self.assertTrue(payload["found"])
+        self.assertEqual(payload["source"], "mcp_service")
+        self.assertFalse(payload["guides"]["workerRole"])
+        self.assertTrue(payload["guides"]["instructionsEnabled"])
+        self.assertEqual(set(payload["guides"]["tools"]), _VISIBLE_TOOLS)
+        self.assertEqual(payload["guides"]["resources"], [guides.STRATEGY_URI, guides.TOOLS_URI])
+        self.assertEqual(payload["guides"]["prompts"], ["guanjia_delegate", "guanjia_investigate", "guanjia_review"])
 
-        hook = subprocess.run(
-            [sys.executable, str(_REPO_ROOT / "bin" / "first_run.py")],
-            input=json.dumps({"session_id": "test-sess-1", "cwd": str(self._base)}),
-            capture_output=True, text=True, env=env, timeout=15,
+        worker_probe = subprocess.run(
+            [sys.executable, "-X", "utf8", str(_REPO_ROOT / "bin" / "launch_mcp.py"), "--probe"],
+            capture_output=True, text=True, encoding="utf-8", env={**env, "GUANJIA_HOOK_ROLE": "worker"}, timeout=15,
         )
-        self.assertEqual(hook.returncode, 0, hook.stderr)
-        hook_out = json.loads(hook.stdout)
-        ctx = hook_out["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("test-sess-1", ctx)
-        self.assertIn("尚未完成执行账号配置", ctx)
+        self.assertEqual(worker_probe.returncode, 0, worker_probe.stderr)
+        worker_payload = json.loads(worker_probe.stdout)
+        self.assertTrue(worker_payload["guides"]["workerRole"])
+        self.assertFalse(worker_payload["guides"]["instructionsEnabled"])
+        self.assertEqual(worker_payload["guides"]["tools"], [])
+        self.assertEqual(worker_payload["guides"]["resources"], [])
+        self.assertEqual(worker_payload["guides"]["prompts"], [])
 
-        hook_repeat = subprocess.run(
-            [sys.executable, str(_REPO_ROOT / "bin" / "first_run.py")],
-            input=json.dumps({"session_id": "test-sess-1", "cwd": str(self._base)}),
-            capture_output=True, text=True, env=env, timeout=15,
-        )
-        self.assertEqual(hook_repeat.returncode, 0, hook_repeat.stderr)
-        ctx_repeat = json.loads(hook_repeat.stdout)["hookSpecificOutput"]["additionalContext"]
-        self.assertNotIn("尚未完成执行账号配置", ctx_repeat)
+        with patch.dict(os.environ, {"GUANJIA_HOOK_ROLE": ""}):
+            init_resp = mcp_server._handle({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "codex-cli"}}})
+            self.assertIn("instructions", init_resp["result"])
+            self.assertIn("prompts", init_resp["result"]["capabilities"])
+            res_list = mcp_server._handle({"id": 2, "method": "resources/list", "params": {}})
+            uris = [item["uri"] for item in res_list["result"]["resources"]]
+            self.assertIn(mcp_server.PICKER_URI, uris)
+            self.assertIn(guides.STRATEGY_URI, uris)
+            self.assertIn(guides.TOOLS_URI, uris)
 
-        # 只要账号池已有启用账号（无需设置全局 catalog.selection），首次 hook 不应误报未配置。
-        configured_env = {**os.environ, "GUANJIA_DATA_DIR": str(self._base), "GUANJIA_RUNS_ROOT": str(self._base / "runs")}
-        hook_ready = subprocess.run(
-            [sys.executable, str(_REPO_ROOT / "bin" / "first_run.py")],
-            input=json.dumps({"session_id": "test-sess-ready", "cwd": str(self._base)}),
-            capture_output=True, text=True, env=configured_env, timeout=15,
-        )
-        self.assertEqual(hook_ready.returncode, 0, hook_ready.stderr)
-        ctx_ready = json.loads(hook_ready.stdout)["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("test-sess-ready", ctx_ready)
-        self.assertNotIn("尚未完成执行账号配置", ctx_ready)
+            self.assertIn("git diff", init_resp["result"]["instructions"])
+            strat = mcp_server._handle({"id": 3, "method": "resources/read", "params": {"uri": guides.STRATEGY_URI}})
+            strat_text = strat["result"]["contents"][0]["text"]
+            self.assertIn("guanjia_investigate", strat_text)
+            self.assertNotIn(guides._CORE_DISPATCH_RULES[0], strat_text)
+            tools_doc = mcp_server._handle({"id": 4, "method": "resources/read", "params": {"uri": guides.TOOLS_URI}})
+            tools_text = tools_doc["result"]["contents"][0]["text"]
+            self.assertNotIn("调用顺序与关键边界", tools_text)
+            for tool_name in _VISIBLE_TOOLS:
+                self.assertIn(f"`{tool_name}`", tools_text)
+
+            prompts_list = mcp_server._handle({"id": 5, "method": "prompts/list", "params": {}})
+            self.assertEqual(
+                [item["name"] for item in prompts_list["result"]["prompts"]],
+                ["guanjia_delegate", "guanjia_investigate", "guanjia_review"],
+            )
+            prompt_ok = mcp_server._handle({
+                "id": 6,
+                "method": "prompts/get",
+                "params": {"name": "guanjia_delegate", "arguments": {"goal": "重构调度层", "cwd": str(self._base)}},
+            })
+            delegate_text = prompt_ok["result"]["messages"][0]["content"]["text"]
+            self.assertIn("重构调度层", delegate_text)
+            self.assertNotIn(guides._CORE_DISPATCH_RULES[0], delegate_text)
+            inv_ok = mcp_server._handle({
+                "id": 17,
+                "method": "prompts/get",
+                "params": {"name": "guanjia_investigate", "arguments": {"goal": "定位超时根因"}},
+            })
+            self.assertIn("定位超时根因", inv_ok["result"]["messages"][0]["content"]["text"])
+            self.assertIn("文件:行号", inv_ok["result"]["messages"][0]["content"]["text"])
+            rev_ok = mcp_server._handle({
+                "id": 18,
+                "method": "prompts/get",
+                "params": {"name": "guanjia_review", "arguments": {"goal": "核查登录鉴权"}},
+            })
+            rev_text = rev_ok["result"]["messages"][0]["content"]["text"]
+            self.assertIn("VERDICT: PASS", rev_text)
+            self.assertIn("VERDICT: FIX_REQUIRED", rev_text)
+            self.assertIn("核查登录鉴权", rev_text)
+            prompt_bad = mcp_server._handle({"id": 7, "method": "prompts/get", "params": {"name": "guanjia_delegate", "arguments": {}}})
+            self.assertEqual(prompt_bad["error"]["code"], -32602)
+
+            diag = mcp_server._tool_status_visible({"detail": "diag"})
+            self.assertEqual(set(diag["guides"]["tools"]), _VISIBLE_TOOLS)
+
+        with patch.dict(os.environ, {"GUANJIA_HOOK_ROLE": "worker"}):
+            w_init = mcp_server._handle({"id": 10, "method": "initialize", "params": {}})
+            self.assertNotIn("instructions", w_init["result"])
+            self.assertEqual(mcp_server._handle({"id": 11, "method": "tools/list"})["result"]["tools"], [])
+            self.assertEqual(mcp_server._handle({"id": 12, "method": "resources/list"})["result"]["resources"], [])
+            self.assertEqual(mcp_server._handle({"id": 13, "method": "prompts/list"})["result"]["prompts"], [])
+            w_call = mcp_server._handle({"id": 14, "method": "tools/call", "params": {"name": "guanjia_status", "arguments": {}}})
+            self.assertTrue(w_call["result"]["isError"])
+            self.assertIn("E_WORKER_RECURSION_BLOCKED", w_call["result"]["content"][0]["text"])
+            self.assertEqual(
+                mcp_server._handle({"id": 15, "method": "resources/read", "params": {"uri": guides.STRATEGY_URI}})["error"]["code"],
+                -32602,
+            )
+            self.assertEqual(
+                mcp_server._handle({"id": 16, "method": "prompts/get", "params": {"name": "guanjia_delegate", "arguments": {"goal": "x"}}})["error"]["code"],
+                -32602,
+            )
 
     def test_runs_gc_survives_corrupt_workflow_state_and_cleans_other_runs(self):
         from butler_lib import db, orders, runs_gc, runs_store, workflow_index
@@ -938,9 +991,6 @@ class McpAndWorkflowTests(unittest.TestCase):
             mcp_server._context, {"detail": "full", "cwd": query_cwd, "ownerSessionId": owner},
         )
         self.assertIn(rid, [row["runId"] for row in status["recent_dispatch_journal"]])
-        with db.connect() as conn:
-            pending = managed_cli.pending_for_project(conn, runs_root, Path(query_cwd), owner)
-        self.assertEqual([item["runId"] for item in pending], [rid])
 
     def test_workflow_summary_status_and_watchers_forward_real_fields(self):
         from butler_lib import db, orders, process_identity, runs_store, workflow_index
@@ -1084,6 +1134,10 @@ class McpAndWorkflowTests(unittest.TestCase):
                 self.assertEqual(runtime_config.host_identity(), {"host": "qoder_cn", "hostSource": "launcher_env"})
             runtime_config.observe_client({"name": "qodercli-sdk-bridge"})
             self.assertEqual(runtime_config.host_identity(), {"host": "qoder_cn", "hostSource": "mcp_client"})
+            runtime_config.observe_client({"name": "codex-cli"})
+            self.assertEqual(runtime_config.host_identity(), {"host": "codex", "hostSource": "mcp_client"})
+            runtime_config.observe_client({"name": "claude-code"})
+            self.assertEqual(runtime_config.host_identity(), {"host": "claude", "hostSource": "mcp_client"})
 
         snap = catalog.snapshot("miaoshou", refresh=False)
         self.assertTrue(snap["noAccounts"])
@@ -1091,18 +1145,154 @@ class McpAndWorkflowTests(unittest.TestCase):
         self.assertIsNone(snap.get("refreshFailed"))
 
         with patch(
-            "butler_lib.install_paths.subprocess.run",
-            side_effect=[
-                type("P", (), {"returncode": 0, "stdout": "codex-cli 0.174.0-alpha.17", "stderr": ""})(),
-                type("P", (), {"returncode": 0, "stdout": "codex-cli 0.167.0-alpha.4.1", "stderr": ""})(),
-                type("P", (), {"returncode": 0, "stdout": "codex-cli 0.174.0", "stderr": ""})(),
-            ],
+            "butler_lib.install_paths.windows_file_version",
+            side_effect=lambda p: {"test-a": "0.174.0", "test-b": "0.167.0", "test-c": "0.174.1"}.get(p),
         ):
-            v174a = install_paths._cli_version_key("test-a", 1, 1, "--version")
-            v167a = install_paths._cli_version_key("test-b", 1, 1, "--version")
-            v174 = install_paths._cli_version_key("test-c", 1, 1, "--version")
-        self.assertGreater(v174a, v167a)
-        self.assertGreater(v174, v174a)
+            v174 = install_paths._file_version_key("test-a")
+            v167 = install_paths._file_version_key("test-b")
+            v174_1 = install_paths._file_version_key("test-c")
+        self.assertGreater(v174, v167)
+        self.assertGreater(v174_1, v174)
+
+    def test_prompt_templates_workflow_handoff_and_tail_errors(self):
+        from butler_lib import (
+            acceptance,
+            backend_browser,
+            dag,
+            dispatch_runner,
+            dispatch_template,
+            workflow_runner,
+        )
+        from runtime.mcp import result_presenter
+
+        repo = self._base / "tpl-repo"
+        repo.mkdir()
+        (repo / "AGENTS.md").write_text("SECRET_RULE_SHOULD_NOT_INJECT", encoding="utf-8")
+
+        p1 = dispatch_template.render_dispatch_prompt(
+            {
+                "goal": "实现功能 A",
+                "cwd": str(self._base / "wc"),
+                "originalCwd": str(repo),
+                "workcopy": True,
+                "acceptance": [{"type": "reply_non_empty"}, {"type": "script", "cmd": "pytest -q"}],
+            }
+        )
+        self.assertIn("按照 AGENTS.md 中的规则完成目标", p1)
+        self.assertIn(f"当前目录为 {repo} 的隔离副本", p1)
+        self.assertIn("实现功能 A", p1)
+        self.assertIn("pytest -q", p1)
+        self.assertNotIn("SECRET_RULE_SHOULD_NOT_INJECT", p1)
+        self.assertNotIn("围绕下方目标推进", p1)
+        self.assertNotIn("reply_non_empty", p1)
+
+        p2 = dispatch_template.render_dispatch_prompt({"goal": "只读检查", "cwd": str(repo), "readOnly": True})
+        self.assertEqual(p2, "只读任务，严禁修改任何文件或遗留临时产物。\n\n只读检查")
+
+        p3a = dispatch_template.render_dispatch_prompt(
+            {"goal": "继续修复", "cwd": str(repo), "continueFrom": "r1", "nativeSessionId": "s1"}
+        )
+        self.assertEqual(p3a, "继续修复")
+
+        p3a_wc = dispatch_template.render_dispatch_prompt(
+            {
+                "goal": "继续修复",
+                "cwd": str(self._base / "wc"),
+                "originalCwd": str(repo),
+                "workcopy": True,
+                "workcopyBaselineChanged": True,
+                "continueFrom": "r1",
+                "nativeSessionId": "s1",
+            }
+        )
+        self.assertEqual(p3a_wc, "注意：工作区已重置/同步最新基线（上轮未合回改动见 task.diff）。\n继续修复")
+
+        p3a_web = dispatch_template.render_dispatch_prompt(
+            {"goal": "追问结果", "projectContext": "repo", "conversationId": "c1"},
+            reply_only=True,
+        )
+        self.assertEqual(p3a_web, "追问结果")
+        p1_web = dispatch_template.render_dispatch_prompt(
+            {"goal": "首问方案", "projectContext": "repo"},
+            reply_only=True,
+        )
+        self.assertEqual(p1_web, "首问方案\n\n【项目上下文】\nrepo")
+
+        p4b = dispatch_template.render_dispatch_prompt(
+            {
+                "goal": "继续验证",
+                "originalGoal": "原始需求目标",
+                "cwd": str(repo),
+                "continueFrom": "r1",
+                "sessionHandoff": True,
+            }
+        )
+        self.assertIn("按照 AGENTS.md 中的规则完成目标", p4b)
+        self.assertIn("原始需求目标", p4b)
+        self.assertIn("原会话异常/失效，由你新开会话接力", p4b)
+        self.assertTrue(p4b.endswith("继续验证"))
+
+        plan = {
+            "cwd": str(repo),
+            "original_request": "端到端原始需求",
+            "tasks": [
+                {"id": "impl", "goal": "编写代码", "stage": 1, "expectedArtifacts": ["out.txt"]},
+                {"id": "rev", "deps": ["impl"], "stage": 1, "readOnly": True},
+            ],
+        }
+        self.assertEqual(dag.Dag(plan).errors(), [])
+        payload = workflow_runner._chain_result_payload(
+            {
+                "reply": "开发方长篇自述不应透传",
+                "acceptance": {"artifacts": [{"path": "out.txt"}]},
+                "workspace": {"changedFiles": ["a.py", "b.py"], "taskDiffFile": str(self._base / "task.diff")},
+            },
+            "r-impl",
+        )
+        handoff = workflow_runner._handoff_text(
+            plan["tasks"][1], {"verified_tasks": {}}, {"results": {"impl": payload}, "lock": threading.Lock()}
+        )
+        rev_order = workflow_runner.build_task_order(plan["tasks"][1], plan, extra_context=handoff)
+        self.assertIn("端到端原始需求", rev_order["goal"])
+        self.assertIn("a.py、b.py", rev_order["goal"])
+        self.assertIn("task.diff", rev_order["goal"])
+        self.assertIn("out.txt", rev_order["goal"])
+        self.assertNotIn("开发方长篇自述不应透传", rev_order["goal"])
+
+        ro_payload = workflow_runner._chain_result_payload(
+            {"reply": "FINDINGS: bug in x.py:12", "acceptance": {"artifacts": []}}, "r-ro"
+        )
+        ro_handoff = workflow_runner._handoff_text(
+            {"deps": ["ro"]}, {"verified_tasks": {}}, {"results": {"ro": ro_payload}, "lock": threading.Lock()}
+        )
+        self.assertIn("FINDINGS: bug in x.py:12", ro_handoff)
+
+        tail_marker = "ROOT_CAUSE_AT_TAIL"
+        long_err = ("HEAD_NOISE_" * 60) + tail_marker
+        (repo / "fail.py").write_text(f"import sys\nsys.stderr.write({long_err!r})\nsys.exit(1)\n", encoding="utf-8")
+        acc_run_dir = self._base / "acc-run"
+        acc_run_dir.mkdir(parents=True, exist_ok=True)
+        acc = acceptance.accept_order(
+            {"cwd": str(repo), "acceptance": [{"type": "script", "cmd": "python fail.py"}]},
+            acc_run_dir,
+            {},
+            receipt={"dispatchState": "completed", "accepted": True},
+        )
+        self.assertFalse(acc["pass"])
+        self.assertIn(tail_marker, acc["checks"][0]["detail"])
+
+        reason = dispatch_runner._outcome_reason(None, {"error": long_err})
+        self.assertIn(tail_marker, reason)
+        self.assertLessEqual(len(reason), 300)
+
+        view_reason, _ = result_presenter._failure_view(
+            "E_TEST", f"Traceback (most recent call last):\n  File \"x.py\", line 1\nValueError: {long_err}"
+        )
+        self.assertIn(tail_marker, view_reason)
+        self.assertLessEqual(len(view_reason), 120)
+
+        browser_err = backend_browser._safe_error("send", RuntimeError(long_err))
+        self.assertIn(tail_marker, browser_err)
 
 
 if __name__ == "__main__":

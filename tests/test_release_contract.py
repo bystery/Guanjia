@@ -63,10 +63,13 @@ class ReleaseContractTests(unittest.TestCase):
 import sys
 from pathlib import Path
 from butler_lib import backends, backend_runtime, panel_assets
-from runtime.mcp import mcp_context, mcp_server
+from runtime.mcp import guides, mcp_context, mcp_server
 
 installed, config, allowed = map(Path, sys.argv[1:])
 assert Path(backends.__file__).is_relative_to(installed)
+assert panel_assets.app_version() != 'dev'
+assert guides.initialize_instructions()
+assert guides.read_resource(guides.TOOLS_URI, tools=mcp_server._tools_for_host()) is not None
 for backend in ('qoder', 'qoder_cn', 'qoderwork_cn'):
     bridge, *_ = backends.get_backend(backend).required_paths
     assert Path(bridge).parent == backend_runtime.BRIDGES_DIR and Path(bridge).is_file()

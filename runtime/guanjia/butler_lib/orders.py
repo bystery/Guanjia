@@ -28,6 +28,20 @@ _SCRIPT_FORMS = (
 )
 
 
+def resolve_requested_backend(raw_backend, *, hint: str | None = None, label: str = "backend") -> str | None:
+    """Validate an optional backend name and raise ToolError('E_BAD_BACKEND', ...) if invalid."""
+    suffix = f"；{hint}" if hint else ""
+    if raw_backend is not None and not isinstance(raw_backend, str):
+        raise ToolError("E_BAD_BACKEND", f"{label} 必须是字符串{suffix}")
+    stripped = raw_backend.strip() if isinstance(raw_backend, str) else ""
+    if not stripped:
+        return None
+    resolved = backend_name(stripped)
+    if resolved is None:
+        raise ToolError("E_BAD_BACKEND", f"未知执行者 {stripped!r}{suffix}")
+    return resolved
+
+
 def path_within_scoped(path, cwd, allowed_paths) -> bool:
     roots = [cwd, *(anchor_path(root, cwd) for root in allowed_paths or [] if root)]
     return within(anchor_path(path, cwd), roots)
@@ -133,8 +147,6 @@ def managed_session(fields: dict, backend: str | None) -> bool:
 
 def build_and_validate_order(fields: dict, cwd: Path, *, backend: str | None,
                              pinned_backend: str | None = None, mode=None, run_id=None, tag="") -> dict:
-    from . import project_rules
-
     cwd = Path(canonical_display(cwd) or Path(cwd).resolve())
     goal = fields.get("goal")
     if not isinstance(goal, str) or not goal.strip():
@@ -144,15 +156,12 @@ def build_and_validate_order(fields: dict, cwd: Path, *, backend: str | None,
     order.update(goal=goal, readOnly=fields.get("readOnly", False))
     if pinned_backend is not None:
         order["pinnedBackend"] = pinned_backend
-    for key in ("taskId", "allowedPaths", "attachments", "expectedArtifacts", "expectedReply", "artifacts",
+    for key in ("taskId", "allowedPaths", "attachments", "expectedArtifacts", "expectedReply",
                 "acceptance", "projectContext", "contextWindow", "access", "account", "conversationId",
-                "targetId", "parentRunId", "reportChildren", "managedSession", "sessionScope", "ownerSessionId"):
+                "targetId", "parentRunId", "reportChildren", "managedSession", "sessionScope", "ownerSessionId",
+                "continueFrom", "originalGoal", "sessionHandoff", "managedPreviousRunId"):
         if fields.get(key) is not None:
             order[key] = fields[key]
-    if backend is not None:
-        rules = project_rules.path_for(cwd, backend)
-        if rules.is_file() and not rules.is_symlink() and rules.resolve().is_relative_to(cwd):
-            order["projectInstructionsFile"] = rules.name
     valid, errors = validate_order_contract(order)
     if not valid:
         first = errors[0]
@@ -208,21 +217,20 @@ def _python_exe(token: str, cwd=None) -> tuple[str, str]:
     return str(resolved), ""
 
 
+def _has_parent_segment(tok: str) -> bool:
+    return ".." in re.split(r"[\\/]+", tok.strip())
+
+
 def script_argv(cmd, cwd=None, allowed_paths=None) -> tuple[list[str] | None, str]:
     import sys
 
     if isinstance(cmd, list):
         if not cmd or not all(isinstance(tok, str) and tok.strip() for tok in cmd):
             return None, "cmd 数组必须由非空字符串组成"
-        if any(".." in tok for tok in cmd):
-            return None, "路径逃逸（..）"
         tokens = [tok.strip() for tok in cmd]
     elif isinstance(cmd, str) and cmd.strip():
-        c = cmd.strip()
-        if ".." in c:
-            return None, "路径逃逸（..）"
         try:
-            tokens = shlex.split(c, posix=False)
+            tokens = shlex.split(cmd.strip(), posix=False)
         except ValueError as exc:
             return None, f"命令引号不完整：{exc}"
         args = []
@@ -235,6 +243,8 @@ def script_argv(cmd, cwd=None, allowed_paths=None) -> tuple[list[str] | None, st
         tokens = args
     else:
         return None, "cmd 必须是非空字符串或非空字符串数组"
+    if any(_has_parent_segment(tok) for tok in tokens):
+        return None, "路径逃逸（..）"
     head = tokens[0].lower()
     arg_tokens: list[str] = []
     if head in _PY_INTERPRETERS:
@@ -307,24 +317,6 @@ def _reply_only_violations(order: dict, exp: list, acc: list, expected_reply) ->
     return fields
 
 
-def _artifact_path_errors(order: dict, cwd: str, allowed_paths: list) -> list[dict]:
-    errors = []
-    for i, a in enumerate(order.get("artifacts") or []):
-        p = a.get("path") if isinstance(a, dict) else a
-        if p and not path_within_scoped(p, cwd, allowed_paths):
-            errors.append({
-                "code": "E_PATH_ESCAPES",
-                "detail": f"artifacts[{i}] 越界（不在 cwd/allowedPaths 内）: {p}；当前写入边界=cwd；如需写 cwd 之外，请派工时传 allowedPaths",
-            })
-    p_art = order.get("artifactPath")
-    if p_art and not path_within_scoped(p_art, cwd, allowed_paths):
-        errors.append({
-            "code": "E_PATH_ESCAPES",
-            "detail": f"artifactPath 越界（不在 cwd/allowedPaths 内）: {p_art}；当前写入边界=cwd；如需写 cwd 之外，请派工时传 allowedPaths",
-        })
-    return errors
-
-
 def validate_order_contract(order: dict) -> tuple[bool, list[dict]]:
     from .acceptance import validate_checks
 
@@ -359,7 +351,6 @@ def validate_order_contract(order: dict) -> tuple[bool, list[dict]]:
             })
         else:
             errors.extend(validate_checks(acc, cwd, allowed_paths, web=True))
-        errors.extend(_artifact_path_errors(order, cwd, allowed_paths))
         return (not errors), errors
 
     valid_reply = (
@@ -383,7 +374,6 @@ def validate_order_contract(order: dict) -> tuple[bool, list[dict]]:
             continue
         if "minBytes" in ea and (type(ea["minBytes"]) is not int or ea["minBytes"] < 1):
             errors.append({"code": "E_BAD_EXPECTED_ARTIFACTS", "detail": f"expectedArtifacts[{i}].minBytes 必须是正整数"})
-    errors.extend(_artifact_path_errors(order, cwd, allowed_paths))
     errors.extend(validate_checks(acc, cwd, allowed_paths, web=False))
     return (not errors), errors
 

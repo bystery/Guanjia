@@ -14,6 +14,7 @@ from butler_lib import (
     run_outcome,
 )
 from butler_lib import runs_store
+from butler_lib.backend_runtime import tail_text
 from butler_lib.backends import REGISTRY, backend_name
 
 from butler_lib.storage import NATIVE_REPLY_FILENAME, read_native_reply_preview
@@ -99,11 +100,12 @@ def _failure_view(code, native_error) -> tuple[str, str]:
         return ("执行器内部异常", "重试一次；若仍失败，请查看 run 目录日志并切换其他已授权执行者")
     text = native_error if isinstance(native_error, str) and native_error.strip() else code
     text = str(text or "").strip()
-    first = text.splitlines()[0].strip() if text else ""
-    if not first or first.startswith(("Traceback ", 'File "')):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    last = lines[-1] if lines else ""
+    if not last or last.startswith(("Traceback ", 'File "')):
         reason = "执行未通过验收"
     else:
-        reason = first if len(first) <= 120 else first[:117] + "…"
+        reason = tail_text(last, 120)
     return (reason, "重试一次；若仍失败，切换其他已授权执行者重派")
 
 

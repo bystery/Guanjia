@@ -55,7 +55,7 @@ class McpContext:
     log: Callable[..., None]
     picker_page: Path
     version: str
-    runtime_source: str
+    visible_tools: tuple[dict, ...] = ()
     runner_command: tuple[str, ...] = (sys.executable, "-m", "butler_lib.dispatch_worker")
     workflow_runner_command: tuple[str, ...] = (sys.executable, "-m", "butler_lib.workflow_runner")
     connection_scope: str = field(default_factory=lambda: "connection:" + uuid.uuid4().hex)

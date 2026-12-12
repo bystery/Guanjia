@@ -19,6 +19,9 @@ _CLIENT_NAMES = {
     "codebuddy": "workbuddy",
     "antigravity": "antigravity",
     "zcode": "zcode",
+    "codex": "codex",
+    "claude": "claude",
+    "claude code": "claude",
     "miaoshou": "miaoshou",
     "catpaw": "miaoshou",
     "catpaw cli": "miaoshou",
@@ -35,13 +38,11 @@ _CLIENT_PREFIXES = (
     ("miaoshou", "miaoshou"),
     ("antigravity", "antigravity"),
     ("zcode", "zcode"),
+    ("codex", "codex"),
+    ("claude", "claude"),
 )
 _AMBIGUOUS_QODER_NAMES = frozenset({"qoder", "qodercli", "qodercli sdk bridge"})
 _reported_host: str | None = None
-
-HOST_CONTEXT_MAX_SESSIONS = 8
-HOST_CONTEXT_FRESH_SECONDS = 300.0
-_HOST_CONTEXT_REFRESH_SECONDS = 20.0
 
 
 def _host_from_env() -> str | None:
@@ -153,105 +154,3 @@ def panel_port(override: int | None = None) -> int:
 def panel_url(port: int | None = None) -> str:
     return f"http://127.0.0.1:{panel_port(port)}/"
 
-
-def _valid_owner(owner) -> bool:
-    return (
-        isinstance(owner, str)
-        and 1 <= len(owner) <= 200
-        and all(ch.isalnum() or ch in "-_:" for ch in owner)
-    )
-
-
-def _norm_path(value) -> str:
-    try:
-        return os.path.normcase(os.path.normpath(str(value)))
-    except (TypeError, ValueError):
-        return ""
-
-
-def _clean_record(cwd_raw) -> dict:
-    if isinstance(cwd_raw, str) and cwd_raw.strip() and Path(cwd_raw).is_absolute():
-        return {"cwd": cwd_raw}
-    return {}
-
-
-def host_context(owner_session_id=None, cwd_hint=None) -> dict:
-    from . import db
-
-    base = data_dir()
-    with db.connect(base) as conn:
-        if owner_session_id is not None:
-            if not _valid_owner(owner_session_id):
-                return {}
-            row = conn.execute(
-                "SELECT cwd FROM host_contexts WHERE owner_session_id = ?",
-                (owner_session_id,),
-            ).fetchone()
-            if row is None:
-                return {}
-            return {"ownerSessionId": owner_session_id, **_clean_record(row["cwd"])}
-        rows = conn.execute(
-            "SELECT owner_session_id, cwd, updated_at FROM host_contexts ORDER BY updated_at DESC"
-        ).fetchall()
-
-    entries = [
-        (row["owner_session_id"], _clean_record(row["cwd"]), float(row["updated_at"] or 0.0))
-        for row in rows
-    ]
-    if not entries:
-        return {}
-    if cwd_hint:
-        hint = _norm_path(cwd_hint)
-        if hint:
-            matches = [
-                item
-                for item in entries
-                if isinstance(item[1].get("cwd"), str) and _norm_path(item[1]["cwd"]) == hint
-            ]
-            if matches:
-                entries = matches
-    if len(entries) == 1:
-        sid, rec, _ = entries[0]
-        return {"ownerSessionId": sid, **rec}
-    now = time.time()
-    fresh = [item for item in entries if item[2] and now - item[2] <= HOST_CONTEXT_FRESH_SECONDS]
-    if len(fresh) == 1:
-        sid, rec, _ = fresh[0]
-        return {"ownerSessionId": sid, **rec}
-    answer = {"ambiguous": True, "candidateCount": len(entries), "freshCount": len(fresh)}
-    cwds = {item[1]["cwd"] for item in entries if isinstance(item[1].get("cwd"), str)}
-    if len(cwds) == 1:
-        answer["cwd"] = cwds.pop()
-    return answer
-
-
-def save_host_context(owner_session_id, cwd) -> None:
-    from . import db
-
-    if not _valid_owner(owner_session_id):
-        return
-    clean_cwd = str(Path(cwd)) if isinstance(cwd, str) and cwd.strip() and Path(cwd).is_absolute() else None
-    now = time.time()
-    with db.connect() as conn:
-        row = conn.execute(
-            "SELECT cwd, updated_at FROM host_contexts WHERE owner_session_id = ?", (owner_session_id,)
-        ).fetchone()
-        if row is not None and row["cwd"] == clean_cwd and now - row["updated_at"] < _HOST_CONTEXT_REFRESH_SECONDS:
-            return
-
-    with db.transaction() as conn:
-        result = conn.execute(
-            """INSERT INTO host_contexts (owner_session_id, cwd, updated_at) VALUES (?, ?, ?)
-               ON CONFLICT(owner_session_id) DO UPDATE SET cwd = excluded.cwd,
-                   updated_at = excluded.updated_at
-               WHERE host_contexts.cwd IS NOT excluded.cwd OR host_contexts.updated_at <= ?""",
-            (owner_session_id, clean_cwd, now, now - _HOST_CONTEXT_REFRESH_SECONDS),
-        )
-        if result.rowcount:
-            conn.execute(
-                """DELETE FROM host_contexts WHERE owner_session_id NOT IN (
-                       SELECT owner_session_id FROM host_contexts
-                       ORDER BY updated_at DESC LIMIT ?
-                   )""",
-                (HOST_CONTEXT_MAX_SESSIONS,),
-            )

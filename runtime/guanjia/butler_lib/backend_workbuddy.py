@@ -189,7 +189,6 @@ def _backend(name: str, region: str, account: str, config: str | None, cli: Inst
                    (config,) if config else (), None, _PERMISSION,
                    permission_options=(("full", "bypassPermissions · -y"), ("accept-edits", "acceptEdits")),
                    display_name="WorkBuddy AI" if region == "global" else "WorkBuddy 国内版",
-                   aliases=(r"workbuddy[\s.·\-]*ai",) if region == "global" else (r"workbuddy",),
                    default_account=account,
                    account_defaults=(("configSrc", config),) if config else (), install_paths=(NODE, cli),
                    managed_run=run, managed_account_selection=True,
@@ -200,7 +199,6 @@ def _backend(name: str, region: str, account: str, config: str | None, cli: Inst
                    quota=partial(workbuddy_account.quota, region),
                    browser_login=workbuddy_login.browser_login(region, cli),
                    catalog_policy=CatalogPolicy(cache_tag="cli-v7", offer_evidence="live"), can_set_context=True,
-                   project_rule_files=("CODEBUDDY.md", "AGENTS.md"),
                    managed_efforts=_EFFORTS,
                    temp_dir_prefixes=("wb-attempt-",),
                    temp_log_prefixes=("workbuddy-cli",))

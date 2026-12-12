@@ -31,7 +31,9 @@ ACCOUNT_MAX_FAILS = 2
 MODEL_MAX_FAILS = 2
 SKIP_12H_S = 12 * 3600.0
 RATE_LIMIT_DEFAULT_S = 45.0
+EXECUTOR_COOLDOWN_S = 90.0
 LAUNCH_GAP_S = 1.5
+_EXECUTOR_COOLDOWN_KV = "queue.executor_cooldowns"
 
 STATUS_ACTIVE = store.STATUS_ACTIVE
 STATUS_BUSY_PAUSE = store.STATUS_BUSY_PAUSE
@@ -215,6 +217,21 @@ def _effective_busy_until(astate: dict, ordered: tuple, now: float) -> float:
     return max(store.as_float(astate.get("busyUntil")), _model_busy_until(astate, ordered, now) or 0.0)
 
 
+def _executor_cooldowns(conn, now: float) -> dict[str, dict]:
+    raw = db.read_kv(conn, _EXECUTOR_COOLDOWN_KV, {})
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        backend: dict(info)
+        for backend, info in raw.items()
+        if isinstance(backend, str) and isinstance(info, dict) and store.as_float(info.get("until")) > now
+    }
+
+
+def _save_executor_cooldowns(conn, cooldowns: dict[str, dict]) -> None:
+    db.write_kv(conn, _EXECUTOR_COOLDOWN_KV, cooldowns)
+
+
 def _pool_availability(conn, admission: AdmissionSnapshot, *, now: float | None = None,
                        backend_filter: str | None = None) -> dict:
     now = time.time() if now is None else now
@@ -224,8 +241,10 @@ def _pool_availability(conn, admission: AdmissionSnapshot, *, now: float | None 
     refusals = set()
     diagnostics = []
     busy_earliest = None
+    exec_cooldowns = _executor_cooldowns(conn, now)
     backends = [backend_filter] if backend_filter else sorted(admission.accounts)
     for backend in backends:
+        exec_until = store.as_float((exec_cooldowns.get(backend) or {}).get("until"))
         entries = admission.accounts.get(backend) or {}
         if not entries:
             diagnostics.append({
@@ -248,7 +267,7 @@ def _pool_availability(conn, admission: AdmissionSnapshot, *, now: float | None 
                 refusals.add(refusal)
                 diagnostics.append({"backend": backend, "account": account, "reason": refusal})
                 continue
-            until = _effective_busy_until(astate, acct_models, now)
+            until = max(_effective_busy_until(astate, acct_models, now), exec_until)
             if until > now:
                 busy += 1
                 busy_earliest = until if busy_earliest is None else min(busy_earliest, until)
@@ -292,10 +311,12 @@ def _collect_candidates(conn, admission: AdmissionSnapshot, now: float, counts: 
     capacity = {}
     busy_untils = []
     capacity_blocked = False
+    exec_cooldowns = _executor_cooldowns(conn, now)
     backends = (backend_filter,) if backend_filter else admission.accounts
     for backend in backends:
         if backend in excluded_backends or backend in admission.disabled_backends:
             continue
+        exec_until = store.as_float((exec_cooldowns.get(backend) or {}).get("until"))
         limit = store.scaffold_row(cfg, backend)["maxAccountInFlight"]
         capacity[backend] = 0
         in_flight[backend] = 0
@@ -309,7 +330,7 @@ def _collect_candidates(conn, admission: AdmissionSnapshot, now: float, counts: 
             acct_models = _models_for_account(admission, backend, account)
             if not enabled or denial or _cooldown_refusal(state, acct_models, now):
                 continue
-            busy_until = _effective_busy_until(state, acct_models, now)
+            busy_until = max(_effective_busy_until(state, acct_models, now), exec_until)
             # 负载比分子与分母采用同口径：只统计本轮可承接的账号（未排除、未硬跳过、未短喘息）。
             if busy_until <= now:
                 capacity[backend] += limit
@@ -739,6 +760,7 @@ def record_outcome(
     reason: str = "",
     model_scoped: bool = False,
     auth_invalid: bool = False,
+    backend_wide: bool = False,
 ) -> dict:
     backend = _require_backend(backend)
     account = store.require_str(account, "account")
@@ -749,7 +771,7 @@ def record_outcome(
     if retry_after_s is not None and (type(retry_after_s) not in (int, float)
                                       or not math.isfinite(retry_after_s) or retry_after_s <= 0):
         raise ValueError("retry_after_s 必须是有限正数或 None")
-    if category in ("queued", "task_failed", "executor_unavailable"):
+    if category in ("queued", "task_failed") or (category == "executor_unavailable" and not backend_wide):
         with db.connect() as conn:
             now = time.time()
             state = store.normalize_state(store.account_state(conn, backend, account), now)
@@ -758,10 +780,18 @@ def record_outcome(
     with db.transaction() as conn:
         now = time.time()
         astate = store.normalize_state(store.account_state(conn, backend, account), now)
+        if category == "executor_unavailable":
+            cooldowns = _executor_cooldowns(conn, now)
+            cooldowns[backend] = {"until": now + EXECUTOR_COOLDOWN_S, "reason": reason or "执行者暂不可用"}
+            _save_executor_cooldowns(conn, cooldowns)
+            return _account_doc(conn, backend, account, astate, now)
         failures = astate["failureTimes"]
         model_id = contract.normalize_model_id(model)
         model_key = f"model:{model_id}"
         if category == "ok":
+            cooldowns = _executor_cooldowns(conn, now)
+            if cooldowns.pop(backend, None) is not None:
+                _save_executor_cooldowns(conn, cooldowns)
             for key in ("account", "transient", model_key):
                 failures.pop(key, None)
             if model_id:
@@ -861,8 +891,12 @@ def reset_account(backend, account) -> dict:
     account = store.require_str(account, "account")
 
     with db.transaction() as conn:
+        now = time.time()
         store.reset_account_state(conn, backend, account)
-        return _account_doc(conn, backend, account, store.fresh_account_row(), time.time())
+        cooldowns = _executor_cooldowns(conn, now)
+        if cooldowns.pop(backend, None) is not None:
+            _save_executor_cooldowns(conn, cooldowns)
+        return _account_doc(conn, backend, account, store.fresh_account_row(), now)
 
 
 def snapshot() -> dict:
@@ -881,15 +915,19 @@ def _snapshot(conn, admission: AdmissionSnapshot) -> dict:
     counts = store.slot_counts(conn)
     active = sum(counts.values())
     pending = store.pending_entries(conn)
+    exec_cooldowns = _executor_cooldowns(conn, now)
     rows = []
     for backend, accounts in admission.accounts.items():
         if backend in admission.disabled_backends:
             continue
+        exec_cd = exec_cooldowns.get(backend) or {}
+        exec_until = store.as_float(exec_cd.get("until"))
+        exec_reason = str(exec_cd.get("reason") or "")
         x = store.scaffold_row(config, backend)["maxAccountInFlight"]
         for account, (enabled, refusal) in accounts.items():
             astate = store.normalize_state(store.account_state(conn, backend, account), now)
             acct_models = _models_for_account(admission, backend, account)
-            effective_busy = _effective_busy_until(astate, acct_models, now)
+            effective_busy = max(_effective_busy_until(astate, acct_models, now), exec_until)
             status = (
                 STATUS_BUSY_PAUSE
                 if enabled and store.as_float(astate.get("skippedUntil")) <= now and effective_busy > now
@@ -903,6 +941,10 @@ def _snapshot(conn, admission: AdmissionSnapshot) -> dict:
                 for until in (effective_busy, store.as_float(astate.get("skippedUntil")))
                 if until > now
             ]
+            reason_text = refusal or (
+                exec_reason if exec_until > now and not str(astate.get("skipReason") or "")
+                else str(astate.get("skipReason") or "")
+            )
             rows.append({
                 "backend": backend,
                 "account": account,
@@ -915,7 +957,7 @@ def _snapshot(conn, admission: AdmissionSnapshot) -> dict:
                 "untilMs": int(max(pending_untils) * 1000) if pending_untils else None,
                 "busyRemainingS": max(0.0, effective_busy - now),
                 "skippedRemainingS": max(0.0, store.as_float(astate.get("skippedUntil")) - now),
-                "reason": refusal or str(astate.get("skipReason") or ""),
+                "reason": reason_text,
                 "modelSkippedUntil": dict(astate.get("modelSkippedUntil") or {}),
                 "modelBusyUntil": dict(astate.get("modelBusyUntil") or {}),
                 "lastLaunchAt": store.as_float(astate.get("lastLaunchAt")),

@@ -93,11 +93,10 @@ def _cache_read(cache_key: str) -> dict:
         ).fetchone()
     if row is None:
         return {}
-    try:
-        value = json.loads(row["payload_json"])
-        return value if isinstance(value, dict) and isinstance(value.get("models"), list) else {}
-    except ValueError:
-        return {}
+    value = json.loads(row["payload_json"])
+    if not isinstance(value, dict) or not isinstance(value.get("models"), list):
+        raise ValueError(f"Corrupt model_catalogs payload for {cache_key}")
+    return value
 
 
 def _cache_write(cache_key: str, payload: dict, probed_at: float) -> None:

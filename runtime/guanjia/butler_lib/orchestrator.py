@@ -100,7 +100,7 @@ class Orchestrator:
             tasks[tid] = {
                 "status": "pending",
                 "run_id": orders.new_run_id(),
-                "goal": info.get("goal", ""),
+                "goal": info.get("goal") or (self._original_request if info.get("readOnly") is True else ""),
                 "stage": info.get("stage", 0),
                 "attempts": 0,
                 "artifacts": [],
@@ -120,14 +120,9 @@ class Orchestrator:
 
     def _load(self) -> dict | None:
         try:
-            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+            return json.loads(self.state_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
-        for task in state["tasks"].values():
-            if "queueWait" in task:
-                task["run_id"] = workflow_index.task_run_id(task)
-                del task["queueWait"]
-        return state
 
     def _save(self, state: dict) -> None:
         state["updated_at"] = _now()

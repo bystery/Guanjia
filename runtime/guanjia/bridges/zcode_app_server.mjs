@@ -17,6 +17,23 @@ const DEFAULT_PROVIDER = process.env.GUANJIA_ZCODE_PROVIDER || '';
 const STDERR_LOG_BASENAME = 'zcode-app-server-stderr.log';
 const STDERR_PREVIEW_LIMIT = 8192;
 
+function tailText(value, limit) {
+  const text = String(value || '');
+  if (limit <= 0 || text.length <= limit) return text;
+  if (limit === 1) return '…';
+  return `…${text.slice(-(limit - 1))}`;
+}
+const GUANJIA_DISALLOWED_TOOLS = [
+  'mcp__guanjia__guanjia_status',
+  'mcp__guanjia__guanjia_panel',
+  'mcp__guanjia__guanjia_dispatch',
+  'mcp__guanjia__guanjia_result',
+  'mcp__guanjia__guanjia_wait',
+  'mcp__guanjia__guanjia_stop',
+  'mcp__guanjia__guanjia_workflow',
+  'mcp__guanjia__guanjia_workflow_resume',
+];
+
 function resolveStderrLogPath(config) {
   if (typeof config.stderrLogPath === 'string' && config.stderrLogPath) {
     return resolve(config.stderrLogPath);
@@ -245,7 +262,11 @@ export class ZCodeAppServerAdapter {
       ? { source: providerEnv.providerConfigSource, injected: Boolean(providerEnv.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE) }
       : { source: null, gap: providerEnv.providerConfigGap, injected: false };
     this._builtinProviderConfigFile = providerEnv.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE || null;
-    const spawnEnv = { ...process.env, ...(useElectron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
+    const spawnEnv = {
+      ...process.env,
+      GUANJIA_HOOK_ROLE: process.env.GUANJIA_HOOK_ROLE || 'worker',
+      ...(useElectron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+    };
     if (this.credentialSecret) spawnEnv.ZCODE_CREDENTIAL_SECRET = this.credentialSecret;
     if (this.configureAccount) spawnEnv.ZCODE_BASE_URL = 'https://zcode.z.ai';
     // Owned-session isolation: point the app-server data root at a seeded
@@ -323,10 +344,12 @@ export class ZCodeAppServerAdapter {
         resumeResult = await this._request('session/resume', {
           sessionId: this.resumeSessionId,
           workspace: { workspacePath: this.cwd, workspaceKey: this.cwd },
+          toolDenylist: GUANJIA_DISALLOWED_TOOLS,
         }, 90000);
       } catch (e) {
         const msg = String((e && e.message) || JSON.stringify(e) || e);
-        throw new Error(`E_NATIVE_SESSION_RESUME_FAILED: ${msg.slice(0, 400)}`);
+        const logNote = this.stderrLogPath ? `; full stderr log: ${this.stderrLogPath}` : '';
+        throw new Error(`E_NATIVE_SESSION_RESUME_FAILED: ${tailText(msg, 400)}${logNote}`);
       }
       this.resumed = true;
       const echoed = resumeResult?.session?.sessionId || null;
@@ -339,7 +362,7 @@ export class ZCodeAppServerAdapter {
           await this._request('session/messages', { sessionId: this.resumeSessionId }, 20000);
         } catch (e) {
           throw new Error(`E_NATIVE_SESSION_RESUME_FAILED: session/messages readback failed `
-            + `(${String((e && e.message) || e).slice(0, 200)})`);
+            + `(${tailText(String((e && e.message) || e), 200)})`);
         }
       }
       this.sessionId = this.resumeSessionId;
@@ -378,6 +401,7 @@ export class ZCodeAppServerAdapter {
         modelId: this.modelId,
         options: this._modelOptions(),
       },
+      toolDenylist: GUANJIA_DISALLOWED_TOOLS,
     });
     try {
       createResult = await this._request('session/create', createPayload(), 90000);
@@ -406,7 +430,7 @@ export class ZCodeAppServerAdapter {
       this.reasoningInjection = {
         requested: 'product_default', injected: chosen, availableTiers: tiers.values,
         tierRule: tiers.matchedRule, tierSource: String(this._builtinProviderConfigFile).replace(/\\/g, '/'),
-        serverMessage: msg.slice(0, 200),
+        serverMessage: tailText(msg, 200),
         why: 'ZCode requires an explicit reasoning tier; cheapest declared tier chosen so the cost is not silently raised',
       };
       createResult = await this._request('session/create', createPayload(), 90000);
@@ -457,7 +481,7 @@ export class ZCodeAppServerAdapter {
         if (!(error instanceof SyntaxError)) throw error;
         this.nonJsonLines = (this.nonJsonLines || 0) + 1;
         if (this.nonJsonLines <= 5 || process.env.ZCODE_DEBUG) {
-          console.error(`[zcode-stdout] non-JSON line #${this.nonJsonLines}: ${redactSecrets(trimmed.slice(0, 240))}`);
+          console.error(`[zcode-stdout] non-JSON line #${this.nonJsonLines}: ${redactSecrets(tailText(trimmed, 240))}`);
         }
         continue;
       }

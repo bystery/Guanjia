@@ -13,9 +13,10 @@ from . import antigravity_acp, antigravity_network, antigravity_profile, antigra
 from .dispatch_contract import (NOT_SENT, DispatchReceipt,
                                 ExecutionProfile,
                                 not_sent_refusal)
-from .backend_runtime import (Backend, CatalogPolicy, JsonLineSession, NO_WINDOW, NativeTurnFiles,
+from .backend_runtime import (Backend, CatalogPolicy, JsonLineSession, NativeTurnFiles,
                               ProfileSpec, attach_facts, cmdline_transport_error, discover_models,
-                              native_path, redact, reply_fields, same_path, timeout_receipt, verify_project)
+                              hidden_console_kwargs, native_path, redact, reply_fields, same_path,
+                              timeout_receipt, verify_project)
 from .antigravity_network import AGY_EXE
 from .run_control import popen
 
@@ -94,7 +95,7 @@ def dispatch_antigravity_cli(prompt: str, cwd: Path, run_dir: Path, model: str,
     io_log = directory / "native-io.log"
     files = NativeTurnFiles(directory)
     with popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-               stderr=subprocess.PIPE, creationflags=NO_WINDOW) as child:
+               stderr=subprocess.PIPE, **hidden_console_kwargs()) as child:
         transport = JsonLineSession(child, io_log)
         init, response, conversation_id = {}, None, None
         chunks = []
@@ -192,7 +193,7 @@ def _models(pool: list) -> tuple:
                                   env=antigravity_profile.profile_env(env, home) if home else env,
                                   stdin=subprocess.DEVNULL, capture_output=True,
                                   encoding="utf-8", errors="replace",
-                                  timeout=15, creationflags=NO_WINDOW)
+                                  timeout=15, **hidden_console_kwargs())
         except subprocess.TimeoutExpired:
             return [], {"reason": "timeout"}
         except OSError:
@@ -280,7 +281,7 @@ BACKENDS = {
     "antigravity": Backend(_run, _models, (), None, _PERMISSION,
                                permission_options=(("full", "--dangerously-skip-permissions"),
                                                    ("accept-edits", "--mode accept-edits")),
-                               display_name="Antigravity", aliases=(r"antigravity", r"(?-i:\bAG\b)"),
+                               display_name="Antigravity",
                                install_paths=(AGY_EXE,),
                                stall_seconds=300,
                                managed_run=_managed_run, quota=antigravity_quota.quota,

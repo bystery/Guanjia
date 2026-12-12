@@ -7,12 +7,11 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
-from . import dispatch_template, execution, process_identity, run_control, runs_store, workcopy
+from . import execution, process_identity, run_control, runs_store, workcopy
 from .backend_runtime import redact
 from .dispatch_runner import watchdog, write_timeout_result
 from .run_outcome import RunOutcome
 from .runner_common import exception_chain, persist_chain_result
-from .storage import write_atomic_text
 
 
 def _execute(order: dict, directory, *, on_launch, on_wait) -> dict:
@@ -21,20 +20,37 @@ def _execute(order: dict, directory, *, on_launch, on_wait) -> dict:
     base = None
     workspace_result = None
 
+    def _previous_workcopy_state(selected: dict) -> tuple[bool, str | None]:
+        prev_id = selected.get("managedPreviousRunId") or selected.get("continueFrom")
+        if not isinstance(prev_id, str) or not prev_id:
+            return False, None
+        seen: set[str] = set()
+        while prev_id and prev_id not in seen:
+            seen.add(prev_id)
+            row = runs_store.get(prev_id)
+            if row is None:
+                return False, None
+            chain = runs_store.result_of(row) or {}
+            ws = chain.get("workspace") if isinstance(chain, dict) else None
+            if isinstance(ws, dict):
+                return (not bool(row["accepted"])), ws.get("settledTree")
+            if row["state"] != "not_sent":
+                return (not bool(row["accepted"])), None
+            prev_order = runs_store.order_of(row)
+            prev_id = prev_order.get("managedPreviousRunId") or prev_order.get("continueFrom")
+        return False, None
+
     def prepare_workspace(selected: dict) -> dict:
         nonlocal workspace, local_order, base
         on_launch()
         if not workcopy.uses_workspace(selected):
             return selected
+        prev_unmerged, prev_tree = _previous_workcopy_state(selected)
         workspace = workcopy.Workspace(selected)
         local_order, base = workspace.prepare()
         run_control.check()
-        prompt = dispatch_template.render_dispatch_prompt(local_order)
-        if prompt is None:
-            raise ValueError(f"E_WORKCOPY_PROMPT: {selected['runId']}")
-        path = directory / "workcopy-prompt.md"
-        write_atomic_text(path, prompt)
-        local_order["promptFile"] = str(path)
+        if prev_unmerged or (prev_tree and base != prev_tree):
+            local_order["workcopyBaselineChanged"] = True
         return local_order
 
     try:
@@ -131,4 +147,5 @@ def main(argv: list) -> int:
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("GUANJIA_HOOK_ROLE", "worker")
     sys.exit(main(sys.argv[1:]))

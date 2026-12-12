@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import traceback
-import uuid
 from pathlib import Path
 
 from . import process_identity, runs_store
@@ -19,21 +18,20 @@ def write_runner_pid(target_dir: Path) -> None:
     write_json(Path(target_dir) / "runner.pid", meta)
 
 
-def prepare_run_input(order: dict, *, resume=False) -> Path:
-    from . import dispatch_template
-    from .fs_safety import rmtree_force
+def prepare_run_dir(order: dict, *, resume: bool = False) -> Path:
+    prompt_dir = Path(order["promptFile"]).parent
+    prompt_dir.mkdir(parents=True, exist_ok=resume)
+    return prompt_dir
 
-    prompt = Path(order["promptFile"])
+
+def write_run_prompt(order: dict) -> str:
+    from . import dispatch_template
+
     rendered = dispatch_template.render_dispatch_prompt(order)
     if rendered is None:
         raise ValueError(f"Unable to render prompt for {order['runId']}")
-    prompt.parent.mkdir(parents=True, exist_ok=resume)
-    try:
-        write_atomic_text(prompt, rendered)
-    except BaseException:
-        rmtree_force(prompt.parent)
-        raise
-    return prompt.parent
+    write_atomic_text(Path(order["promptFile"]), rendered)
+    return rendered
 
 
 def cancelled_chain(order: dict) -> dict:
@@ -91,27 +89,3 @@ def persist_chain_result(chain: dict, order: dict) -> bool:
     latest = runs_store.latest_attempt(run_id)
     return runs_store.settle_run(run_id, chain,
                                  attempt_id=latest["attempt_id"] if latest is not None else None)
-
-
-def sync_runtime_order(order: dict, run_dir: Path, backend: str, account: str) -> str | None:
-    """Resolve the execution order and update its rendered prompt."""
-    from . import dispatch_template, project_rules
-
-    order["backend"] = backend
-    order["account"] = account
-    cwd = Path(order.get("cwd") or ".")
-    rules = project_rules.path_for(cwd, backend)
-    if rules.is_file() and not rules.is_symlink():
-        order["projectInstructionsFile"] = rules.name
-    else:
-        order.pop("projectInstructionsFile", None)
-    goal = order.get("goal")
-    if isinstance(goal, str) and goal.strip() and order.get("promptFile"):
-        rendered = dispatch_template.render_dispatch_prompt(order)
-        if rendered:
-            prompt = run_dir / f"order-prompt-{uuid.uuid4().hex}.md"
-            write_atomic_text(prompt, rendered)
-            order["promptFile"] = str(prompt)
-            runs_store.update_order(order)
-            return rendered
-    return None

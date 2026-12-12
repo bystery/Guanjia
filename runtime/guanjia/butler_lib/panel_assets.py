@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tomllib
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -19,12 +20,13 @@ PANEL_JS_PARTS = (
 
 
 def app_version() -> str:
-    configured = os.environ.get("GUANJIA_PLUGIN_VERSION")
+    configured = os.environ.get("GUANJIA_VERSION", "").strip()
     if configured:
         return configured
-    manifest = Path(__file__).resolve().parents[3] / ".qoder-plugin" / "plugin.json"
+    pyproject = Path(__file__).resolve().parents[3] / "pyproject.toml"
     try:
-        return json.loads(manifest.read_text(encoding="utf-8"))["version"]
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        return str(data["project"]["version"])
     except FileNotFoundError:
         try:
             return version("guanjia")

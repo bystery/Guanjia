@@ -12,8 +12,9 @@ import tempfile
 import time
 from pathlib import Path
 
-from .backend_runtime import (JsonLineSession, NO_WINDOW, NativeTurnFiles, attach_facts,
-                              redact, reply_fields, same_path, verify_project)
+from .backend_runtime import (JsonLineSession, NO_WINDOW, NativeTurnFiles, StreamReplyAccumulator,
+                              attach_facts, extract_message_text, redact, reply_fields,
+                              same_path, verify_project)
 from .executor_contract import model_scoped_only
 from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED
 from .run_control import popen
@@ -92,65 +93,6 @@ def _cancel_terminal(subtype) -> bool:
     return isinstance(subtype, str) and subtype.strip().lower() in CANCEL_SUBTYPES
 
 
-def _message_text(message: dict) -> str:
-    # thinking/tool_use 块不是用户可见回复，只累计 text 块。
-    content = message.get("content")
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return ""
-    return "".join(block["text"] for block in content
-                   if isinstance(block, dict) and block.get("type") in ("text", "output_text")
-                   and isinstance(block.get("text"), str))
-
-
-class _StreamReply:
-    """按 message id 去重累计 assistant 文本，并用 generation 隔离匿名 stream delta。"""
-
-    def __init__(self):
-        self._order: list[str] = []
-        self._texts: dict[str, str] = {}
-        self._anonymous = 0
-        self._generation = 0
-        self._superseded: set[str] = set()
-        self._after_tool: dict[str, bool] = {}
-
-    def add(self, key: str | None, text: str, *, append: bool,
-            authoritative: bool = False) -> bool:
-        if not text:
-            return False
-        if authoritative:
-            self._superseded.add(f"__stream__-{self._generation}")
-            if not key or key == "__stream__":
-                self._anonymous += 1
-                key = f"authoritative-{self._anonymous}"
-        elif not key or key == "__stream__":
-            self._anonymous += 1
-            # 匿名增量独立成段：新权威正文到达后开启新 generation，互不覆盖。
-            key = f"__stream__-{self._generation}"
-        self._texts[key] = self._texts.get(key, "") + text if append else text
-        self._after_tool.pop(key, None)
-        self._after_tool[key] = authoritative
-        if key not in self._order:
-            self._order.append(key)
-        if authoritative:
-            self._generation += 1
-        return True
-
-    def tool_boundary(self) -> None:
-        self._after_tool.clear()
-        self._generation += 1
-
-    def text(self) -> str:
-        return "\n".join(self._texts[key] for key in self._order if key not in self._superseded)
-
-    def final_message(self) -> tuple[str, bool]:
-        for key in reversed(self._after_tool):
-            if key not in self._superseded:
-                return self._texts[key], self._after_tool[key]
-        return "", False
-
-
 def permission_arguments(access: str) -> tuple[str, list[str]]:
     mode = "bypassPermissions" if access == "full" else "acceptEdits"
     return mode, ["--permission-mode", mode, *(["-y"] if access == "full" else [])]
@@ -206,6 +148,7 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
     init, result, native, active = {}, None, resume, False
     cancel_at = None
     cancel_ack = False
+    cancel_interrupted = False
     cancel_ack_subtype = None
     cancel_result_subtype = None
     state = "not_sent"
@@ -214,7 +157,7 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
     last_report = 0
     seen_model = None
     local_stop = None
-    stream = _StreamReply()
+    stream = StreamReplyAccumulator()
     tool_used = False
 
     def report():
@@ -240,7 +183,7 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
 
     def _drive_messages() -> None:
         nonlocal init, result, native, active, seen_model, last_report, error
-        nonlocal cancel_at, cancel_ack, cancel_ack_subtype, cancel_result_subtype, tool_used
+        nonlocal cancel_at, cancel_ack, cancel_interrupted, cancel_ack_subtype, cancel_result_subtype, tool_used
         # None=完成驱动：只由 result 终态事件/进程退出/用户停止收尾，不设任务截止。
         while timeout_s is None or time.monotonic() - started < timeout_s:
             now = time.monotonic()
@@ -270,8 +213,10 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
             # The heartbeat alone does not establish that the turn produced a frame.
             persist_evidence("native-frame.json", write_json, {"at": time.time(), "eventType": str(kind or "")})
             if kind == "system" and event.get("subtype") == "init":
-                init, native = event, event.get("session_id")
-                active = bool(native)
+                # 内部子代理会发出各自的 system/init；只保留主会话首帧，防止子代理覆盖主 session_id/cwd。
+                if not init:
+                    init, native = event, event.get("session_id")
+                    active = bool(native)
                 # WB AI 等执行者可能只在 init 里回读 model（assistant 事件缺
                 # model 字段）；只看 assistant 会导致“已按请求模型执行”被误判
                 # 为模型未验证 → incomplete。两处都采，assistant 优先。
@@ -282,7 +227,7 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
                 message = event.get("message")
                 if isinstance(message, dict):
                     seen_model = message.get("model") or seen_model
-                    if stream.add(message.get("id"), _message_text(message),
+                    if stream.add(message.get("id"), extract_message_text(message),
                                   append=False, authoritative=True):
                         persist_reply()
             elif kind == "stream_event":
@@ -302,6 +247,9 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
                     if response.get("request_id") == INTERRUPT_REQUEST_ID:
                         cancel_ack = response.get("subtype") == "success"
                         cancel_ack_subtype = response.get("subtype")
+                        inner = response.get("response")
+                        if isinstance(inner, dict) and inner.get("interrupted") is True:
+                            cancel_interrupted = True
             elif kind == "control_request":
                 request = event.get("request") or {}
                 response = {"allowed": False, "reason": "此权限需由主会话另行授权"}
@@ -329,15 +277,21 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
         same_project = isinstance(project, str) and same_path(project, cwd)
         verified = bool(native and (not resume or resume == native)
                         and native == result.get("session_id") and same_project)
-        # 三事实分离：执行完成只认原生终态证据；模型/权限符合性单独报 config，
-        # 不用 seen_model == model 原始字符串相等否定已完成（hy4free≡hy4-free 归一比对）。
-        accepted = verified and result.get("subtype") == "success" and result.get("is_error") is not True
-        # 取消终态仅认明确取消类 subtype，或 interrupt 被受理后返回的非 success 终态
+        # 取消终态认明确取消类 subtype，或 interrupt 已被 CLI 受理/打断（即使 CLI 随后仍发回
+        # subtype="success" 的 result，也属于受控取消终态，绝不能误判为已完成）。
         result_session = result.get("session_id")
         session_ok = bool(native and same_project and result_session in (None, native))
-        stop_receipt = bool(cancel_at and cancel_ack and result.get("subtype")
-                            and result.get("subtype") != "success")
+        stop_receipt = bool(
+            cancel_at and (cancel_ack or cancel_interrupted)
+            and (result.get("subtype") is not None or cancel_interrupted)
+        )
         cancelled = bool(session_ok and (_cancel_terminal(result.get("subtype")) or stop_receipt))
+        accepted = (
+            verified
+            and not cancelled
+            and result.get("subtype") == "success"
+            and result.get("is_error") is not True
+        )
         state = "completed" if accepted else "cancelled" if cancelled else "unknown" if transport else "not_sent"
         if not accepted and not cancelled and error is None:
             if not has_result and stream_text:
@@ -357,7 +311,7 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
                         missing.extend(redact(detail) for detail in errors if isinstance(detail, str) and detail.strip())
                 error = "；".join(missing) or None
         if result_reply:
-            reply, source, complete = result_reply, "result", True
+            reply, source, complete = result_reply, "result", not cancelled
         elif accepted and final_text.strip():
             reply, source, complete = final_text, "assistant" if final_authoritative else "stream", final_authoritative
         else:
@@ -405,6 +359,27 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
                 receipt["dispatchState"] = "not_sent"
         if not accepted and not cancelled and (status := auth_failure_status(result)) is not None:
             receipt["httpStatus"] = status
+            receipt["error_code"] = "E_ACCOUNT_AUTH_REQUIRED"
+            receipt["credentialStatus"] = "authentication_required"
+            errors_info = result.get("errors_info")
+            info_items = errors_info if isinstance(errors_info, list) else [errors_info] if isinstance(errors_info, dict) else []
+            auth_detail = next(
+                (redact(str(item.get("details") or item.get("message") or ""))
+                 for item in info_items
+                 if isinstance(item, dict) and item.get("status") in (401, "401")
+                 and (item.get("details") or item.get("message"))),
+                "",
+            )
+            if auth_detail:
+                receipt["error"] = auth_detail
+            elif not receipt.get("error"):
+                receipt["error"] = "WorkBuddy 登录凭据已失效（HTTP 401）"
+            if not tool_used and result.get("requestAccepted") is not True:
+                receipt.update(
+                    dispatchState="not_sent",
+                    requestAccepted=False,
+                    **reply_fields("", "none", False, stream_chars=0),
+                )
         if not accepted and not cancelled and transport and (tail := transport.stderr_preview()):
             receipt["stderrTail"] = tail[-600:]
         if not cancelled:

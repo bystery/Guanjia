@@ -342,8 +342,12 @@ class MiaoshouBackendContractTests(unittest.TestCase):
                 "goal": "test",
             })
 
+        captured_env: dict[str, str] = {}
+
         class _FakeProc:
             def __init__(self, *args, **kwargs):
+                if len(args) >= 3 and isinstance(args[2], dict):
+                    captured_env.update(args[2])
                 self.proc = mock.MagicMock()
                 self.proc.returncode = 0
                 self.proc.poll.return_value = None
@@ -386,35 +390,39 @@ class MiaoshouBackendContractTests(unittest.TestCase):
                         runs_store.request_cancel(conn, run_id)
                 threading.Thread(target=_trigger_stop, daemon=True).start()
             receipt = miaoshou_session.run("catpaw-cli.exe", "say pong", self.cwd, run_dir, prof, 10)
-        return receipt, stub
+        return receipt, stub, captured_env
 
     def test_turn_lifecycle_cancel_and_resume_guard(self) -> None:
-        receipt, stub = self._run_with_stub("completed")
+        receipt, stub, env = self._run_with_stub("completed")
         self.assertTrue(receipt["accepted"])
         self.assertEqual(receipt["dispatchState"], "completed")
         self.assertEqual(receipt["reply"], "pong")
         self.assertEqual(receipt["usage"], {"input_tokens": 30, "output_tokens": 12, "total_tokens": 42})
         self.assertTrue(receipt["projectVerified"])
         self.assertEqual(receipt["facts"]["config"]["status"], "match")
+        catpaw_cfg = json.loads(env["CATPAW_CONFIG_CONTENT"])
+        self.assertEqual(catpaw_cfg["source"], "CatX")
+        self.assertEqual(catpaw_cfg["mode"], "CATX_APP")
         start_req = next(body for method, path, body in stub.requests if path.endswith("/start"))
         self.assertEqual(start_req["config"]["model"], 27)
+        self.assertEqual(start_req["config"]["mode"], "CATX_APP")
         self.assertEqual(start_req["permissionMode"], "unsafeBypassPermissions")
 
-        cancelled, _ = self._run_with_stub("cancel", cancel=True)
+        cancelled, _, _ = self._run_with_stub("cancel", cancel=True)
         self.assertFalse(cancelled["accepted"])
         self.assertEqual(cancelled["dispatchState"], "cancelled")
         self.assertEqual(cancelled["error_code"], "E_CANCELLED")
         self.assertTrue(cancelled["cancelForwarded"])
 
-        interrupted, _ = self._run_with_stub("interrupt", {"access": "accept-edits"})
+        interrupted, _, _ = self._run_with_stub("interrupt", {"access": "accept-edits"})
         self.assertEqual(interrupted["error_code"], "E_PERMISSION_REQUIRED")
         self.assertIn("bash", interrupted["error"])
 
-        limited, _ = self._run_with_stub("rate_limit")
+        limited, _, _ = self._run_with_stub("rate_limit")
         self.assertEqual(limited["error_code"], "E_RATE_LIMITED")
         self.assertEqual(limited["dispatchState"], "not_sent")
 
-        free_text_err, _ = self._run_with_stub("free_text_error")
+        free_text_err, _, _ = self._run_with_stub("free_text_error")
         self.assertEqual(free_text_err["error_code"], "E_MIAOSHOU_AGENT_ERROR")
         self.assertNotIn(free_text_err["error_code"], ("E_RATE_LIMITED", "E_QUOTA_EXHAUSTED", "E_ACCOUNT_AUTH_REQUIRED"))
         self.assertEqual(free_text_err["dispatchState"], "not_sent")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import re
@@ -185,6 +186,7 @@ class _TurnState:
         self.sandbox_readback: str | None = None
         self._run_dir = Path(run_dir)
         self._reply_final = False
+        self._reply_error: str | None = None
 
     def write_reply(self, text: str, *, final: bool) -> None:
         """累计流式文本落盘（native-reply.txt）：终帧正文优先；终帧之后再到的 delta 不覆盖。"""
@@ -192,10 +194,17 @@ class _TurnState:
             self._reply_final = True
         elif self._reply_final:
             return
+        reply_path = self._run_dir.joinpath(NATIVE_REPLY_NAME)
         try:
-            self._run_dir.joinpath(NATIVE_REPLY_NAME).write_text(text, encoding="utf-8")
-        except OSError:
-            pass
+            reply_path.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            detail = redact(str(exc))
+            if detail != self._reply_error:
+                logging.getLogger(__name__).warning(
+                    "Native reply unavailable at %s: %s: %s",
+                    reply_path, type(exc).__name__, detail,
+                )
+            self._reply_error = detail
 
 
 def _belongs(state: _TurnState, method: str, params: dict) -> bool:

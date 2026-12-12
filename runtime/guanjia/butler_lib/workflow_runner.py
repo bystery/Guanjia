@@ -23,7 +23,6 @@ from butler_lib.backends import backend_name
 from butler_lib.workcopy import workflow_parallelism
 from butler_lib.runner_common import (
     exception_chain,
-    prepare_run_input,
     write_runner_pid,
 )
 
@@ -46,10 +45,6 @@ def _single_flight(state_dir):
         yield
 
 
-def _norm_outputs_to_expected(outputs) -> list:
-    return [o if isinstance(o, dict) else {"path": str(o)} for o in (outputs or [])]
-
-
 def _new_ledger() -> dict:
     return {"lock": threading.Lock(), "results": {}}
 
@@ -57,7 +52,11 @@ def _new_ledger() -> dict:
 def _chain_result_payload(chain: dict, rid: str) -> dict:
     acc = chain.get("acceptance") if isinstance(chain.get("acceptance"), dict) else {}
     arts = [a.get("path") for a in (acc.get("artifacts") or []) if isinstance(a, dict) and a.get("path")]
-    return {"reply": chain.get("reply") or "", "artifacts": arts, "run_id": rid}
+    ws = chain.get("workspace") if isinstance(chain.get("workspace"), dict) else {}
+    changed = [str(p) for p in (ws.get("changedFiles") or []) if isinstance(p, str) and p]
+    diff_file = str(ws.get("taskDiffFile") or "")
+    return {"changedFiles": changed, "taskDiffFile": diff_file, "artifacts": arts, "run_id": rid,
+            "reply": str(chain.get("reply") or "")}
 
 
 def _upstream_result(dep: str, ctx: dict, ledger: dict):
@@ -81,18 +80,23 @@ def _handoff_text(task: dict, ctx: dict, ledger: dict) -> str:
     for dep in deps:
         res = _upstream_result(dep, ctx, ledger)
         if res is None:
-            blocks.append(f"== 上游任务 {dep} ==\n(结果暂不可读，未交接)")
+            blocks.append(f"【上游任务 {dep} 交付】\n(结果暂不可读，未交接)")
             continue
+        changed = res.get("changedFiles") or []
+        changed_text = "、".join(changed) if changed else "(无)"
+        diff_file = res.get("taskDiffFile") or "(无)"
         lines = [
-            f"== 上游任务 {dep}（runId={res.get('run_id') or ''}）==",
-            "[回复全文]",
-            res.get("reply") or "(无文字回复)",
-            "[产物路径]",
+            f"【上游任务 {dep} 交付】",
+            f"改动文件：{changed_text}",
+            f"Diff 路径：{diff_file}",
         ]
-        arts = res.get("artifacts") or []
-        lines.extend([f"- {p}" for p in arts] if arts else ["(无产物)"])
+        if arts := res.get("artifacts") or []:
+            lines.append("产物路径：" + "、".join(arts))
+        if not changed and not res.get("taskDiffFile") and (reply := res.get("reply")):
+            # 只读/网页上游没有 diff，回复全文就是唯一交付物
+            lines.append("回复全文：\n" + reply)
         blocks.append("\n".join(lines))
-    return "【上游任务完整交接（工作流自动传递，请在其基础上继续，勿重复已完成工作）】\n" + "\n".join(blocks)
+    return "\n\n".join(blocks)
 
 
 def _task_cwd(task: dict, plan: dict, default_cwd: str | None) -> Path:
@@ -124,12 +128,14 @@ def build_task_order(
     if backend is None and task.get("account") is not None:
         raise ValueError(f"E_QUEUE_ACCOUNT_FORBIDDEN: task[{task.get('id')}] 队列任务不支持指定 account")
     goal = task.get("goal")
+    if (not isinstance(goal, str) or not goal.strip()) and task.get("readOnly") is True:
+        goal = (plan or {}).get("original_request")
     if not isinstance(goal, str) or not goal.strip():
         raise ValueError(f"E_BAD_GOAL: task[{task.get('id')}] 任务目标必须是非空文字")
     if extra_context:
         goal = f"{goal}\n\n{extra_context}"
 
-    input_fields = ("readOnly", "allowedPaths", "artifacts", "acceptance", "expectedReply", "projectContext",
+    input_fields = ("readOnly", "allowedPaths", "acceptance", "expectedReply", "projectContext",
                     "contextWindow", "access", "account", "attachments", "reportChildren", "managedSession",
                     "expectedArtifacts")
     raw = {key: task[key] for key in input_fields if key in task}
@@ -139,15 +145,8 @@ def build_task_order(
         if raw.get(key) is None:
             raw[key] = plan.get(key)
     expected = raw.get("expectedArtifacts")
-    if expected is None:
-        expected = _norm_outputs_to_expected(task.get("outputs"))
     if isinstance(expected, list):
-        expected = [{"path": item} if isinstance(item, str) else item for item in expected]
-    raw["expectedArtifacts"] = expected
-    if isinstance(expected, list):
-        paths = [item["path"] for item in expected if isinstance(item, dict) and item.get("path")]
-        if paths:
-            raw["artifacts"] = paths
+        raw["expectedArtifacts"] = [{"path": item} if isinstance(item, str) else item for item in expected]
     raw["managedSession"] = orders.managed_session(raw, backend or pinned_backend)
     scope = raw.get("sessionScope") or ""
     if raw["managedSession"] and scope.startswith("owner:"):
@@ -215,14 +214,14 @@ def _execute_task(task: dict, ctx: dict, ledger: dict) -> dict:
                     "run_id": run_id, "error": workflow_index.CANCELLED_BEFORE_START}
         if row is None or row["task_id"] != task["id"]:
             raise RuntimeError(f"E_WORKFLOW_RUN_NOT_DURABLE: {task['id']} / {run_id}")
+    from .runner_common import prepare_run_dir
+
     order = runs_store.order_of(row)
     chain = runs_store.result_of(row)
     if chain is not None:
         return _chain_to_task_result(chain, order)
     root = Path(row["run_root"])
-    if not Path(order["promptFile"]).is_file():
-        prepare_run_input(order, resume=True)
-
+    prepare_run_dir(order, resume=True)
     chain = _run_worker_subprocess(run_id, root)
     result = _chain_to_task_result(chain, order)
     if result.get("verified"):

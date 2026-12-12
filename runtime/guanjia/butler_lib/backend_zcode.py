@@ -788,10 +788,7 @@ BACKENDS = {
                          catalog_policy=CatalogPolicy(cache_tag="plans-v8", entitlements=True, cache_first=True,
                                                       offer_evidence="active_plan", account_revision=_catalog_account_revision),
                          permission_options=(("full", "完全访问 · --mode yolo"), ("accept-edits", "仅项目编辑 · --mode build")),
-                         display_name="ZCode", aliases=(r"zcode",),
+                         display_name="ZCode",
                          browser_login=_LOGIN_CHOICES[0][2], browser_login_choices=_LOGIN_CHOICES,
-                         model_selection=lambda model: (model.casefold(), None),
-                         account_unavailable_codes=("E_ZCODE_PREVIOUS_TURN_UNVERIFIED",
-                                                    "E_ZCODE_405_COOLDOWN",
-                                                    "E_ZCODE_GUARD_IO")),
+                         model_selection=lambda model: (model.casefold(), None)),
 }

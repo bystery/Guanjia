@@ -1,8 +1,8 @@
 # Guanjia（管家）
 
-面向 Windows 与跨平台桌面开发环境的本地多执行者 MCP 调度器（[安全说明](SECURITY.md)）。
+面向 Windows 与跨平台桌面开发环境的本地多执行者通用 MCP 调度服务（[安全说明](SECURITY.md)）。
 
-将编码、排查、文档检索与长耗时分析任务异步分发给本机已登录的 CLI 或网页 AI 执行者，主对话只需接收 `runId`、实时事件监控与自动验收结果。
+将编码、排查、文档检索与长耗时分析任务异步分发给本机已登录的 CLI 或网页 AI 执行者；主对话通过标准 MCP 协议完成派工、实时事件监控、自动验收与指南读取，无需在各宿主中分别安装私有插件。
 
 ## 核心能力
 
@@ -20,20 +20,45 @@
 
 - 运行环境：Python 3.12+、Node.js 18+（网页执行者需本机调试浏览器）。
 
-在宿主 MCP 配置中加入：
+### 方式一：安装包后直接配置 `guanjia-mcp`（推荐）
+
+在仓库根目录安装：
+
+```bash
+python -m pip install .
+```
+
+随后在任意支持 stdio MCP 的宿主（Codex / ZCode / Qoder / WorkBuddy / Claude Code / Antigravity 等）中加入：
+
+```json
+{
+  "mcpServers": {
+    "guanjia": {
+      "command": "guanjia-mcp"
+    }
+  }
+}
+```
+
+### 方式二：直接从源码目录启动
 
 ```json
 {
   "mcpServers": {
     "guanjia": {
       "command": "python",
-      "args": ["-X", "utf8", "C:/plugins/guanjia/bin/launch_mcp.py"]
+      "args": ["-X", "utf8", "C:/path/to/guanjia/bin/launch_mcp.py"]
     }
   }
 }
 ```
 
-也可在仓库根目录运行 `python -m pip install .`，随后直接使用 `guanjia-mcp` 启动 MCP 服务，或运行 `guanjia-panel` 打开控制面板。
+可通过 `python -X utf8 bin/launch_mcp.py --probe` 检查运行环境、版本与 MCP 指南状态，或运行 `guanjia-panel` 单独打开配置面板。
+
+## MCP 协议能力与防递归隔离
+
+- **内置引导与按需手册**：MCP `initialize` 响应自带精简核心约定（`instructions`），并通过标准 MCP `resources`（`guanjia://guide/strategy`、`guanjia://guide/tools`，按运行态自动同步工具清单与后端状态）和 `prompts`（`guanjia_delegate`、`guanjia_review`）按需提供详细策略与工作流模板。
+- **防递归隔离**：由管家拉起的后台 worker 子进程自动携带 `GUANJIA_HOOK_ROLE=worker`；即使子执行者环境连上管家 MCP，服务端也会自动屏蔽 `instructions`、`tools`、`resources` 与 `prompts` 并拒绝调用，防止递归派工。
 
 ## 打开配置面板
 

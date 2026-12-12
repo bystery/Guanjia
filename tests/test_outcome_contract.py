@@ -10,7 +10,10 @@ Target behaviour:
 """
 from __future__ import annotations
 
+import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +28,7 @@ CATEGORY_MODEL_UNAVAILABLE = executor_contract.CATEGORY_MODEL_UNAVAILABLE
 CATEGORY_RATE_LIMITED = executor_contract.CATEGORY_RATE_LIMITED
 CATEGORY_ACCOUNT_UNAVAILABLE = executor_contract.CATEGORY_ACCOUNT_UNAVAILABLE
 CATEGORY_TASK_FAILED = executor_contract.CATEGORY_TASK_FAILED
+CATEGORY_TRANSIENT = executor_contract.CATEGORY_TRANSIENT
 
 
 class OutcomeContractTests(unittest.TestCase):
@@ -90,7 +94,7 @@ class OutcomeContractTests(unittest.TestCase):
         self.assertEqual((outcome.category, outcome.auth_invalid), (CATEGORY_ACCOUNT_UNAVAILABLE, True))
         local = backends.get_backend("zcode").classify_outcome(
             {"accepted": False, "dispatchState": "not_sent", "error_code": "E_ZCODE_GUARD_IO"})
-        self.assertEqual((local.category, local.auth_invalid), (CATEGORY_ACCOUNT_UNAVAILABLE, False))
+        self.assertEqual((local.category, local.auth_invalid), (CATEGORY_TRANSIENT, False))
 
     def test_workbuddy_session_expired_is_transient_and_401_is_structured(self) -> None:
         from butler_lib import workbuddy_session
@@ -116,6 +120,141 @@ class OutcomeContractTests(unittest.TestCase):
                 outcome = adapter.classify_outcome({"modelScopedLimit": True})
                 self.assertIsInstance(outcome, executor_contract.TurnOutcome)
                 self.assertEqual(outcome.category, CATEGORY_MODEL_UNAVAILABLE)
+
+    def test_workbuddy_interrupted_cancel_and_401_refusal_contracts(self) -> None:
+        from butler_lib import dispatch_runner, run_outcome, workbuddy_session
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "proj"
+            project.mkdir()
+            data_dir = root / "data"
+            data_dir.mkdir()
+            cfg = root / "acc.json"
+            cfg.write_text(json.dumps({"authentication": {"attributes": {"token": "tok-test"}}}), encoding="utf-8")
+
+            # 1) 中途被 interrupt 且 CLI 回 success result 时，必须结算为 cancelled
+            run_cancel = root / "run-cancel"
+            run_cancel.mkdir()
+            cancel_cli = root / "wb_cancel.py"
+            cancel_cli.write_text(
+                "\n".join([
+                    "import json, sys",
+                    f"cwd = {str(project)!r}",
+                    "sid = '01a26607-8db1-7f94-9415-6027ee16a1c0'",
+                    "sys.stdin.readline()",
+                    "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid, 'cwd': cwd, 'model': 'hy4flash', 'permissionMode': 'bypassPermissions'}), flush=True)",
+                    "print(json.dumps({'type': 'assistant', 'session_id': sid, 'message': {'id': 'm1', 'model': 'hy4flash', 'content': [{'type': 'text', 'text': 'partial audit'}]}}), flush=True)",
+                    "req = json.loads(sys.stdin.readline())",
+                    "print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': req['request_id'], 'response': {'session_id': sid, 'interrupted': True}}}), flush=True)",
+                    "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': sid, 'result': 'Interrupted by user'}), flush=True)",
+                ]),
+                encoding="utf-8",
+            )
+            profile = {"account": "a1", "accountEntry": {"account": "a1", "configSrc": str(cfg)},
+                       "model": "hy4flash", "effort": "product_default", "access": "full"}
+            cancel_checks = 0
+
+            def fake_cancel(self) -> bool:
+                nonlocal cancel_checks
+                cancel_checks += 1
+                # 第 1 次在发送前预检，第 2 次在收到 init/assistant 前；之后触发中断
+                return (run_cancel / "native-reply.txt").is_file()
+
+            with patch.dict(os.environ, {"GUANJIA_DATA_DIR": str(data_dir)}), \
+                 patch.object(workbuddy_session.NativeTurnFiles, "cancel_requested", fake_cancel):
+                res_cancel = workbuddy_session.run([sys.executable, str(cancel_cli)], dict(os.environ), "audit", project, run_cancel, profile, 15)
+            self.assertFalse(res_cancel["accepted"])
+            self.assertEqual(res_cancel["dispatchState"], "cancelled")
+            self.assertEqual(res_cancel["error_code"], "E_CANCELLED")
+            self.assertFalse(res_cancel["replyComplete"])
+            settled = run_outcome.RunOutcome.settle(res_cancel, {"acceptance": {"verified": True}, "accepted": True})
+            self.assertEqual((settled.state, settled.accepted), ("cancelled", False))
+
+            # 2) 401 鉴权拒发必须落为 not_sent + E_ACCOUNT_AUTH_REQUIRED，且无副作用可 failover
+            run_401 = root / "run-401"
+            run_401.mkdir()
+            cli_401 = root / "wb_401.py"
+            cli_401.write_text(
+                "\n".join([
+                    "import json, sys",
+                    f"cwd = {str(project)!r}",
+                    "sid = '01a26495-cca1-7f92-a215-08d21cb6836a'",
+                    "sys.stdin.readline()",
+                    "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid, 'cwd': cwd, 'model': 'hy4flash', 'permissionMode': 'bypassPermissions'}), flush=True)",
+                    "print(json.dumps({'type': 'assistant', 'session_id': sid, 'message': {'id': 'm1', 'model': 'hy4flash', 'content': [{'type': 'text', 'text': '401 Unauthorized'}]}}), flush=True)",
+                    "print(json.dumps({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'session_id': sid, 'errors_info': [{'status': 401, 'code': 401, 'category': 'auth', 'details': '401 Authentication required'}]}), flush=True)",
+                ]),
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"GUANJIA_DATA_DIR": str(data_dir)}):
+                res_401 = workbuddy_session.run([sys.executable, str(cli_401)], dict(os.environ), "audit", project, run_401, profile, 15)
+            self.assertFalse(res_401["accepted"])
+            self.assertEqual(res_401["dispatchState"], "not_sent")
+            self.assertEqual(res_401["error_code"], "E_ACCOUNT_AUTH_REQUIRED")
+            self.assertEqual(res_401["httpStatus"], 401)
+            self.assertEqual(res_401["reply"], "")
+            self.assertFalse(dispatch_runner._has_side_effect(res_401))
+            outcome_401 = backends.get_backend("workbuddy").classify_outcome(res_401, has_side_effect=False)
+            self.assertEqual((outcome_401.category, outcome_401.auth_invalid), (CATEGORY_ACCOUNT_UNAVAILABLE, True))
+
+    def test_antigravity_verification_required_reply_is_auth_refusal(self) -> None:
+        from butler_lib import antigravity_acp, dispatch_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "proj"
+            project.mkdir()
+            data_dir = root / "data"
+            data_dir.mkdir()
+            fake_acp = root / "fake_acp.py"
+            fake_acp.write_text(
+                "\n".join([
+                    "import json, sys",
+                    "sid = '6c3947c9-ba49-421a-87f8-79a05ba300cf'",
+                    "for line in sys.stdin:",
+                    "    msg = json.loads(line)",
+                    "    m = msg.get('method')",
+                    "    mid = msg.get('id')",
+                    "    if m == 'initialize':",
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'sessionCapabilities': {'resume': {}}}}}), flush=True)",
+                    "    elif m == 'session/new':",
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid, 'models': {'availableModels': [{'modelId': 'gemini-4-hydrogen-medium'}], 'currentModelId': 'gemini-4-hydrogen-medium'}, 'modes': {'currentModeId': 'default'}}}), flush=True)",
+                    "    elif m == 'session/prompt':",
+                    "        text = sys.argv[1]",
+                    "        if sys.argv[2] == 'tool':",
+                    "            print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'tool_call'}}}), flush=True)",
+                    "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': text}}}}), flush=True)",
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}), flush=True)",
+                    "    elif m == 'session/list':",
+                    f"        print(json.dumps({{'jsonrpc': '2.0', 'id': mid, 'result': {{'sessions': [{{'sessionId': sid, 'cwd': {str(project)!r}}}]}}}}), flush=True)",
+                    "    elif m == 'session/resume':",
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid, 'models': {'currentModelId': 'gemini-4-hydrogen-medium'}, 'modes': {'currentModeId': 'default'}}}), flush=True)",
+                ]),
+                encoding="utf-8",
+            )
+            profile = {"account": "a1", "model": "gemini-4-hydrogen", "effort": "product_default", "access": "full"}
+            with patch.dict(os.environ, {"GUANJIA_DATA_DIR": str(data_dir)}):
+                res_block = antigravity_acp.run(
+                    [sys.executable, str(fake_acp), "\n⚠ Verification Required\n", "none"],
+                    dict(os.environ), "do task", project, root / "run-block", profile, 15,
+                )
+                self.assertFalse(res_block["accepted"])
+                self.assertEqual(res_block["dispatchState"], "not_sent")
+                self.assertEqual(res_block["error_code"], "E_ACCOUNT_AUTH_REQUIRED")
+                self.assertEqual(res_block["credentialStatus"], "validation_required")
+                self.assertEqual(res_block["reply"], "")
+                self.assertFalse(dispatch_runner._has_side_effect(res_block))
+                outcome = backends.get_backend("antigravity").classify_outcome(res_block, has_side_effect=False)
+                self.assertEqual((outcome.category, outcome.auth_invalid), (CATEGORY_ACCOUNT_UNAVAILABLE, True))
+
+                # 有真实 tool_call 的正常报告即使出现该词也不会误杀
+                res_ok = antigravity_acp.run(
+                    [sys.executable, str(fake_acp), "Verification Required", "tool"],
+                    dict(os.environ), "do task", project, root / "run-ok", profile, 15,
+                )
+                self.assertTrue(res_ok["accepted"])
+                self.assertEqual(res_ok["dispatchState"], COMPLETED)
 
 if __name__ == "__main__":
     unittest.main()

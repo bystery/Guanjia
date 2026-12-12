@@ -262,10 +262,6 @@ def update_order(order: dict) -> None:
             for key in ("backend", "account", "promptFile", "managedAccount"):
                 if key in order:
                     stored[key] = order[key]
-            if "projectInstructionsFile" in order:
-                stored["projectInstructionsFile"] = order["projectInstructionsFile"]
-            else:
-                stored.pop("projectInstructionsFile", None)
             order = stored
         changed = conn.execute(
             """UPDATE runs SET order_json=?, backend=?, account=?, updated_at=?

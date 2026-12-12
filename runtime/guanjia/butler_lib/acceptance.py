@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import dispatch_contract as contract
-from .backend_runtime import NO_WINDOW
+from .backend_runtime import NO_WINDOW, tail_text
 from .orders import _SCRIPT_FORMS, norm_expected_artifacts, path_within_scoped, script_argv
 from .path_security import scoped_file
 from .storage import now_iso, write_json
@@ -178,7 +178,7 @@ def accept_order(
     def add(name, cond, detail="") -> None:
         detail = str(detail)
         full_checks.append({"name": name, "pass": bool(cond), "detail": detail})
-        checks.append({"name": name, "pass": bool(cond), "detail": detail[:300]})
+        checks.append({"name": name, "pass": bool(cond), "detail": tail_text(detail, 300)})
         if not cond:
             errors.append(f"{name}: {detail}")
 

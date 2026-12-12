@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start the MCP server bundled in the plugin."""
+"""Start the universal Guanjia MCP server."""
 from __future__ import annotations
 
 import json
@@ -8,12 +8,11 @@ import sys
 from pathlib import Path
 
 
-def prepare_environment(runtime: Path, data_dir: Path) -> None:
-    manifest = json.loads((runtime.parent / ".qoder-plugin" / "plugin.json").read_text(encoding="utf-8"))
+def prepare_environment(runtime: Path, data_dir: Path, version: str) -> None:
     os.environ.update(
         GUANJIA_RUNTIME_ROOT=str(runtime),
         GUANJIA_DATA_DIR=str(data_dir),
-        GUANJIA_PLUGIN_VERSION=manifest["version"],
+        GUANJIA_VERSION=version,
     )
     if not os.environ.get("GUANJIA_RUNS_ROOT", "").strip():
         os.environ["GUANJIA_RUNS_ROOT"] = str(data_dir / "runs")
@@ -25,23 +24,36 @@ def main(argv: list[str] | None = None) -> int:
     runtime = Path(__file__).resolve().parents[1] / "runtime"
     sys.path[:0] = [str(runtime.parent), str(runtime / "guanjia")]
     if worker == "--dispatch-worker":
+        os.environ.setdefault("GUANJIA_HOOK_ROLE", "worker")
         from butler_lib.dispatch_worker import main as run_dispatch
 
         return run_dispatch(argv[1:])
     if worker == "--workflow-worker":
+        os.environ.setdefault("GUANJIA_HOOK_ROLE", "worker")
         from butler_lib.workflow_runner import main as run_workflow
 
         return run_workflow(argv[1:])
-    if argv not in ([], ["--probe"], ["--panel"], ["--no-panel"]):
-        print("usage: python launch_mcp.py [--probe | --panel | --no-panel]", file=sys.stderr)
+    is_autostart = argv == ["--autostart"] or (
+        len(argv) == 2 and argv[0] == "--autostart" and argv[1] in ("on", "off", "status")
+    )
+    if not is_autostart and argv not in ([], ["--probe"], ["--panel"], ["--panel-daemon"], ["--panel-start"], ["--panel-stop"], ["--no-panel"]):
+        print(
+            "usage: python launch_mcp.py [--probe | --panel | --panel-daemon | --panel-start | --panel-stop | --autostart {on,off,status} | --no-panel]",
+            file=sys.stderr,
+        )
         return 2
 
-    from butler_lib import runtime_config
+    from butler_lib import panel_assets, runtime_config
 
     data_dir = runtime_config.data_dir()
-    prepare_environment(runtime, data_dir)
+    version = panel_assets.app_version()
+    prepare_environment(runtime, data_dir, version)
     from runtime.mcp import mcp_server
     from runtime.mcp.mcp_context import allowed_roots
+
+    if is_autostart:
+        action = argv[1] if len(argv) == 2 else "status"
+        return mcp_server.autostart_manage(action, Path(__file__).resolve())
 
     if argv == ["--probe"]:
         roots, _ = allowed_roots()
@@ -49,18 +61,26 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 {
                     "found": True,
-                    "source": "bundled",
+                    "source": "mcp_service",
                     "runtime_root": str(runtime),
                     "allowed_roots_configured": bool(roots),
                     "data_dir": str(data_dir),
                     "host": runtime_config.host_id(),
-                    "version": os.environ["GUANJIA_PLUGIN_VERSION"],
-                }
+                    "version": version,
+                    "guides": mcp_server.guides_summary(),
+                },
+                ensure_ascii=False,
             )
         )
         return 0
     if argv == ["--panel"]:
         return mcp_server.panel_main()
+    if argv == ["--panel-daemon"]:
+        return mcp_server.panel_main(open_browser=False)
+    if argv == ["--panel-start"]:
+        return mcp_server.panel_start(launcher=Path(__file__).resolve(), open_browser=True)
+    if argv == ["--panel-stop"]:
+        return mcp_server.panel_stop()
     return mcp_server.main(launcher=Path(__file__).resolve(), start_panel=argv != ["--no-panel"])
 
 

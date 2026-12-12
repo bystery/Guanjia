@@ -25,7 +25,7 @@ from butler_lib.executor_contract import (
 from .process_usage import runner_tree_cpu_times
 from .storage import read_native_reply_preview
 from . import accounts, catalog, dispatch_queue, executor_policy, run_control, runs_store, session_access
-from .backend_runtime import sanitize_obj
+from .backend_runtime import sanitize_obj, tail_text
 from .backends import REGISTRY, account_pool, run_order
 
 WATCH_INTERVAL_S = 30
@@ -250,7 +250,7 @@ def _category_of(outcome) -> str:
 
 def _outcome_reason(outcome, receipt: dict) -> str:
     reason = getattr(outcome, "reason", "") or ""
-    return str(reason or receipt.get("error") or receipt.get("error_code") or "执行失败")[:300]
+    return tail_text(reason or receipt.get("error") or receipt.get("error_code") or "执行失败", 300)
 
 
 def _has_side_effect(receipt: dict) -> bool:
@@ -304,6 +304,12 @@ def _execution_profile(adapter, options: dict, account) -> dict:
 
 _MODEL_SELECTION_MESSAGE = "未发现可派工模型，请在管家面板刷新目录并选择模型。"
 _LOCAL_MODEL_REFUSAL_CODES = frozenset({"E_MODEL_NOT_ALLOWED"})
+_BACKEND_WIDE_REFUSAL_CODES = frozenset({
+    "E_BACKEND_UNAVAILABLE",
+    "E_SESSION_SETUP_TIMEOUT",
+    "E_MIAOSHOU_AGENT_ERROR",
+    "E_EXECUTOR_POLICY_INVALID",
+})
 
 
 def _model_until(cooldowns: dict, model: str) -> float:
@@ -546,7 +552,7 @@ def orchestrate_order(
         if not available:
             earliest = min(_model_until(soft_busy, model) for model in non_hard)
             wait_s = max(1.0, min(120.0, earliest - time.time()))
-            if bound or rejected:
+            if bound:
                 return ("defer", wait_s)
             return ("transfer", CATEGORY_RATE_LIMITED)
         if runs_store.cancel_requested(run_dir.name):
@@ -579,6 +585,19 @@ def orchestrate_order(
                 reset_at=outcome.reset_at, reason=_outcome_reason(outcome, receipt), model_scoped=model_limited,
                 auth_invalid=outcome.auth_invalid,
             )
+        elif (category == CATEGORY_EXECUTOR_UNAVAILABLE
+              and receipt.get("error_code") in _BACKEND_WIDE_REFUSAL_CODES):
+            dispatch_queue.record_outcome(
+                backend, account, category=category, model=model,
+                reason=_outcome_reason(outcome, receipt), backend_wide=True,
+            )
+        if (
+            state == contract.NOT_SENT
+            and receipt.get("error_code") in ("E_NATIVE_SESSION_NOT_FOUND", "E_NATIVE_SESSION_NOT_RESUMABLE")
+            and order.get("nativeSessionId")
+            and not order.get("sessionHandoff")
+        ):
+            return ("handoff", receipt.get("error_code"))
         if outcome.has_side_effect or category == CATEGORY_TASK_FAILED or state != contract.NOT_SENT:
             receipt.setdefault("error_code", "E_TASK_FAILED")
             return _final(receipt, accepted=False)
@@ -601,13 +620,9 @@ def orchestrate_order(
             return _cancel_terminal()
         runs_store.set_queue_state(order["runId"], "running", backend=backend)
         _prepare_execution()
-        web_prompt = order.get("goal") if isinstance(order.get("goal"), str) else prompt
-        context = order.get("projectContext")
-        if context and context.strip():
-            web_prompt = f"{web_prompt.rstrip()}\n\n【项目上下文】\n{context.strip()}"
         receipt = _dispatch_once(
             backend,
-            web_prompt,
+            active_prompt,
             cwd,
             run_dir,
             order,
@@ -619,9 +634,7 @@ def orchestrate_order(
         return _final(receipt, accepted=receipt.get("accepted") is True)
 
     def _sync_order_for_backend(new_backend: str, account: str) -> str | None:
-        nonlocal active_prompt
         from . import orders
-        from .runner_common import sync_runtime_order
 
         candidate = {**order, "backend": new_backend, "account": account}
         if err := orders.validate_options(candidate, new_backend):
@@ -629,9 +642,8 @@ def orchestrate_order(
         if order.get("backend") == new_backend and order.get("account") == account:
             return None
         order.update(candidate)
-        rendered = sync_runtime_order(order, run_dir, new_backend, account)
-        if rendered:
-            active_prompt = rendered
+        if runs_store.get(order["runId"]) is not None:
+            runs_store.update_order(order)
         return None
 
     def _run_queue(*, pinned_backend: str | None, bound: str | None = None) -> dict:
@@ -648,7 +660,7 @@ def orchestrate_order(
         last_wait = None
 
         def queue_event(event: str, **fields) -> None:
-            print(json.dumps({"event": event, "runId": run_id, **fields}, ensure_ascii=False),
+            print(json.dumps({"at": time.time(), "event": event, "runId": run_id, **fields}, ensure_ascii=False),
                   file=sys.stderr, flush=True)
 
         try:
@@ -729,13 +741,32 @@ def orchestrate_order(
                     queue_event("busy_yield", backend=backend, account=account, waitUntil=state["busyUntil"])
                     continue
                 else:
+                    before_attempts = len(attempts)
                     result = _run_model(account, entry, bound=bool(bound))
                     if isinstance(result, dict):
                         return result
                     kind, value = result
+                    if (
+                        kind == "transfer"
+                        and value == CATEGORY_RATE_LIMITED
+                        and not bound
+                        and len(attempts) == before_attempts
+                        and exhausted_models.get((backend, account))
+                    ):
+                        excluded.add((backend, account))
 
                 queue_event(kind, backend=backend, account=account, outcome=value,
                             errorCode=attempts[-1].get("error_code") if attempts else None)
+                if kind == "handoff":
+                    order.pop("nativeSessionId", None)
+                    order["sessionHandoff"] = True
+                    order.setdefault("originalGoal", order.get("originalGoal") or order.get("goal"))
+                    if order.get("promptFile"):
+                        from .runner_common import write_run_prompt
+
+                        active_prompt = write_run_prompt(order)
+                    next_model_account = (backend, account)
+                    continue
                 if kind == "next_model":
                     next_model_account = (backend, account)
                     continue
