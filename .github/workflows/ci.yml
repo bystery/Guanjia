@@ -5,11 +5,17 @@ on: [push, pull_request]
 jobs:
   smoke:
     runs-on: windows-latest
+    timeout-minutes: 15
+    concurrency:
+      group: ci-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Install dev dependencies
         shell: pwsh
         run: python -m pip install -e ".[dev]"

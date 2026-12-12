@@ -6,8 +6,8 @@ from . import db
 from .runtime_config import host_id
 
 def read_allowed() -> list[str] | None:
-    allowed = db.get_kv("session_access.allowed", None)
-    if allowed is None:
+    allowed = db.get_kv("session_access.allowed", db.MISSING)
+    if allowed is db.MISSING:
         return None
     if not isinstance(allowed, list) or any(not isinstance(item, str) for item in allowed):
         raise ValueError("执行者授权清单无效")

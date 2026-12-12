@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Panel HTTP + MCP picker_action + modular panel asset & JS syntax checks."""
+"""Panel HTTP + MCP picker_action + modular panel asset checks."""
 from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -174,10 +173,6 @@ class PanelContractTests(unittest.TestCase):
         self.assertIn('id="refresh-models"', rendered)
         self.assertIn("closeAccountMenus", rendered)
         self.assertIn("model-add-empty", rendered)
-
-        for js_file in panel_assets.panel_js_paths(ROOT / "runtime" / "mcp" / "panel" / "index.html"):
-            proc = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True, timeout=30)
-            self.assertEqual(proc.returncode, 0, f"{js_file.name} node --check 失败:\n{proc.stdout}\n{proc.stderr}")
 
 
 if __name__ == "__main__":

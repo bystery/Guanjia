@@ -125,7 +125,7 @@ def _migrate_miaoshou_identity_digests(conn: sqlite3.Connection) -> None:
     for row in rows:
         meta = json.loads(row["meta_json"])
         if not isinstance(meta, dict):
-            continue
+            raise ValueError(f"Miaoshou account {row['account']!r} meta_json must be a JSON object")
         uid = meta.get("uid")
         if isinstance(uid, int) and not isinstance(uid, bool):
             uid = str(uid)
@@ -255,9 +255,35 @@ def transaction(base_dir: Path | None = None) -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+MISSING = object()
+
+
 def read_kv(conn: sqlite3.Connection, key: str, default=None):
     row = conn.execute("SELECT value_json FROM kv_settings WHERE key = ?", (key,)).fetchone()
-    return default if row is None else json.loads(row["value_json"])
+    if row is None:
+        return default
+    try:
+        return json.loads(row["value_json"])
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"kv_settings.{key} contains invalid JSON") from exc
+
+
+def read_kv_object(conn: sqlite3.Connection, key: str, default=None) -> dict:
+    value = read_kv(conn, key, MISSING)
+    if value is MISSING:
+        return {} if default is None else default
+    if not isinstance(value, dict):
+        raise ValueError(f"kv_settings.{key} must contain a JSON object")
+    return value
+
+
+def read_kv_list(conn: sqlite3.Connection, key: str, default=None) -> list:
+    value = read_kv(conn, key, MISSING)
+    if value is MISSING:
+        return [] if default is None else default
+    if not isinstance(value, list):
+        raise ValueError(f"kv_settings.{key} must contain a JSON array")
+    return value
 
 
 def write_kv(conn: sqlite3.Connection, key: str, value) -> None:
@@ -272,6 +298,16 @@ def write_kv(conn: sqlite3.Connection, key: str, value) -> None:
 def get_kv(key: str, default=None, *, base_dir: Path | None = None):
     with connect(base_dir) as conn:
         return read_kv(conn, key, default)
+
+
+def get_kv_object(key: str, default=None, *, base_dir: Path | None = None) -> dict:
+    with connect(base_dir) as conn:
+        return read_kv_object(conn, key, default)
+
+
+def get_kv_list(key: str, default=None, *, base_dir: Path | None = None) -> list:
+    with connect(base_dir) as conn:
+        return read_kv_list(conn, key, default)
 
 
 def set_kv(key: str, value, *, base_dir: Path | None = None) -> None:

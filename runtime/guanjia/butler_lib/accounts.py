@@ -181,24 +181,21 @@ def record_quota_observation(backend: str, account: str, quota: dict) -> None:
         return
     key = _quota_kv_key(backend)
     with db.transaction() as conn:
-        existing = db.read_kv(conn, key, {})
-        if not isinstance(existing, dict):
-            existing = {}
+        existing = db.read_kv_object(conn, key)
         existing[str(account)] = dict(quota)
         db.write_kv(conn, key, existing)
 
 
 def _clear_quota_observation(conn, backend: str, account: str) -> None:
     key = _quota_kv_key(backend)
-    existing = db.read_kv(conn, key, {})
-    if isinstance(existing, dict) and account in existing:
+    existing = db.read_kv_object(conn, key)
+    if account in existing:
         existing.pop(account, None)
         db.write_kv(conn, key, existing)
 
 
 def _read_quota_observations(backend: str) -> dict:
-    data = db.get_kv(_quota_kv_key(backend), {})
-    return data if isinstance(data, dict) else {}
+    return db.get_kv_object(_quota_kv_key(backend))
 
 
 def _carry_over_sessions(backend: str, old_dir: Path, new_dir: Path) -> None:
@@ -217,17 +214,11 @@ def _carry_over_sessions(backend: str, old_dir: Path, new_dir: Path) -> None:
         src = old_dir / rel
         dst = new_dir / rel
         if src.is_dir() and not dst.exists():
-            try:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(src, dst)
-            except OSError:
-                pass
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst)
         elif src.is_file() and not dst.exists():
-            try:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-            except OSError:
-                pass
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
 
 
 def upsert_login_account(

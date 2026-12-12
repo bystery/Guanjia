@@ -262,8 +262,11 @@ def _evaluate(backend: str, ref: str, path: Path, backend_root: Path,
 
 
 def _read_retry(data_dir: Path) -> list[dict]:
-    document = db.get_kv(RETRY_KEY, {"entries": []}, base_dir=data_dir)
-    return [entry for entry in document["entries"] if isinstance(entry, dict)]
+    document = db.get_kv_object(RETRY_KEY, base_dir=data_dir)
+    entries = document.get("entries", [])
+    if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+        raise ValueError(f"{RETRY_KEY} entries must be a JSON array of objects")
+    return entries
 
 
 def _retry_target(entry: dict, root: Path) -> tuple[str, str, Path] | None:

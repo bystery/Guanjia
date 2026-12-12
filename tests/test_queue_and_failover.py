@@ -460,10 +460,20 @@ class QueueAndRotationTests(unittest.TestCase):
         run_dir = self.tmp / "run-switch"
         run_dir.mkdir()
         order = {"runId": "run-switch", "backend": backend, "cwd": str(self.tmp)}
+        pending = iter(receipts)
+        limited_state = {}
+        record_outcome = dispatch_queue.record_outcome
+
+        def record(*args, **kwargs):
+            state = record_outcome(*args, **kwargs)
+            if kwargs.get("category") == "rate_limited":
+                limited_state.update(state)
+            return state
 
         with self._isolated_pool(entries), \
                 mock.patch.object(dispatch_runner, "_pool_entry", side_effect=lambda _b, a: {"account": a, "enabled": True}), \
                 mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=list(receipts)), \
+                mock.patch.object(dispatch_queue, "record_outcome", side_effect=record), \
                 mock.patch.object(executor_policy, "read", return_value={"allowedModels": ["test-model"]}):
             result = dispatch_runner.orchestrate_order(order, run_dir, "do task")
 
@@ -471,8 +481,7 @@ class QueueAndRotationTests(unittest.TestCase):
         self.assertEqual(result["attempts"][0]["account"], account_a)
         self.assertEqual(result["attempts"][0]["error_code"], contract.RATE_LIMITED)
         self.assertEqual(result["attempts"][-1]["account"], account_b)
-        self.assertEqual(dispatch_queue.account_skip_state(backend, account_a)["status"],
-                         dispatch_queue.STATUS_BUSY_PAUSE)
+        self.assertEqual(limited_state["status"], dispatch_queue.STATUS_BUSY_PAUSE)
         self.assertEqual(dispatch_queue.account_skip_state(backend, account_b)["status"],
                          dispatch_queue.STATUS_ACTIVE)
 
@@ -891,6 +900,9 @@ class QueueAndRotationTests(unittest.TestCase):
         self.assertTrue(result["accepted"], result)
         self.assertEqual(seen, [("codex", "acct-a", "M1"), ("codex", "acct-b", "M1")])
 
+    def test_miaoshou_agent_error_is_not_backend_wide(self):
+        self.assertNotIn("E_MIAOSHOU_AGENT_ERROR", dispatch_runner._BACKEND_WIDE_REFUSAL_CODES)
+
     def test_executor_unavailable_cools_down_backend_across_dispatches(self):
         """执行者级不可用应写入跨请求冷却，后续新派工不再先抽中坏后端，成功后自动清冷却。"""
         from butler_lib import catalog
@@ -911,7 +923,7 @@ class QueueAndRotationTests(unittest.TestCase):
                 return {
                     "accepted": False,
                     "dispatchState": contract.NOT_SENT,
-                    "error_code": "E_MIAOSHOU_AGENT_ERROR",
+                    "error_code": "E_BACKEND_UNAVAILABLE",
                     "error": "Source invalid",
                 }
             return {"accepted": True, "dispatchState": contract.COMPLETED, "reply": f"ok on {backend}"}

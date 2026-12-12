@@ -101,10 +101,11 @@ def _cli_version_key(path: str, _modified: int, _size: int, arg: str) -> tuple:
             returncode = proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               capture_output=True, timeout=5, check=False)
             else:
                 proc.kill()
-            proc.wait()
+            proc.wait(timeout=5)
             return ()
         if returncode != 0:
             return ()

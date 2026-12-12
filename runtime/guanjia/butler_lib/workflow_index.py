@@ -64,11 +64,11 @@ def migrate_locations(conn) -> None:
         "SELECT key, value_json FROM kv_settings WHERE key GLOB ?", (_PREFIX + "*",)
     ).fetchall():
         cwd = row["key"][len(_PREFIX):]
-        entries = json.loads(row["value_json"])
+        entries = _validated_entries(json.loads(row["value_json"]), row["key"])
         seen = set()
         for entry in entries:
-            if not isinstance(entry, dict) or not entry.get("stateDir"):
-                continue
+            if not entry.get("stateDir"):
+                raise ValueError(f"{row['key']} contains an entry without stateDir")
             directory = Path(entry["stateDir"])
             if directory in seen:
                 continue
@@ -81,18 +81,27 @@ def migrate_locations(conn) -> None:
             db.write_kv(conn, row["key"], entries[:MAX_ENTRIES])
 
 
+def _validated_entries(value, key: str) -> list[dict]:
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        raise ValueError(f"{key} must contain a JSON array of objects")
+    return value
+
+
 def read(cwd: Path) -> list | None:
     with db.connect() as conn:
-        items = db.read_kv(conn, _key(cwd))
-    return None if items is None else [item for item in items if isinstance(item, dict)]
+        items = db.read_kv_list(conn, _key(cwd), db.MISSING)
+    if items is db.MISSING:
+        return None
+    return _validated_entries(items, _key(cwd))
 
 
 def add(cwd: Path, entry: dict, tasks: dict) -> None:
     project = _project(cwd)
     key = _PREFIX + project
     with db.transaction() as conn:
-        items = db.read_kv(conn, key) or []
-        remaining = [item for item in items if isinstance(item, dict) and item.get("workflowId") != entry["workflowId"]]
+        items = db.read_kv_list(conn, key, db.MISSING)
+        items = [] if items is db.MISSING else _validated_entries(items, key)
+        remaining = [item for item in items if item.get("workflowId") != entry["workflowId"]]
         db.write_kv(conn, key, [entry, *remaining][:MAX_ENTRIES])
         _register(conn, project, Path(entry["stateDir"]), tasks)
 
@@ -164,10 +173,11 @@ def prune(cwd: Path, filter_items, *, dry_run: bool) -> tuple[list, list] | None
     key = _PREFIX + project
     clause = runs_store.path_clause("cwd")
     with db.connect(write=not dry_run) as conn:
-        recent = db.read_kv(conn, key)
-        if recent is None:
+        recent = db.read_kv_list(conn, key, db.MISSING)
+        if recent is db.MISSING:
             return None
-        recent_paths = {canonical_cwd(item.get("stateDir")) for item in recent if isinstance(item, dict)}
+        recent = _validated_entries(recent, key)
+        recent_paths = {canonical_cwd(item.get("stateDir")) for item in recent}
         db_rows = conn.execute(
             f"SELECT DISTINCT state_dir FROM workflow_task_locations WHERE {clause}", (project,)
         ).fetchall()
@@ -181,8 +191,7 @@ def prune(cwd: Path, filter_items, *, dry_run: bool) -> tuple[list, list] | None
             dropped_raw = {entry.get("stateDir") for entry, _ in dropped if entry.get("stateDir")}
             dropped_canon = {canonical_cwd(path) for path in dropped_raw}
             db.write_kv(conn, key, [item for item in recent
-                                    if not isinstance(item, dict)
-                                    or canonical_cwd(item.get("stateDir")) not in dropped_canon])
+                                    if canonical_cwd(item.get("stateDir")) not in dropped_canon])
             to_delete = [
                 row["state_dir"] for row in db_rows
                 if row["state_dir"] in dropped_raw or canonical_cwd(row["state_dir"]) in dropped_canon

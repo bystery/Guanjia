@@ -169,9 +169,13 @@ class _Context:
         self.drop_ledger(candidate.path)
 
     def load_ledger(self) -> None:
-        raw = db.get_kv(RETRY_KEY, {"entries": []}, base_dir=self.data_dir)
-        self.ledger = [entry for entry in raw["entries"]
-                       if isinstance(entry, dict) and isinstance(entry.get("path"), str)]
+        raw = db.get_kv_object(RETRY_KEY, base_dir=self.data_dir)
+        entries = raw.get("entries", [])
+        if not isinstance(entries, list) or any(
+                not isinstance(entry, dict) or not isinstance(entry.get("path"), str)
+                for entry in entries):
+            raise ValueError(f"{RETRY_KEY} entries must be a JSON array of path objects")
+        self.ledger = entries
 
     def save_ledger(self) -> None:
         payload = {"schema": RETRY_SCHEMA, "updatedAt": now_iso(), "entries": self.ledger}
@@ -191,15 +195,31 @@ class _Context:
         self.ledger = [entry for entry in self.ledger if entry.get("path") != str(path)]
 
     def _retry_allowed(self, entry: dict, path: Path) -> bool:
-        """台账条目只允许落在本模块的清理面内，防止被篡改的台账扩大删除范围。"""
+        """台账条目必须仍落在对应后端声明的清理面内。"""
         backend = str(entry.get("backend") or "")
-        if backend != "antigravity":
-            return False  # 当前只有 Antigravity 会话条目会进入删除台账
+        adapter = REGISTRY.get(backend)
+        spec = adapter.profile_spec if adapter else None
+        if spec is None:
+            return False
+        kind = str(entry.get("kind") or "")
         try:
-            parts = path.resolve(strict=False).parts
+            target = path.resolve(strict=False)
+            profile = Path(str(entry.get("profile") or "")).resolve(strict=False)
         except (OSError, RuntimeError):
             return False
-        return ".gemini" in parts and "antigravity-cli" in parts
+        if kind == "plugin-cache":
+            managed = (self.runs_root / "managed-sessions").resolve()
+            return (profile.is_relative_to(managed)
+                    and target.is_relative_to(profile)
+                    and target.parent.name == "plugins"
+                    and target.name in ("cache", "marketplaces"))
+        profile_root = (self.data_dir / "native-accounts" / backend).resolve()
+        if profile.parent != profile_root or not target.is_relative_to(profile):
+            return False
+        for folder, folder_kind in spec.cleanup_folders:
+            if kind == folder_kind and target.is_relative_to((profile / folder).resolve()):
+                return True
+        return spec.session_layout == "antigravity" and target.is_relative_to((profile / AGY_CLI).resolve())
 
     def retry_ledger(self) -> None:
         self.report["retried"] = 0

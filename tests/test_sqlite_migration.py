@@ -2,6 +2,7 @@
 """Tests for unified SQLite storage (guanjia.db) initialization and schema guarantees."""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import sys
@@ -118,6 +119,82 @@ class SqliteStorageTests(unittest.TestCase):
         pool = accounts.load_pool("miaoshou")
         expected = hashlib.sha256(b"miaoshou-uid:1001").hexdigest()
         self.assertEqual(pool[0]["identityDigest"], expected)
+
+    def test_v6_migration_rejects_corrupt_meta_without_advancing_schema(self) -> None:
+        for payload in ("[]", "null", "{"):
+            with self.subTest(payload=payload):
+                db.db_path().unlink(missing_ok=True)
+                with db.connect():
+                    pass
+                raw = sqlite3.connect(str(db.db_path()))
+                try:
+                    raw.execute(
+                        "INSERT INTO account_pools (backend, account, enabled, position, meta_json) VALUES (?, ?, 1, 0, ?)",
+                        ("miaoshou", "acct-ms", payload),
+                    )
+                    raw.execute("UPDATE schema_meta SET value = '6' WHERE key = 'schema_version'")
+                    raw.execute("PRAGMA user_version = 6")
+                    raw.commit()
+                finally:
+                    raw.close()
+
+                with self.assertRaises(ValueError):
+                    with db.connect():
+                        pass
+
+                raw = sqlite3.connect(str(db.db_path()))
+                try:
+                    self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 6)
+                    self.assertEqual(
+                        raw.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0],
+                        "6",
+                    )
+                    self.assertEqual(
+                        raw.execute("SELECT meta_json FROM account_pools WHERE account = 'acct-ms'").fetchone()[0],
+                        payload,
+                    )
+                finally:
+                    raw.close()
+
+    def test_kv_decoding_rejects_null_and_wrong_shapes(self) -> None:
+        with db.transaction() as conn:
+            self.assertEqual(db.read_kv_object(conn, "missing.object"), {})
+            self.assertEqual(db.read_kv_list(conn, "missing.list"), [])
+
+            db.write_kv(conn, "null.object", None)
+            with self.assertRaisesRegex(ValueError, "null.object"):
+                db.read_kv_object(conn, "null.object")
+
+            db.write_kv(conn, "wrong.object", [])
+            with self.assertRaisesRegex(ValueError, "wrong.object"):
+                db.read_kv_object(conn, "wrong.object")
+
+            db.write_kv(conn, "wrong.list", {})
+            with self.assertRaisesRegex(ValueError, "wrong.list"):
+                db.read_kv_list(conn, "wrong.list")
+
+            conn.execute("INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('bad.json', '{', 1)")
+        with self.assertRaisesRegex(ValueError, "bad.json"):
+            db.get_kv_object("bad.json")
+
+    def test_queue_decoders_reject_invalid_values(self) -> None:
+        with self.assertRaises(ValueError):
+            queue_store.as_float("tomorrow")
+        with self.assertRaises(ValueError):
+            queue_store.decode_exclusions(json.dumps({"accounts": "codex:a"}))
+        with self.assertRaises(ValueError):
+            queue_store.decode_exclusions(json.dumps({"accounts": [["codex"]], "backends": []}))
+        with self.assertRaises(ValueError):
+            queue_store.decode_exclusions(json.dumps({"accounts": [], "backends": "qoder"}))
+
+    def test_session_carry_over_propagates_copy_failure(self) -> None:
+        old_dir = self.base / "old-profile"
+        new_dir = self.base / "new-profile"
+        (old_dir / "sessions").mkdir(parents=True)
+        (old_dir / "sessions" / "history.json").write_text("{}", encoding="utf-8")
+        new_dir.write_text("not a directory", encoding="utf-8")
+        with self.assertRaises(OSError):
+            accounts._carry_over_sessions("codex", old_dir, new_dir)
 
     def test_rejects_unexpected_schema_version(self) -> None:
         for version in (8, 99):

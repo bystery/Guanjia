@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 from . import db
 
@@ -24,7 +25,11 @@ def require_str(value, name: str) -> str:
 
 
 def as_float(value) -> float:
-    return float(value) if type(value) in (int, float) else 0.0
+    if value is None:
+        return 0.0
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"队列时间值必须是有限数字: {value!r}")
+    return float(value)
 
 
 def fresh_account_row() -> dict:
@@ -106,7 +111,9 @@ def scaffold_row(config: dict, backend) -> dict:
 
 
 def read_config(conn) -> dict:
-    return db.read_kv(conn, "queue.config", {"maxConcurrency": DEFAULT_MAX_CONCURRENCY, "scaffolds": {}})
+    return db.read_kv_object(
+        conn, "queue.config", {"maxConcurrency": DEFAULT_MAX_CONCURRENCY, "scaffolds": {}}
+    )
 
 
 def save_config(conn, config: dict) -> None:
@@ -227,16 +234,19 @@ def decode_exclusions(raw) -> tuple[set[tuple[str, str]], frozenset[str]]:
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError(f"pending_queue.excluded_json 须为 JSON object: {data!r}")
-    accounts = {
-        (item[0], item[1])
-        for item in (data.get("accounts") or ())
-        if isinstance(item, list) and len(item) == 2
-        and isinstance(item[0], str) and isinstance(item[1], str)
-    }
-    backends = frozenset(
-        item for item in (data.get("backends") or ()) if isinstance(item, str)
-    )
-    return accounts, backends
+    raw_accounts = data.get("accounts", [])
+    raw_backends = data.get("backends", [])
+    if not isinstance(raw_accounts, list) or not isinstance(raw_backends, list):
+        raise ValueError("pending_queue.excluded_json accounts/backends 须为数组")
+    accounts = set()
+    for item in raw_accounts:
+        if (not isinstance(item, list) or len(item) != 2
+                or not isinstance(item[0], str) or not isinstance(item[1], str)):
+            raise ValueError(f"pending_queue.excluded_json 含非法账号项: {item!r}")
+        accounts.add((item[0], item[1]))
+    if any(not isinstance(item, str) for item in raw_backends):
+        raise ValueError(f"pending_queue.excluded_json 含非法后端项: {raw_backends!r}")
+    return accounts, frozenset(raw_backends)
 
 
 def pending_before(conn, entry, now):

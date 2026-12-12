@@ -218,14 +218,14 @@ def _effective_busy_until(astate: dict, ordered: tuple, now: float) -> float:
 
 
 def _executor_cooldowns(conn, now: float) -> dict[str, dict]:
-    raw = db.read_kv(conn, _EXECUTOR_COOLDOWN_KV, {})
-    if not isinstance(raw, dict):
-        return {}
-    return {
-        backend: dict(info)
-        for backend, info in raw.items()
-        if isinstance(backend, str) and isinstance(info, dict) and store.as_float(info.get("until")) > now
-    }
+    raw = db.read_kv_object(conn, _EXECUTOR_COOLDOWN_KV)
+    cooldowns = {}
+    for backend, info in raw.items():
+        if not isinstance(backend, str) or not isinstance(info, dict):
+            raise ValueError(f"{_EXECUTOR_COOLDOWN_KV} contains an invalid backend entry")
+        if store.as_float(info.get("until")) > now:
+            cooldowns[backend] = dict(info)
+    return cooldowns
 
 
 def _save_executor_cooldowns(conn, cooldowns: dict[str, dict]) -> None:

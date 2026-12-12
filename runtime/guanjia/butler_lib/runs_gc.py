@@ -673,7 +673,7 @@ def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
         return None
     now = time.time() if now is None else now
     with db.transaction() as conn:
-        state = db.read_kv(conn, GC_STATE_KEY, {})
+        state = db.read_kv_object(conn, GC_STATE_KEY)
         last = state.get("lastTriggerAt")
         if isinstance(last, (int, float)) and now - last < GC_MIN_INTERVAL_SECONDS:
             return None
@@ -705,7 +705,7 @@ def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
         "lastResult": summary,
     }
     with db.transaction() as conn:
-        if db.read_kv(conn, GC_STATE_KEY, {}).get("lastTriggerAt") == now:
+        if db.read_kv_object(conn, GC_STATE_KEY).get("lastTriggerAt") == now:
             db.write_kv(conn, GC_STATE_KEY, finished)
     print("guanjia: runs gc (%s): %s" % ("dry-run" if dry_run else "delete",
                                          json.dumps(summary, ensure_ascii=False)),
