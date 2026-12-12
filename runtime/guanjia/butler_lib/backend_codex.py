@@ -22,7 +22,7 @@ CODEX_EXE = InstallPath(
     candidate_globs=((_LOCAL / "OpenAI" / "Codex" / "bin", "*/codex.exe"),
                      (Path.home() / ".codex" / ".sandbox-bin", "codex.exe")),
     msix_product=("OpenAI.Codex", "app/resources/codex.exe"),
-    prefer_newest=True,
+    version_arg="--version",
     commands=("codex",))
 _PERMISSION = "workspace-write"
 _EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")

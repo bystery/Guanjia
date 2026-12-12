@@ -15,6 +15,10 @@ from functools import partial
 from pathlib import Path
 from threading import Event, Thread
 
+_GUANJIA_DIR = Path(__file__).resolve().parents[1] / "guanjia"
+if _GUANJIA_DIR.is_dir() and str(_GUANJIA_DIR) not in sys.path:
+    sys.path.insert(0, str(_GUANJIA_DIR))
+
 from butler_lib import db, dispatch_queue, recovery, runs_gc, runtime_config, setup_probe
 from butler_lib.backend_runtime import redact
 from butler_lib.backends import REGISTRY
@@ -630,7 +634,10 @@ def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
 def cli_main() -> int:
     parser = argparse.ArgumentParser(description="Start the Guanjia MCP server over stdio.")
     parser.add_argument("--no-panel", action="store_true", help="skip starting the loopback panel")
+    parser.add_argument("--panel-daemon", action="store_true", help="run the loopback panel without opening a browser")
     args = parser.parse_args()
+    if args.panel_daemon:
+        return panel_main(open_browser=False)
     return main(start_panel=not args.no_panel)
 
 

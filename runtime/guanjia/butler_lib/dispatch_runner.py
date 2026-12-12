@@ -647,7 +647,7 @@ def orchestrate_order(
         return None
 
     def _run_queue(*, pinned_backend: str | None, bound: str | None = None) -> dict:
-        nonlocal adapter, backend
+        nonlocal adapter, backend, active_prompt
         run_id = order["runId"]
         excluded = set()
         excluded_backends = set()

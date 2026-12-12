@@ -84,7 +84,7 @@ def _handoff_text(task: dict, ctx: dict, ledger: dict) -> str:
             continue
         changed = res.get("changedFiles") or []
         changed_text = "、".join(changed) if changed else "(无)"
-        diff_file = res.get("taskDiffFile") or "(无)"
+        diff_file = (res.get("taskDiffFile") or "(无)") if changed else "(无)"
         lines = [
             f"【上游任务 {dep} 交付】",
             f"改动文件：{changed_text}",
@@ -92,8 +92,8 @@ def _handoff_text(task: dict, ctx: dict, ledger: dict) -> str:
         ]
         if arts := res.get("artifacts") or []:
             lines.append("产物路径：" + "、".join(arts))
-        if not changed and not res.get("taskDiffFile") and (reply := res.get("reply")):
-            # 只读/网页上游没有 diff，回复全文就是唯一交付物
+        if not changed and (reply := res.get("reply")):
+            # 无文件改动（只读/网页/纯调研上游）时，回复全文就是唯一交付物
             lines.append("回复全文：\n" + reply)
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)

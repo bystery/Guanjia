@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
-from . import db, queue_store
+from . import db, fs_safety, queue_store
 from .runtime_config import data_dir
 
 _TRUE_FLAGS = frozenset({"true", "1", "yes", "on"})
@@ -318,7 +319,10 @@ def _remove_native_profile_dir(backend: str, native_profile: str) -> None:
     if resolved.parent != root or resolved == root:
         return
     if target.is_dir():
-        shutil.rmtree(target)
+        try:
+            fs_safety.rmtree_force(target)
+        except OSError as exc:
+            print(f"[guanjia] deferred native profile cleanup ({target}): {exc}", file=sys.stderr)
 
 
 def remove_account(backend: str, defaults: list, account: str) -> None:

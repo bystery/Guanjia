@@ -482,7 +482,7 @@ class QueueAndRotationTests(unittest.TestCase):
         run_dir = self.tmp / "run-handoff"
         run_dir.mkdir()
         order = {
-            "runId": "run-handoff", "backend": backend, "cwd": str(self.tmp),
+            "runId": "run-handoff", "backend": backend, "account": account, "cwd": str(self.tmp),
             "promptFile": str(run_dir / "order-prompt.md"),
             "goal": "继续验证", "originalGoal": "原始需求目标",
             "continueFrom": "r1", "nativeSessionId": "s1",
@@ -916,6 +916,11 @@ class QueueAndRotationTests(unittest.TestCase):
                 }
             return {"accepted": True, "dispatchState": contract.COMPLETED, "reply": f"ok on {backend}"}
 
+        def advance(_run_dir, delay):
+            # 冻结时钟下同账号 LAUNCH_GAP_S 启动间隔永远等不到期，需由等待推进模拟时钟
+            clock.time.return_value += delay
+            return True
+
         with (
             self._isolated_pool(entries),
             mock.patch.object(dispatch_queue, "time", clock),
@@ -925,6 +930,7 @@ class QueueAndRotationTests(unittest.TestCase):
             mock.patch.object(catalog, "dispatch_models", return_value=["M1"]),
             mock.patch.object(executor_policy, "read", return_value=policy),
             mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=dispatch_impl),
+            mock.patch.object(dispatch_runner, "_poll_wait", side_effect=advance),
         ):
             r1_dir = self.tmp / "run-exec-1"
             r1_dir.mkdir()

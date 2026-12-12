@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -80,6 +82,56 @@ def _file_version_key(path: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split(".") if part.isdigit())
 
 
+@lru_cache(maxsize=32)
+def _cli_version_key(path: str, _modified: int, _size: int, arg: str) -> tuple:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    # 输出落临时文件而非管道：CLI 的孙进程继承管道会让 communicate() 在超时杀进程后仍永久阻塞。
+    with tempfile.TemporaryFile() as out:
+        try:
+            proc = subprocess.Popen(
+                [path, arg],
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                creationflags=flags,
+            )
+        except OSError:
+            return ()
+        try:
+            returncode = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
+            else:
+                proc.kill()
+            proc.wait()
+            return ()
+        if returncode != 0:
+            return ()
+        out.seek(0)
+        text = out.read().decode("utf-8", errors="replace").strip()
+    match = re.search(r"(\d+(?:\.\d+)+)(?:-([A-Za-z0-9.]+))?", text)
+    if not match:
+        return ()
+    core = tuple(int(part) for part in match.group(1).split("."))
+    pre = match.group(2)
+    if not pre:
+        return (core, (1,))
+    pre_parts = tuple(
+        (0, int(tok)) if tok.isdigit() else (1, tok.casefold())
+        for tok in pre.split(".")
+    )
+    return (core, (0, pre_parts))
+
+
+def _executable_version_key(path: str, arg: str) -> tuple:
+    try:
+        info = Path(path).stat()
+        return _cli_version_key(path, info.st_mtime_ns, info.st_size, arg)
+    except OSError:
+        return ()
+
+
 def _versioned_product_path(root: Path, relative: str) -> str | None:
     if path := _existing(str(root / relative)):
         return path
@@ -129,6 +181,7 @@ class InstallPath:
     windows_product: tuple[str, str] | None = None
     msix_product: tuple[str, str] | None = None
     prefer_newest: bool = False
+    version_arg: str | None = None
 
     def explicit(self) -> str | None:
         for key in (self.key, *self.aliases):
@@ -180,7 +233,7 @@ class InstallPath:
             verified = _existing(explicit)
             return self._report(verified or explicit, "explicit", verified is not None)
         saved_path = _existing(saved.get(self.key))
-        if self.prefer_newest:
+        if self.version_arg or self.prefer_newest:
             auto = self._auto_candidates()
             if saved_path and os.path.normcase(saved_path) not in {os.path.normcase(p) for p in auto}:
                 return self._report(saved_path, "saved", True)
@@ -188,9 +241,14 @@ class InstallPath:
                 p for p in auto if not saved_path or os.path.normcase(p) != os.path.normcase(saved_path)
             ]
             if pool:
+                version_key = (
+                    (lambda p: _executable_version_key(p, self.version_arg))
+                    if self.version_arg
+                    else _file_version_key
+                )
                 best = pool[0] if len(pool) == 1 else max(
                     enumerate(pool),
-                    key=lambda item: (_file_version_key(item[1]), -item[0]),
+                    key=lambda item: (version_key(item[1]), -item[0]),
                 )[1]
                 default_norm = os.path.normcase(_existing(self.default) or "")
                 if saved_path and os.path.normcase(best) == os.path.normcase(saved_path):

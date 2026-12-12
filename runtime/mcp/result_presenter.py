@@ -2,6 +2,7 @@
 """Result status classification, web reconciliation, and slim response projection."""
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 
@@ -105,7 +106,8 @@ def _failure_view(code, native_error) -> tuple[str, str]:
     if not last or last.startswith(("Traceback ", 'File "')):
         reason = "执行未通过验收"
     else:
-        reason = tail_text(last, 120)
+        cleaned = re.sub(r";\s*full stderr log:.*$", "", last).strip() or last
+        reason = tail_text(cleaned, 120)
     return (reason, "重试一次；若仍失败，切换其他已授权执行者重派")
 
 
