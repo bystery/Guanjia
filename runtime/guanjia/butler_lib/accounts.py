@@ -365,7 +365,7 @@ def status_summary(backend: str, pool: list, *, queue_snapshot: dict | None = No
         obs = observations.get(name) if isinstance(observations.get(name), dict) else None
         obs_status = obs.get("status") if obs else None
         login_status = (
-            "authentication_required" if obs_status == "authentication_required"
+            "authentication_required" if obs_status in ("authentication_required", "validation_required", "banned")
             else "observed" if obs_status in ("observed", "authenticated")
             else "browser_confirmed" if entry.get("loginConfirmed")
             else "previously_used" if last_launch
@@ -384,6 +384,8 @@ def status_summary(backend: str, pool: list, *, queue_snapshot: dict | None = No
             row["identityName"] = identity_name
         if entry.get("nativeProvider"):
             row["nativeProvider"] = entry["nativeProvider"]
+        if entry.get("nativeAuthFamily"):
+            row["nativeAuthFamily"] = entry["nativeAuthFamily"]
         if obs is not None:
             row["quota"] = obs
         note = entry.get("note")

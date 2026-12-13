@@ -233,7 +233,8 @@ def _execute_task(task: dict, ctx: dict, ledger: dict) -> dict:
 
 def _worker_env(root: Path) -> dict[str, str]:
     env = os.environ.copy()
-    env.setdefault("GUANJIA_HOOK_ROLE", "worker")
+    env["GUANJIA_HOOK_ROLE"] = "worker"
+    env["PYTHONUTF8"] = "1"
     env["GUANJIA_RUNS_ROOT"] = str(root)
     env["GUANJIA_DATA_DIR"] = str(data_dir())
     pkg = str(_PACKAGE_ROOT)
@@ -382,7 +383,7 @@ def main(argv: list) -> int:
             sys.stderr.write("usage: python -m butler_lib.workflow_runner --resume <state_dir> <summary输出路径>\n")
             return 2
         summary = run_resume(Path(argv[1]), Path(argv[2]))
-        return 0 if not summary.get("error") else 1
+        return 0 if summary.get("status") == "completed" and not summary.get("error") else 1
     if len(argv) != 3:
         sys.stderr.write("usage: python -m butler_lib.workflow_runner <plan.json> <state_dir> <summary输出路径>\n")
         return 2
@@ -404,7 +405,7 @@ def main(argv: list) -> int:
         )
         return 1
     summary = run_workflow(plan, state_dir, out_path)
-    return 0 if not summary.get("error") else 1
+    return 0 if summary.get("status") == "completed" and not summary.get("error") else 1
 
 
 if __name__ == "__main__":

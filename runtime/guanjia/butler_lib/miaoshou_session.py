@@ -38,6 +38,7 @@ from .run_control import popen
 from .storage import write_atomic_text, write_json
 
 _STARTUP_TIMEOUT_S = 20.0
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _CANCEL_RESULT_TIMEOUT_S = 20.0
 _SHUTDOWN_GRACE_S = 4.0
 _CANCEL_REASONS = frozenset(("aborted", "stopped", "cancelled", "canceled"))
@@ -186,7 +187,7 @@ class _CatpawServerProcess:
         headers = {"Content-Type": "application/json"} if data is not None else {}
         req = urllib.request.Request(f"http://127.0.0.1:{self._port}{path}", data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _LOOPBACK_OPENER.open(req, timeout=timeout) as resp:
                 raw = resp.read(2_000_000).decode("utf-8", "replace")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:

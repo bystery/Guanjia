@@ -3,6 +3,7 @@ import { authorizeProfile } from '../bridges/qoder_native_auth.mjs';
 import { QoderSDKCore } from '../bridges/qoder_sdk_core.mjs';
 import { observeQoder, qoderReceipt } from '../bridges/qoder_observer.mjs';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { createInterface } from 'node:readline';
 import { dirname, join } from 'path';
 
 const PERMISSION_MODES = ['bypass_permissions', 'accept_edits'];
@@ -83,6 +84,14 @@ async function runQoderTurn(order) {
 
   let adapter = null;
   let exitCode = 1;
+  let cancelRequested = false;
+  const control = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  control.on('line', line => {
+    if (line === 'cancel') {
+      cancelRequested = true;
+      if (adapter) void adapter.stopTurn().catch(() => {});
+    }
+  });
   try {
     authorizeProfile(order);
     const rawLogPath = order.rawLogPath || join(runDir, 'native-io.log');
@@ -100,35 +109,51 @@ async function runQoderTurn(order) {
       rawLogPath,
       turnTimeoutMs: order.turnTimeoutMs ?? null,
     });
-    out.start = await adapter.start();
-    out.sessionId = adapter._sessionId || null;
-    out.dispatchState = 'unknown';
-    const turn = await adapter.sendTurn(order.prompt);
-    out.native_session_id = adapter._sessionId || out.sessionId || null;
-    if (standaloneCli) {
-      out.nativeSessionId = out.native_session_id;
-      out.sessionIdObserved = out.sessionId;
-      out.sessionIdObservedAfter = adapter._sessionId || null;
+    if (cancelRequested) {
+      out.dispatchState = 'cancelled';
+      out.error_code = 'E_CANCELLED_BEFORE_SEND';
+      out.error = '任务在发送前已取消';
+      out.ok = false;
+      out.accepted = false;
+      out.status = 'FAILED';
+      exitCode = 1;
+    } else {
+      out.start = await adapter.start();
+      out.sessionId = adapter._sessionId || null;
+      out.dispatchState = 'unknown';
+      const turn = await adapter.sendTurn(order.prompt);
+      out.native_session_id = adapter._sessionId || out.sessionId || null;
+      if (standaloneCli) {
+        out.nativeSessionId = out.native_session_id;
+        out.sessionIdObserved = out.sessionId;
+        out.sessionIdObservedAfter = adapter._sessionId || null;
+      }
+      out.reply = turn.reply || '';
+      Object.assign(out, qoderReceipt(adapter));
+      out.turn = { isError: turn.isError, usage: turn.usage, replyFull: turn.reply };
+      if (turn.usage != null) out.usage = turn.usage;
+      out.ok = !out.error_code && !turn.isError && turn.accepted === true;
+      out.accepted = out.ok;
+      if (out.accepted) out.dispatchState = 'completed';
+      if (!out.ok && !out.error) out.error = '原生结果未确认成功';
+      out.status = out.ok ? 'PASS' : 'FAILED';
+      exitCode = out.ok ? 0 : 1;
     }
-    out.reply = turn.reply || '';
-    Object.assign(out, qoderReceipt(adapter));
-    out.turn = { isError: turn.isError, usage: turn.usage, replyFull: turn.reply };
-    if (turn.usage != null) out.usage = turn.usage;
-    out.ok = !out.error_code && !turn.isError && turn.accepted === true;
-    out.accepted = out.ok;
-    if (out.accepted) out.dispatchState = 'completed';
-    if (!out.ok && !out.error) out.error = '原生结果未确认成功';
-    out.status = out.ok ? 'PASS' : 'FAILED';
-    exitCode = out.ok ? 0 : 1;
   } catch (err) {
     out.status = 'FAILED';
     const errorDetail = err?.stack || err?.message || String(err);
     const cause = err?.cause;
     out.error = redactSecrets(cause ? [errorDetail, 'Caused by: ' + (cause.stack || cause)].join('\n') : errorDetail);
-    classifyTurnError(err, out);
+    if (cancelRequested) {
+      out.dispatchState = 'cancelled';
+      out.error_code = 'E_CANCELLED';
+    } else {
+      classifyTurnError(err, out);
+    }
     out.ok = false;
     out.accepted = false;
   } finally {
+    control.close();
     if (adapter) {
       try {
         out.diagnostics = adapter.getDiagnostics();

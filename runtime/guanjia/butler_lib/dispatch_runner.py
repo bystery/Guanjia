@@ -823,7 +823,7 @@ def orchestrate_order(
     if adapter is not None and adapter.reply_only:
         return _run_web()
     pinned_account = str(order.get("pinnedAccount") or order.get("managedAccount") or "")
-    if order.get("continueFrom") or pinned_account:
+    if (order.get("continueFrom") and not order.get("sessionHandoff")) or pinned_account:
         bound = pinned_account or str(order.get("account") or "")
         if not bound:
             return _terminal("E_MANAGED_IDENTITY_UNVERIFIED", "续聊订单缺少可绑定的原账号，无法继续会话")

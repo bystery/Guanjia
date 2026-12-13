@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 390" width="1200" height="390" fill="none">
+  <defs>
+    <linearGradient id="guanjiaBorder" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="guanjiaBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F5F7FF"/>
+      <stop offset="100%" stop-color="#ECFDF5"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="390" rx="16" fill="#F8FAFC" stroke="#E2E8F0"/>
+
+  <!-- Card 1: T3 Code -->
+  <g transform="translate(20, 20)">
+    <rect width="368" height="350" rx="14" fill="#FFFFFF" stroke="#E2E8F0"/>
+    <text x="24" y="38" fill="#0F172A" font-size="20" font-weight="800" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">T3 Code</text>
+    <rect x="234" y="19" width="110" height="24" rx="12" fill="#F1F5F9"/>
+    <text x="289" y="35" text-anchor="middle" fill="#475569" font-size="11.5" font-weight="600" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Multi-Thread UI</text>
+    <text x="24" y="64" fill="#475569" font-size="13" font-weight="500" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">A new control room: YOU juggle multiple AIs</text>
+    <line x1="24" y1="80" x2="344" y2="80" stroke="#E2E8F0"/>
+
+    <rect x="114" y="98" width="140" height="38" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="184" y="122" text-anchor="middle" fill="#0F172A" font-size="13" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">You (Manual PM)</text>
+
+    <path d="M 184 136 L 184 152 M 184 170 L 184 186 M 68 170 L 300 170 M 68 170 L 68 186 M 300 170 L 300 186" stroke="#94A3B8" stroke-width="1.8" stroke-dasharray="4 3"/>
+    <rect x="86" y="148" width="196" height="18" rx="9" fill="#FFFFFF"/>
+    <text x="184" y="161" text-anchor="middle" fill="#64748B" font-size="11" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Split tasks · Switch tabs · Approve</text>
+
+    <rect x="20" y="186" width="96" height="54" rx="8" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="68" y="210" text-anchor="middle" fill="#1E293B" font-size="12" font-weight="600" font-family="-apple-system,sans-serif">Thread 1</text>
+    <text x="68" y="228" text-anchor="middle" fill="#64748B" font-size="11" font-family="-apple-system,sans-serif">Claude Code</text>
+
+    <rect x="136" y="186" width="96" height="54" rx="8" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="184" y="210" text-anchor="middle" fill="#1E293B" font-size="12" font-weight="600" font-family="-apple-system,sans-serif">Thread 2</text>
+    <text x="184" y="228" text-anchor="middle" fill="#64748B" font-size="11" font-family="-apple-system,sans-serif">Codex</text>
+
+    <rect x="252" y="186" width="96" height="54" rx="8" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="300" y="210" text-anchor="middle" fill="#1E293B" font-size="12" font-weight="600" font-family="-apple-system,sans-serif">Thread 3</text>
+    <text x="300" y="228" text-anchor="middle" fill="#64748B" font-size="11" font-family="-apple-system,sans-serif">OpenCode</text>
+
+    <rect x="20" y="264" width="328" height="66" rx="10" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="36" y="290" fill="#0F172A" font-size="13" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Switch app · Human manages agents</text>
+    <text x="36" y="313" fill="#475569" font-size="11.5" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Great if you want a new desktop/mobile UI</text>
+  </g>
+
+  <!-- Card 2: Magpie -->
+  <g transform="translate(416, 20)">
+    <rect width="368" height="350" rx="14" fill="#FFFFFF" stroke="#E2E8F0"/>
+    <text x="24" y="38" fill="#0F172A" font-size="20" font-weight="800" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">Magpie</text>
+    <rect x="234" y="19" width="110" height="24" rx="12" fill="#F1F5F9"/>
+    <text x="289" y="35" text-anchor="middle" fill="#475569" font-size="11.5" font-weight="600" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Local API Proxy</text>
+    <text x="24" y="64" fill="#475569" font-size="13" font-weight="500" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">A bigger fuel tank: pool plans into 1 agent</text>
+    <line x1="24" y1="80" x2="344" y2="80" stroke="#E2E8F0"/>
+
+    <rect x="104" y="96" width="160" height="36" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="184" y="119" text-anchor="middle" fill="#0F172A" font-size="13" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">You → 1 AI Tool</text>
+
+    <line x1="184" y1="132" x2="184" y2="152" stroke="#94A3B8" stroke-width="1.8"/>
+
+    <rect x="74" y="152" width="220" height="34" rx="8" fill="#F8FAFC" stroke="#94A3B8"/>
+    <text x="184" y="173" text-anchor="middle" fill="#334155" font-size="12" font-weight="600" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Local HTTP Gateway (Failover)</text>
+
+    <path d="M 184 186 L 184 198 M 184 198 L 70 198 L 70 212 M 184 198 L 184 212 M 184 198 L 298 198 L 298 212" stroke="#94A3B8" stroke-width="1.8"/>
+
+    <rect x="20" y="212" width="100" height="32" rx="7" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="70" y="232" text-anchor="middle" fill="#475569" font-size="11.5" font-family="-apple-system,sans-serif">Plan A Quota</text>
+
+    <rect x="134" y="212" width="100" height="32" rx="7" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="184" y="232" text-anchor="middle" fill="#475569" font-size="11.5" font-family="-apple-system,sans-serif">Plan B Quota</text>
+
+    <rect x="248" y="212" width="100" height="32" rx="7" fill="#F8FAFC" stroke="#CBD5E1"/>
+    <text x="298" y="232" text-anchor="middle" fill="#475569" font-size="11.5" font-family="-apple-system,sans-serif">Plan C Quota</text>
+
+    <rect x="20" y="264" width="328" height="66" rx="10" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="36" y="290" fill="#0F172A" font-size="13" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Swap fuel tanks · Still single-agent</text>
+    <text x="36" y="313" fill="#475569" font-size="11.5" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Routes model HTTP APIs; no parallel crew</text>
+  </g>
+
+  <!-- Card 3: Guanjia -->
+  <g transform="translate(812, 20)">
+    <rect width="368" height="350" rx="14" fill="url(#guanjiaBg)" stroke="url(#guanjiaBorder)" stroke-width="1.8"/>
+    <rect x="24" y="16" width="28" height="28" rx="7" fill="#0F172A"/>
+    <text x="38" y="36" text-anchor="middle" fill="#FFFFFF" font-size="16" font-weight="800" font-family="'PingFang SC','Microsoft YaHei',sans-serif">管</text>
+    <text x="62" y="38" fill="#0F172A" font-size="20" font-weight="800" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">Guanjia</text>
+    <rect x="234" y="19" width="110" height="24" rx="12" fill="#059669" fill-opacity="0.12" stroke="#059669" stroke-opacity="0.45"/>
+    <text x="289" y="35" text-anchor="middle" fill="#047857" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">AI-Led Local Crew</text>
+    <text x="24" y="64" fill="#334155" font-size="13" font-weight="500" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Keep your IDE: 1 AI commands a local team</text>
+    <line x1="24" y1="80" x2="344" y2="80" stroke="#CBD5E1"/>
+
+    <rect x="54" y="94" width="260" height="36" rx="9" fill="#EEF2FF" stroke="#4F46E5"/>
+    <text x="184" y="117" text-anchor="middle" fill="#1E1B4B" font-size="13" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">You → Your Main AI (Tech Lead)</text>
+
+    <line x1="184" y1="130" x2="184" y2="148" stroke="#4F46E5" stroke-width="2"/>
+
+    <rect x="34" y="148" width="300" height="36" rx="8" fill="#D1FAE5" stroke="#059669"/>
+    <text x="184" y="170" text-anchor="middle" fill="#065F46" font-size="11.5" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Guanjia MCP · Pool · Worktree · Test Gate</text>
+
+    <path d="M 184 184 L 184 198 M 184 198 L 68 198 L 68 212 M 184 198 L 184 212 M 184 198 L 300 198 L 300 212" stroke="#059669" stroke-width="1.8"/>
+
+    <rect x="20" y="212" width="96" height="36" rx="7" fill="#FFFFFF" stroke="#A7F3D0"/>
+    <text x="68" y="234" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600" font-family="-apple-system,sans-serif">Codex Pool</text>
+
+    <rect x="136" y="212" width="96" height="36" rx="7" fill="#FFFFFF" stroke="#A7F3D0"/>
+    <text x="184" y="234" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600" font-family="-apple-system,sans-serif">Local CLIs</text>
+
+    <rect x="252" y="212" width="96" height="36" rx="7" fill="#FFFFFF" stroke="#A7F3D0"/>
+    <text x="300" y="234" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600" font-family="-apple-system,sans-serif">Web AIs</text>
+
+    <rect x="20" y="264" width="328" height="66" rx="10" fill="#FFFFFF" stroke="#6EE7B7"/>
+    <text x="36" y="290" fill="#047857" font-size="13" font-weight="700" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Zero IDE switch · 1 AI commands N AIs</text>
+    <text x="36" y="313" fill="#334155" font-size="11.5" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Isolated worktrees + real tests + safe merge</text>
+  </g>
+</svg>

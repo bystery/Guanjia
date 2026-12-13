@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 390" width="1200" height="390" fill="none">
+  <defs>
+    <linearGradient id="guanjiaBorder" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="guanjiaBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#151929"/>
+      <stop offset="100%" stop-color="#101820"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="390" rx="16" fill="#0B0D13"/>
+
+  <!-- Card 1: T3 Code -->
+  <g transform="translate(20, 20)">
+    <rect width="368" height="350" rx="14" fill="#12151E" stroke="#262C3D"/>
+    <text x="24" y="38" fill="#F8FAFC" font-size="20" font-weight="800" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">T3 Code</text>
+    <rect x="244" y="19" width="100" height="24" rx="12" fill="#1E2434"/>
+    <text x="294" y="35" text-anchor="middle" fill="#94A3B8" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">多窗口大屏</text>
+    <text x="24" y="64" fill="#94A3B8" font-size="13.5" font-weight="500" font-family="'PingFang SC','Microsoft YaHei',sans-serif">像换了一个监控室：你亲手盯多个 AI</text>
+    <line x1="24" y1="80" x2="344" y2="80" stroke="#1E2333"/>
+
+    <!-- Topology -->
+    <rect x="124" y="98" width="120" height="38" rx="9" fill="#1A1F2E" stroke="#3B4258"/>
+    <text x="184" y="122" text-anchor="middle" fill="#F1F5F9" font-size="13" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">你（亲自指挥）</text>
+
+    <path d="M 184 136 L 184 152 M 184 170 L 184 186 M 68 170 L 300 170 M 68 170 L 68 186 M 300 170 L 300 186" stroke="#475569" stroke-width="1.8" stroke-dasharray="4 3"/>
+    <rect x="114" y="148" width="140" height="18" rx="9" fill="#12151E"/>
+    <text x="184" y="161" text-anchor="middle" fill="#94A3B8" font-size="11" font-family="'PingFang SC','Microsoft YaHei',sans-serif">手拆任务 · 切窗点批准</text>
+
+    <rect x="20" y="186" width="96" height="54" rx="8" fill="#161A25" stroke="#2D3548"/>
+    <text x="68" y="210" text-anchor="middle" fill="#CBD5E1" font-size="12" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">线程 1</text>
+    <text x="68" y="228" text-anchor="middle" fill="#64748B" font-size="11" font-family="-apple-system,sans-serif">Claude Code</text>
+
+    <rect x="136" y="186" width="96" height="54" rx="8" fill="#161A25" stroke="#2D3548"/>
+    <text x="184" y="210" text-anchor="middle" fill="#CBD5E1" font-size="12" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">线程 2</text>
+    <text x="184" y="228" text-anchor="middle" fill="#64748B" font-size="11" font-family="-apple-system,sans-serif">Codex</text>
+
+    <rect x="252" y="186" width="96" height="54" rx="8" fill="#161A25" stroke="#2D3548"/>
+    <text x="300" y="210" text-anchor="middle" fill="#CBD5E1" font-size="12" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">线程 3</text>
+    <text x="300" y="228" text-anchor="middle" fill="#64748B" font-size="11" font-family="-apple-system,sans-serif">OpenCode</text>
+
+    <!-- Bottom summary -->
+    <rect x="20" y="264" width="328" height="66" rx="10" fill="#161A24" stroke="#23293A"/>
+    <text x="36" y="290" fill="#E2E8F0" font-size="13" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">核心：换软件，人管多 AI</text>
+    <text x="36" y="313" fill="#94A3B8" font-size="12" font-family="'PingFang SC','Microsoft YaHei',sans-serif">适合喜欢新界面 + 手机远程审批进度的人</text>
+  </g>
+
+  <!-- Card 2: Magpie -->
+  <g transform="translate(416, 20)">
+    <rect width="368" height="350" rx="14" fill="#12151E" stroke="#262C3D"/>
+    <text x="24" y="38" fill="#F8FAFC" font-size="20" font-weight="800" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">Magpie</text>
+    <rect x="234" y="19" width="110" height="24" rx="12" fill="#1E2434"/>
+    <text x="289" y="35" text-anchor="middle" fill="#94A3B8" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">本地 API 代理</text>
+    <text x="24" y="64" fill="#94A3B8" font-size="13.5" font-weight="500" font-family="'PingFang SC','Microsoft YaHei',sans-serif">像给 1 辆车装大油箱：多订阅合给 1 个用</text>
+    <line x1="24" y1="80" x2="344" y2="80" stroke="#1E2333"/>
+
+    <!-- Topology -->
+    <rect x="114" y="96" width="140" height="36" rx="9" fill="#1A1F2E" stroke="#3B4258"/>
+    <text x="184" y="119" text-anchor="middle" fill="#F1F5F9" font-size="13" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">你 → 1 个 AI 工具</text>
+
+    <line x1="184" y1="132" x2="184" y2="152" stroke="#475569" stroke-width="1.8"/>
+
+    <rect x="92" y="152" width="184" height="34" rx="8" fill="#1E2538" stroke="#475569"/>
+    <text x="184" y="173" text-anchor="middle" fill="#CBD5E1" font-size="12" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">本地 HTTP 网关（切号转发）</text>
+
+    <path d="M 184 186 L 184 198 M 184 198 L 70 198 L 70 212 M 184 198 L 184 212 M 184 198 L 298 198 L 298 212" stroke="#475569" stroke-width="1.8"/>
+
+    <rect x="20" y="212" width="100" height="32" rx="7" fill="#161A25" stroke="#2D3548"/>
+    <text x="70" y="232" text-anchor="middle" fill="#94A3B8" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">订阅 A 额度</text>
+
+    <rect x="134" y="212" width="100" height="32" rx="7" fill="#161A25" stroke="#2D3548"/>
+    <text x="184" y="232" text-anchor="middle" fill="#94A3B8" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">订阅 B 额度</text>
+
+    <rect x="248" y="212" width="100" height="32" rx="7" fill="#161A25" stroke="#2D3548"/>
+    <text x="298" y="232" text-anchor="middle" fill="#94A3B8" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">订阅 C 额度</text>
+
+    <!-- Bottom summary -->
+    <rect x="20" y="264" width="328" height="66" rx="10" fill="#161A24" stroke="#23293A"/>
+    <text x="36" y="290" fill="#E2E8F0" font-size="13" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">核心：换油箱，不断电但仍单线程</text>
+    <text x="36" y="313" fill="#94A3B8" font-size="12" font-family="'PingFang SC','Microsoft YaHei',sans-serif">只转发模型 API，不派小弟并行干活或合并代码</text>
+  </g>
+
+  <!-- Card 3: Guanjia (Highlighted) -->
+  <g transform="translate(812, 20)">
+    <rect width="368" height="350" rx="14" fill="url(#guanjiaBg)" stroke="url(#guanjiaBorder)" stroke-width="1.8"/>
+    <rect x="24" y="16" width="28" height="28" rx="7" fill="#F8FAFC"/>
+    <text x="38" y="36" text-anchor="middle" fill="#0B0D13" font-size="16" font-weight="800" font-family="'PingFang SC','Microsoft YaHei',sans-serif">管</text>
+    <text x="62" y="38" fill="#FFFFFF" font-size="20" font-weight="800" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">Guanjia 管家</text>
+    <rect x="248" y="19" width="96" height="24" rx="12" fill="#10B981" fill-opacity="0.18" stroke="#10B981" stroke-opacity="0.5"/>
+    <text x="296" y="35" text-anchor="middle" fill="#34D399" font-size="11.5" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">AI 带施工队</text>
+    <text x="24" y="64" fill="#CBD5E1" font-size="13.5" font-weight="500" font-family="'PingFang SC','Microsoft YaHei',sans-serif">不换 IDE：只聊 1 个主 AI，它替你管全队</text>
+    <line x1="24" y1="80" x2="344" y2="80" stroke="#263147"/>
+
+    <!-- Topology -->
+    <rect x="64" y="94" width="240" height="36" rx="9" fill="#1E2540" stroke="#6366F1"/>
+    <text x="184" y="117" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">你 → 原主力 AI（Tech Lead）</text>
+
+    <line x1="184" y1="130" x2="184" y2="148" stroke="#6366F1" stroke-width="2"/>
+
+    <rect x="44" y="148" width="280" height="36" rx="8" fill="#13252A" stroke="#10B981"/>
+    <text x="184" y="170" text-anchor="middle" fill="#6EE7B7" font-size="12" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">Guanjia MCP · 并行调度 / 写隔离 / 跑测合回</text>
+
+    <path d="M 184 184 L 184 198 M 184 198 L 68 198 L 68 212 M 184 198 L 184 212 M 184 198 L 300 198 L 300 212" stroke="#10B981" stroke-width="1.8"/>
+
+    <rect x="20" y="212" width="96" height="36" rx="7" fill="#151D2B" stroke="#2D4A43"/>
+    <text x="68" y="234" text-anchor="middle" fill="#E2E8F0" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">Codex 账号池</text>
+
+    <rect x="136" y="212" width="96" height="36" rx="7" fill="#151D2B" stroke="#2D4A43"/>
+    <text x="184" y="234" text-anchor="middle" fill="#E2E8F0" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">国产 CLI 队</text>
+
+    <rect x="252" y="212" width="96" height="36" rx="7" fill="#151D2B" stroke="#2D4A43"/>
+    <text x="300" y="234" text-anchor="middle" fill="#E2E8F0" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">网页 AI 参谋</text>
+
+    <!-- Bottom summary -->
+    <rect x="20" y="264" width="328" height="66" rx="10" fill="#122126" stroke="#1E4D40"/>
+    <text x="36" y="290" fill="#34D399" font-size="13" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">核心：不换工具，1 个 AI 自动管 N 个 AI</text>
+    <text x="36" y="313" fill="#CBD5E1" font-size="12" font-family="'PingFang SC','Microsoft YaHei',sans-serif">多号轮转 + Worktree 防改烂 + 跑通测试才合回</text>
+  </g>
+</svg>

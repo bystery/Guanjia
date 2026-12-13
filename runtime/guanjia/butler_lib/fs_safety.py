@@ -67,6 +67,10 @@ def rmtree_force(path: Path) -> None:
         except OSError:
             pass
         os.unlink(entry.path)
+    try:
+        os.chmod(target, stat.S_IWRITE)
+    except OSError:
+        pass
     os.rmdir(target)
 
 

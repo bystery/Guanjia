@@ -136,8 +136,10 @@ function openReloginDialog(account) {
     loginStatus.textContent = "使用同一账号重新授权后会自动覆盖更新原凭据。";
     loginNickname.value = account?.nickname || "";
     showLoginControls(null);
-    if (account?.nativeProvider && [...loginProvider.options].some(o => o.value === account.nativeProvider)) {
-      loginProvider.value = account.nativeProvider;
+    const preferredProvider = [account?.nativeAuthFamily, account?.nativeProvider]
+      .find(v => v && [...loginProvider.options].some(o => o.value === v));
+    if (preferredProvider) {
+      loginProvider.value = preferredProvider;
     }
   }
   openDialog(loginDialog);

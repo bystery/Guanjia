@@ -17,7 +17,7 @@ def backend_status(backend: str, *, queue_snapshot: dict | None = None) -> dict:
     adapter = REGISTRY[backend]
     availability = adapter.availability()
     try:
-        pool = account_pool(backend)
+        pool = account_pool(backend, include_disabled=True)
         pool_error = None
     except (OSError, ValueError):
         pool = []
@@ -25,13 +25,15 @@ def backend_status(backend: str, *, queue_snapshot: dict | None = None) -> dict:
     policy = executor_policy.read(backend)
     models = catalog.dispatch_models(backend, policy, cache_only=True)
     if adapter.reply_only:
-        dispatchable = bool(availability.get("available") and pool) and policy.get("enabled") is not False
+        has_enabled = any(entry.get("enabled") is not False for entry in pool)
+        dispatchable = bool(availability.get("available") and has_enabled) and policy.get("enabled") is not False
     else:
         dispatchable = any(row["backend"] == backend and row["admissible"]
                            for row in queue_snapshot["rows"])
     return {
         "wired": True,
         "installed": availability.get("available", False),
+        "installReason": availability.get("reason"),
         "defaultModel": next(iter(models), None),
         "dispatchable": dispatchable,
         "managedSession": REGISTRY[backend].managed_run is not None,
@@ -139,6 +141,13 @@ def backend_readiness(name: str, status: dict, *, session_denial: str | None = N
     rows = status.get("accounts") or []
     if not status.get("installed"):
         if reply_only:
+            reason = str(status.get("installReason") or "")
+            if "node" in reason.lower():
+                return {
+                    "state": "blocked",
+                    "reason": "未检测到 Node.js（网页执行者需要 Node.js 22+）",
+                    "userAction": "安装 Node.js 22+ 并确保 node 在 PATH 中（或配置 GUANJIA_NODE）后重试",
+                }
             return {"state": "blocked", **cdp_readiness(False, rows)}
         return {"state": "blocked", "reason": f"未检测到 {name} 客户端安装", "userAction": f"安装并登录 {name} 后重试"}
     if reply_only:

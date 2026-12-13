@@ -68,8 +68,11 @@ def realpath(path) -> str | None:
             if os.path.lexists(ancestor):
                 return None
             parent, leaf = os.path.split(ancestor)
-            if parent == ancestor or not leaf:
+            if parent == ancestor:
                 return None
+            if not leaf:
+                ancestor = parent
+                continue
             missing.append(leaf)
             ancestor = parent
         except (OSError, ValueError):

@@ -59,7 +59,8 @@ def _log(*args) -> None:
 def _detached_popen_kwargs(extra_env: dict | None = None, *, worker_role: bool = True) -> dict:
     env = os.environ.copy()
     if worker_role:
-        env.setdefault("GUANJIA_HOOK_ROLE", "worker")
+        env["GUANJIA_HOOK_ROLE"] = "worker"
+    env["PYTHONUTF8"] = "1"
     env["GUANJIA_RUNS_ROOT"] = str(runtime_config.runs_root())
     env["GUANJIA_DATA_DIR"] = str(runtime_config.data_dir())
     if extra_env:

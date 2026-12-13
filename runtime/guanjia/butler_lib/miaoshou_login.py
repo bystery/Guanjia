@@ -5,6 +5,7 @@ import hashlib
 import http.server
 import json
 import os
+import secrets
 import sys
 import threading
 import time
@@ -27,6 +28,7 @@ from .storage import write_json
 GATEWAY_BASE = "https://catx.nocode.cn"
 AGENT_BASE = "https://ai.catpaw.meituan.com"
 _ALLOWED_AUTH_HOSTS = frozenset(("catpaw.meituan.com", "catx.nocode.cn"))
+_ALLOWED_CALLBACK_HOSTS = _ALLOWED_AUTH_HOSTS | frozenset(("ai.catpaw.meituan.com",))
 _LOGIN_TIMEOUT_S = 540.0
 _POLL_INTERVAL_S = 1.5
 _MAX_CALLBACK_BYTES = 65536
@@ -120,31 +122,67 @@ def _start_loopback(expected_state: str):
     """Start a local HTTP callback listener matching CatxPassportLoginProvider."""
     event = threading.Event()
     result: dict[str, str] = {}
-    cors = {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Private-Network": "true",
+    base_headers = {
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
     }
+    allowed_hosts: frozenset[str] = frozenset()
+
+    def _allowed_origin(origin: str | None) -> str | None:
+        if not origin:
+            return None
+        parsed = urlsplit(origin)
+        if parsed.scheme == "https" and parsed.netloc in _ALLOWED_CALLBACK_HOSTS and not parsed.path and not parsed.query:
+            return origin
+        return None
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(5)
+            super().setup()
+
         def log_message(self, format, *args):  # noqa: A002
             return
 
+        def _cors_headers(self) -> dict[str, str] | None:
+            origin = self.headers.get("Origin")
+            if not origin:
+                return dict(base_headers)
+            allowed = _allowed_origin(origin)
+            if allowed is None:
+                return None
+            return {
+                **base_headers,
+                "Access-Control-Allow-Origin": allowed,
+                "Access-Control-Allow-Private-Network": "true",
+                "Vary": "Origin",
+            }
+
         def do_OPTIONS(self):
-            if urlsplit(self.path).path != "/callback":
+            if self.headers.get("Host") not in allowed_hosts or urlsplit(self.path).path != "/callback":
                 self.send_response(404)
                 self.end_headers()
                 return
+            headers = self._cors_headers()
+            if headers is None:
+                self.send_response(403)
+                self.end_headers()
+                return
             self.send_response(204)
-            for k, v in {**cors, "Access-Control-Allow-Methods": "POST, OPTIONS",
+            for k, v in {**headers, "Access-Control-Allow-Methods": "POST, OPTIONS",
                          "Access-Control-Allow-Headers": "Content-Type"}.items():
                 self.send_header(k, v)
             self.end_headers()
 
         def do_POST(self):
-            if urlsplit(self.path).path != "/callback":
+            if self.headers.get("Host") not in allowed_hosts or urlsplit(self.path).path != "/callback":
                 self.send_response(404)
+                self.end_headers()
+                return
+            headers = self._cors_headers()
+            if headers is None:
+                self.send_response(403)
                 self.end_headers()
                 return
             try:
@@ -153,11 +191,11 @@ def _start_loopback(expected_state: str):
                 self.send_response(400)
                 self.end_headers()
                 return
-            if length > _MAX_CALLBACK_BYTES:
-                self.send_response(413)
+            if length < 0 or length > _MAX_CALLBACK_BYTES:
+                self.send_response(413 if length > _MAX_CALLBACK_BYTES else 400)
                 self.end_headers()
                 return
-            raw = self.rfile.read(max(0, length)).decode("utf-8", "replace")
+            raw = self.rfile.read(length).decode("utf-8", "replace")
             ctype = (self.headers.get("Content-Type") or "").lower()
             token = state = None
             if "application/json" in ctype:
@@ -172,10 +210,12 @@ def _start_loopback(expected_state: str):
                 parsed = urllib.parse.parse_qs(raw, keep_blank_values=False)
                 token = (parsed.get("token") or [None])[0]
                 state = (parsed.get("state") or [None])[0]
-            if not isinstance(token, str) or not token or state != expected_state:
+            state_ok = isinstance(state, str) and secrets.compare_digest(state.encode("utf-8"), expected_state.encode("utf-8"))
+            if not isinstance(token, str) or not token or not state_ok:
                 html = "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><body>登录校验失败，请返回重试。</body></html>"
                 self.send_response(400)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                for k, v in {**headers, "Content-Type": "text/html; charset=utf-8"}.items():
+                    self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(html.encode("utf-8"))
                 return
@@ -183,14 +223,16 @@ def _start_loopback(expected_state: str):
             event.set()
             html = "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><title>登录成功</title><h1>登录成功</h1><p>可关闭此页面并返回管家面板。</p></html>"
             self.send_response(200)
-            for k, v in {**cors, "Content-Type": "text/html; charset=utf-8"}.items():
+            for k, v in {**headers, "Content-Type": "text/html; charset=utf-8"}.items():
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(html.encode("utf-8"))
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    allowed_hosts = frozenset((f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"))
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, server.server_address[1], event, result
+    return server, port, event, result
 
 
 def _verified_user(token: str) -> tuple[str, str]:

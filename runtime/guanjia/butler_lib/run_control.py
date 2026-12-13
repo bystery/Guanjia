@@ -33,7 +33,10 @@ class RunControl:
             self._timeout = (kind, elapsed_s)
             self.stop.set()
             for child in self._children:
-                end_process(child)
+                try:
+                    end_process(child)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
 
     def _check(self) -> None:
         if self._timeout is not None:

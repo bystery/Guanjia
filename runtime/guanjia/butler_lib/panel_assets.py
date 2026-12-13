@@ -23,15 +23,19 @@ def app_version() -> str:
     configured = os.environ.get("GUANJIA_VERSION", "").strip()
     if configured:
         return configured
-    pyproject = Path(__file__).resolve().parents[3] / "pyproject.toml"
-    try:
-        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        return str(data["project"]["version"])
-    except FileNotFoundError:
+    parents = Path(__file__).resolve().parents
+    if len(parents) > 3:
+        pyproject = parents[3] / "pyproject.toml"
         try:
-            return version("guanjia")
-        except PackageNotFoundError:
-            return "dev"
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            if data.get("project", {}).get("name") == "guanjia":
+                return str(data["project"]["version"])
+        except (FileNotFoundError, OSError, KeyError, ValueError):
+            pass
+    try:
+        return version("guanjia")
+    except PackageNotFoundError:
+        return "dev"
 
 
 def default_panel_entry() -> Path:

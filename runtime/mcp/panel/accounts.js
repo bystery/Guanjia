@@ -2,9 +2,9 @@ function accountState(account) {
   if (account.enabled === false) return "disabled";
   if (account.loginStatus === "authentication_required" ||
       ["validation_required", "banned"].includes(account.quota?.status)) return "invalid";
-  if (typeof account.available === "boolean") return account.available ? "active" : "cooling";
-  if (account.rateLimitedUntil && Date.parse(account.rateLimitedUntil) > Date.now()) return "cooling";
   if (account.quota?.exhausted === true || (account.exhaustedUntil && Date.parse(account.exhaustedUntil) > Date.now())) return "exhausted";
+  if (account.rateLimitedUntil && Date.parse(account.rateLimitedUntil) > Date.now()) return "cooling";
+  if (account.available === false) return "cooling";
   return ["observed", "previously_used", "browser_confirmed"].includes(account.loginStatus) ? "active" : "unverified";
 }
 

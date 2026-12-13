@@ -115,11 +115,16 @@ def configure(backend: str, args: dict) -> dict:
 def _quota_probe_entry(backend: str, adapter, entry: dict, model: str | None) -> tuple[dict, str]:
     probe = adapter.quota({**entry, "quotaModel": model}) if adapter.quota else {"status": "unsupported"}
     state = probe.get("status")
-    if state == "authentication_required":
+    if state in ("authentication_required", "validation_required", "banned"):
+        reasons = {
+            "authentication_required": "额度查询返回登录失效",
+            "validation_required": "额度查询返回账号需要验证",
+            "banned": "额度查询返回账号已受限/封禁",
+        }
         dispatch_queue.record_outcome(backend, entry["account"], category="account_unavailable",
-                                     auth_invalid=True, reason="额度查询返回登录失效")
+                                     auth_invalid=True, reason=reasons[state])
     login_status = (
-        "authentication_required" if state == "authentication_required"
+        "authentication_required" if state in ("authentication_required", "validation_required", "banned")
         else "observed" if state in ("observed", "authenticated")
         else ("browser_confirmed" if entry.get("loginConfirmed") else "unverified")
     )

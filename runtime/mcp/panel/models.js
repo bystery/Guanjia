@@ -6,6 +6,7 @@ const effortLabels = {
   medium: "中",
   high: "高",
   xhigh: "极高",
+  ultra: "超强",
   max: "最大",
 };
 
@@ -180,7 +181,8 @@ function renderModelOrder() {
     const line = document.createElement("li");
     const label = document.createElement("span");
     label.className = "mo-label";
-    const effort = effortLabels[modelOptions.get(id)?.effort];
+    const rawEffort = modelOptions.get(id)?.effort;
+    const effort = rawEffort ? (effortLabels[rawEffort] || rawEffort) : "";
     const windowSize = modelOptions.get(id)?.contextWindow;
     label.textContent = `${index + 1}. ${row ? (row.name || row.id) + (row.selectable === false ? " · 暂不可派工" : "") : id + " · 未发现"}${effort ? " · " + effort : ""}${windowSize ? " · " + Number(windowSize).toLocaleString() : ""}`;
     line.append(label);

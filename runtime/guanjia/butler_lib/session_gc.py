@@ -324,9 +324,9 @@ def _scan_references(runs_root: Path, data_dir: Path) -> _References:
             continue
         if in_flight and row["session_key"]:
             refs.inflight_sessions.add(row["session_key"])
-        order = runs_store.decode(row["order_json"])
-        receipt = runs_store.decode(row["receipt_json"])
-        meta = runs_store.decode(row["result_meta_json"])
+        order = runs_store.decode(row["order_json"]) or {}
+        receipt = runs_store.decode(row["receipt_json"]) or {}
+        meta = runs_store.decode(row["result_meta_json"]) or {}
         backend = row["backend"] or order.get("backend") or order.get("pinnedBackend") or receipt.get("backend")
         adapter = REGISTRY.get(backend)
         directory = backend if adapter and adapter.profile_spec else None

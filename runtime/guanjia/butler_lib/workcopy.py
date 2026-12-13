@@ -82,9 +82,8 @@ def _git_paths(cwd, *args) -> list[str]:
 def _remove_worktree(repository: Path, path: Path, *options: str) -> None:
     if is_link_or_junction(path):
         raise ValueError(f"E_WORKCOPY_UNSAFE_REMOVE: {path}")
-    if f"worktree {path.as_posix()}" in _git_paths(
-        repository, *options, "worktree", "list", "--porcelain"
-    ):
+    listed = _git_paths(repository, *options, "worktree", "list", "--porcelain")
+    if any(entry.startswith("worktree ") and same_cwd(entry.removeprefix("worktree "), path) for entry in listed):
         _git(repository, *options, "worktree", "remove", "--force", path)
     _git(repository, *options, "worktree", "prune")
 
@@ -175,9 +174,11 @@ def _remove(directory: Path, repository: Path | None = None) -> None:
     ):
         raise ValueError(f"E_WORKCOPY_UNSAFE_REMOVE: {directory}")
     if (task / ".git").is_file() and not (directory / "objects.git").is_dir():
-        common = _git_text(task, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        _remove_worktree(directory, task, f"--git-dir={common}")
-    elif repository is not None:
+        probe = _git(task, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
+        common = probe.stdout.decode("utf-8", "replace").strip() if probe.returncode == 0 else ""
+        if common and Path(common).is_dir():
+            _remove_worktree(directory, task, f"--git-dir={common}")
+    elif repository is not None and repository.is_dir():
         _remove_worktree(repository, task)
     if directory.is_dir():
         rmtree_force(directory)

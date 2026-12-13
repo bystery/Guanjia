@@ -105,26 +105,53 @@ def system_pids() -> set[int] | None:
             if len(row) >= 2 and row[1].isdigit()} or None
 
 
+def _windows_pid_alive(pid: int) -> bool:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle_t = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = handle_t
+    kernel32.GetExitCodeProcess.argtypes = [handle_t, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [handle_t]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    proc = kernel32.OpenProcess(0x1000, False, pid)
+    if not proc:
+        err = ctypes.get_last_error()
+        # ERROR_INVALID_PARAMETER (87) means no process with this PID exists;
+        # ERROR_ACCESS_DENIED (5) or other errors stay fail-closed (alive).
+        return err != 87
+    try:
+        code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(proc, ctypes.byref(code)):
+            return True
+        return code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(proc)
+
+
 def _os_alive(pid: int) -> bool:
+    pid = int(pid)
+    if pid <= 0:
+        return False
     try:
         import psutil
     except ImportError:
         psutil = None
     if psutil is not None:
         try:
-            return bool(psutil.pid_exists(int(pid)))
+            return bool(psutil.pid_exists(pid))
         except (psutil.Error, OSError):
             pass
     if os.name != "nt":
         try:
-            os.kill(int(pid), 0)
+            os.kill(pid, 0)
             return True
         except ProcessLookupError:
             return False
         except PermissionError:
             return True
-    pids = system_pids()
-    return pids is None or pid in pids
+    return _windows_pid_alive(pid)
 
 
 def is_alive(pid: int, expected_create_time: int | None = None) -> bool:

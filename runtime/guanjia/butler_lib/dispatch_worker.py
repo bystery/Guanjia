@@ -72,6 +72,9 @@ def _execute(order: dict, directory, *, on_launch, on_wait) -> dict:
         workspace.snapshot_artifacts(chain, directory)
         workspace_result = workspace.settle(base, directory, accepted=chain.get("accepted") is True)
         chain["workspace"] = workspace_result
+        for key in ("backend", "account"):
+            if key in local_order:
+                order[key] = local_order[key]
         if workspace_result["state"] == "conflict":
             chain.update(accepted=False, error="E_WORKCOPY_CONFLICT",
                          one_line_report="任务通过自动验收，合回原目录时发生冲突，双方补丁和冲突 diff 已保存。")
@@ -147,5 +150,5 @@ def main(argv: list) -> int:
 
 
 if __name__ == "__main__":
-    os.environ.setdefault("GUANJIA_HOOK_ROLE", "worker")
+    os.environ["GUANJIA_HOOK_ROLE"] = "worker"
     sys.exit(main(sys.argv[1:]))

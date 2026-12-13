@@ -56,8 +56,8 @@ class McpContext:
     picker_page: Path
     version: str
     visible_tools: tuple[dict, ...] = ()
-    runner_command: tuple[str, ...] = (sys.executable, "-m", "butler_lib.dispatch_worker")
-    workflow_runner_command: tuple[str, ...] = (sys.executable, "-m", "butler_lib.workflow_runner")
+    runner_command: tuple[str, ...] = (sys.executable, "-X", "utf8", "-m", "butler_lib.dispatch_worker")
+    workflow_runner_command: tuple[str, ...] = (sys.executable, "-X", "utf8", "-m", "butler_lib.workflow_runner")
     connection_scope: str = field(default_factory=lambda: "connection:" + uuid.uuid4().hex)
     local_picker: object | None = None
     local_picker_lock: Lock = field(default_factory=Lock, init=False, repr=False)

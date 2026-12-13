@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -391,7 +392,7 @@ def _tool_picker_action(ctx: McpContext, args: dict) -> dict:
             "reused": True,
             "openHint": "已有运行中的管家面板，请直接访问 panelUrl 操作。",
         }
-    if picker is None or picker.key != key:
+    if picker is None or not secrets.compare_digest(picker.key, key):
         raise _ToolError("E_PICKER_SCOPE", "面板链接已失效，请重新打开设置")
     try:
         return picker.actions[name](values)

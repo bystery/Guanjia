@@ -24,12 +24,12 @@ def main(argv: list[str] | None = None) -> int:
     runtime = Path(__file__).resolve().parents[1] / "runtime"
     sys.path[:0] = [str(runtime.parent), str(runtime / "guanjia")]
     if worker == "--dispatch-worker":
-        os.environ.setdefault("GUANJIA_HOOK_ROLE", "worker")
+        os.environ["GUANJIA_HOOK_ROLE"] = "worker"
         from butler_lib.dispatch_worker import main as run_dispatch
 
         return run_dispatch(argv[1:])
     if worker == "--workflow-worker":
-        os.environ.setdefault("GUANJIA_HOOK_ROLE", "worker")
+        os.environ["GUANJIA_HOOK_ROLE"] = "worker"
         from butler_lib.workflow_runner import main as run_workflow
 
         return run_workflow(argv[1:])
