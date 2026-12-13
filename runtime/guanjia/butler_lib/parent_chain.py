@@ -52,9 +52,12 @@ def terminal_state(receipt: dict, chain: dict | None = None) -> str:
     result = project_result(receipt, chain)
     if result["accepted"]:
         return dispatch_contract.COMPLETED
-    state = result["facts"]["execution"]["status"]
-    return state if state in (dispatch_contract.NOT_SENT, dispatch_contract.CANCELLED,
-                              dispatch_contract.COMPLETED) else dispatch_contract.UNKNOWN
+    status = result["status"]
+    return status if status in (
+        dispatch_contract.FAILED,
+        dispatch_contract.NOT_SENT,
+        dispatch_contract.CANCELLED,
+    ) else dispatch_contract.UNKNOWN
 
 
 def _child_entry(row) -> dict:

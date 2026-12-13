@@ -148,6 +148,8 @@ def _map_order(order: dict, source: Path, task_root: Path, project_root: Path) -
     for key in ("allowedPaths", "expectedArtifacts", "acceptance"):
         if key in order:
             local[key] = _path_list(order[key], mapped)
+    if isinstance(order.get("childReportsFile"), str) and order["childReportsFile"]:
+        local["childReportsFile"] = mapped(order["childReportsFile"])
     if not cwd.is_dir():
         raise ValueError(f"E_WORKCOPY_CWD_MISSING: {cwd}")
     return local
