@@ -8,13 +8,13 @@
 
 <br/>
 
-### Chat with one main AI. Let it command a parallel local crew of every other AI subscription on your machine.
+### Chat with one main AI. Let it orchestrate your local official CLIs and web AI subscriptions in parallel via MCP.
 
-**Don't switch IDEs. Don't juggle terminals. Don't stall on rate limits.**<br/>
-One standard stdio MCP server turns your favorite coding agent into a Tech Lead — dispatching work across your local CLI and web AI subscriptions in parallel, rotating isolated multi-account pools, sandboxing writes in worktrees, and merging back only after objective tests pass.
+**Don't switch IDEs. Don't juggle terminals. Don't stall on single-account rate limits.**<br/>
+Add one standard stdio MCP server to your existing coding agent — your main AI splits work, dispatches across locally installed official CLIs and web AIs, rotates isolated multi-account pools, isolates writes in worktrees, and merges back only after objective tests pass with zero conflicts.
 
 <p>
-  <a href="#requirements"><img alt="Windows" src="https://img.shields.io/badge/Platform-Windows-0F172A?style=flat-square&logo=windows&logoColor=38BDF8"></a>
+  <a href="#requirements"><img alt="Windows Only" src="https://img.shields.io/badge/Platform-Windows_Only-0F172A?style=flat-square&logo=windows&logoColor=38BDF8"></a>
   <a href="https://www.python.org/downloads/"><img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-0F172A?style=flat-square&logo=python&logoColor=60A5FA"></a>
   <a href="https://nodejs.org/"><img alt="Node.js 22+" src="https://img.shields.io/badge/Node.js-22%2B-0F172A?style=flat-square&logo=nodedotjs&logoColor=4ADE80"></a>
   <a href="https://git-scm.com/"><img alt="Git 2.38+" src="https://img.shields.io/badge/Git-2.38%2B-0F172A?style=flat-square&logo=git&logoColor=FB923C"></a>
@@ -27,11 +27,11 @@ One standard stdio MCP server turns your favorite coding agent into a Tech Lead 
 </p>
 
 <p>
-  <a href="#vs">vs T3 Code &amp; Magpie</a> &nbsp;·&nbsp;
-  <a href="#why">Why Guanjia</a> &nbsp;·&nbsp;
-  <a href="#action">See It In Action</a> &nbsp;·&nbsp;
-  <a href="#quickstart">30s Quick Start</a> &nbsp;·&nbsp;
-  <a href="#executors">11 Executors</a> &nbsp;·&nbsp;
+  <a href="#vs">Architecture Positioning</a> &nbsp;·&nbsp;
+  <a href="#why">Core Mechanics</a> &nbsp;·&nbsp;
+  <a href="#action">Execution Pipeline</a> &nbsp;·&nbsp;
+  <a href="#quickstart">Quick Start</a> &nbsp;·&nbsp;
+  <a href="#executors">Executors</a> &nbsp;·&nbsp;
   <a href="#reference">Reference</a>
 </p>
 
@@ -44,7 +44,7 @@ One standard stdio MCP server turns your favorite coding agent into a Tech Lead 
 </picture>
 
 <br/>
-<sub>Built-in local control panel (<code>127.0.0.1:18765</code>, Chinese UI) — live concurrency slots, on-demand 5h/weekly quota probes, rate-limit cooldowns, and account pool management across 11 CLI and web executors.</sub>
+<sub>Built-in local control panel (<code>127.0.0.1:18765</code>, Chinese UI) — isolated multi-account pools, live concurrency slots, on-demand 5h/weekly quota probes, rate-limit cooldowns, and model priority ordering.</sub>
 
 </div>
 
@@ -52,7 +52,7 @@ One standard stdio MCP server turns your favorite coding agent into a Tech Lead 
 
 <a id="vs"></a>
 
-## 🥊 3-Second Mental Model: How Is Guanjia Different from T3 Code & Magpie?
+## How Is Guanjia Different from T3 Code, Magpie & Native Subagents?
 
 <div align="center">
 <picture>
@@ -64,79 +64,74 @@ One standard stdio MCP server turns your favorite coding agent into a Tech Lead 
 
 <br/>
 
-Suppose you have **Claude Code, Codex, Qoder, and DeepSeek** on your machine and need to refactor a core module with full unit tests. Each tool solves a completely different layer:
+Suppose your primary coding agent is **Claude Code** (or Cursor), and you also have **Codex, Qoder, and DeepSeek** on your machine. Each tool operates at a different layer:
 
-- **[T3 Code](https://github.com/pingdotgg/t3code) = A new multi-screen control room where YOU are the foreman**<br/>
-  You switch into T3 Code's desktop/web/mobile UI and manually split tasks, open 3 agent threads, switch tabs, click approvals, and handle branches yourself.
-- **[Magpie](https://github.com/yetone/magpie) = A bigger fuel tank for 1 car**<br/>
-  Pools multiple AI subscriptions behind one local HTTP proxy URL so a single coding tool won't run out of quota. **It swaps fuel tanks when one runs dry, but you're still driving one car on one thread — no parallel worker fleet or code merging.**
-- **Guanjia (管家) = Gives your main AI a local engineering crew so IT is the foreman**<br/>
-  **Keep the IDE/CLI you already love** (Claude Code, Cursor, Codex, Qoder, etc.) and talk to one main AI. It breaks the task down via MCP and fans work out in parallel across your local native CLIs and web AIs — each write runs in an isolated sandbox, passes objective tests, and 3-way merges cleanly before reporting back.
+- **[T3 Code](https://github.com/pingdotgg/t3code)** *(Multi-thread client)*: Gives you a dedicated desktop/web/mobile UI where **you** manually split tasks, run parallel agent threads, review approvals, and manage branches.
+- **[Magpie](https://github.com/yetone/magpie)** *(Local API proxy)*: Aggregates multiple subscriptions behind one local HTTP gateway for a **single** coding tool. It solves quota continuity for one agent, not cross-CLI task delegation or concurrent code merging.
+- **Native Subagents** *(e.g. built-in subagents in Claude Code / Codex)*: Typically share the same vendor's model family and account quota, rather than fanning tasks out across other vendors' official local CLIs or multi-account pools.
+- **Guanjia (管家)** *(Local MCP orchestration plane)*: Keeps your existing IDE/CLI untouched via one stdio MCP entry. Your main AI acts as Tech Lead, delegating parallel subtasks across locally installed official CLIs and web AIs, isolating writes in workcopies, and 3-way merging back only after objective checks pass.
 
 | | T3 Code | Magpie | Guanjia (管家) |
 | :--- | :--- | :--- | :--- |
-| **Simple Analogy** | A new multi-screen control room | A bigger fuel tank for 1 tool | **A local engineering crew under your main AI** |
-| **Who Splits & Tracks Work?** | **You** manually juggle threads | Single tool on one thread | **Your main AI** splits, dispatches & verifies |
-| **Switch Your IDE/CLI?** | Yes (move into T3 Code) | No (rewire Base URL) | **No** (add 1 stdio MCP entry) |
-| **What Gets Pooled?** | Human-driven agent threads | HTTP LLM API quotas | **Full native CLI toolchains + Web AI sessions** |
-| **Parallel Write Safety** | Human-managed branches/merges | N/A (API forwarding only) | **Isolated worktree/copy + test gate + 3-way merge** |
-| **Multi-Stage & Guardrails** | Manual thread by thread | None | **Built-in DAG + resume + anti-recursion guard** |
+| **Role** | Multi-thread agent UI | Local HTTP API proxy | **Cross-CLI / multi-account MCP orchestrator** |
+| **Who Plans & Verifies?** | **You** manage threads & approvals | Single tool on one thread | **Your main AI** splits, dispatches & verifies |
+| **Switch Your IDE/CLI?** | Yes (move to T3 Code UI) | No (change Base URL) | **No** (add 1 stdio MCP entry) |
+| **What Gets Scheduled?** | Human-driven agent threads | Model HTTP API quotas | **Local official CLI toolchains + read-only Web AIs** |
+| **Parallel Write Safety** | Human-managed branches/merges | N/A (HTTP forwarding only) | **Dirty-tree snapshot + test gate + 3-way merge** |
+| **Multi-Stage & Guardrails** | Manual thread by thread | None | **Declarative DAG · resume · anti-recursion guard** |
 
 > [!TIP]
-> **They don't compete — you can stack them:**
-> - Love **T3 Code's** desktop/mobile approval UI? Plug Guanjia MCP into your main agent inside T3 Code so a single thread can fan out parallel multi-account workers underneath.
-> - Already using **Magpie** to keep your flagship agent powered? Let Magpie keep your main AI fueled while Guanjia offloads parallel edits, codebase research, and independent reviews to your native CLI and web fleet.
+> **They compose cleanly:**
+> - Like **T3 Code's** desktop/mobile approval experience? Attach Guanjia MCP to your main agent inside T3 Code so a single thread can fan out parallel multi-account workers underneath.
+> - Already using **Magpie** to keep your flagship agent powered? Let Magpie keep your main AI fueled while Guanjia offloads parallel edits, codebase investigation, and adversarial reviews to your other local official CLIs.
 
 ---
 
 <a id="why"></a>
 
-## 💡 Real Pain Points Guanjia Eliminates
+## Core Problems Solved
 
-| Without Guanjia | With Guanjia |
+| Pain Point | Guanjia's Mechanism |
 | :--- | :--- |
-| **Hit a 5-hour or weekly rate limit mid-refactor** while your other subscriptions and backup accounts sit idle | **Isolated Multi-Account Pool & Auto-Failover**: load-balances by executor utilization and idle slots, cools down rate-limited accounts, skips confirmed broken auth immediately, and hands off stalled sessions via `sessionHandoff` |
-| **Want 3–4 agents coding in parallel**, but manually juggling terminals, worktrees, and merge conflicts is brutal | **Dirty-Tree Worktree Isolation & 3-Way Safe Merge**: snapshots even your uncommitted WIP into isolated workspaces in parallel; serially merges back only when tests pass with zero conflicts (otherwise `task.diff` / `conflict.diff` are preserved, never clobbered) |
-| **Sub-agents love claiming *"Fixed!"*** while tests were never run or are still failing | **Objective Acceptance Gates**: enforce `expectedArtifacts` and `acceptance` checks (file assertions, reply checks, or allowlisted `python`/`node` test scripts with `shell=False`) before anything touches your repo |
-| **Flagship model context gets burned on grunt work** before architecture & review even begin | **Keep Your Main AI Focused**: delegate codebase search, parallel implementation, and adversarial code reviews so your main chat sees only verified diffs and test outputs |
-| **Worried multi-agent tools will break desktop logins** or recursively spawn infinite sub-agents | **Zero-Pollution Credentials & Anti-Recursion Guard**: accounts live in isolated `~/.guanjia/native-accounts` profiles; every worker inherits `GUANJIA_HOOK_ROLE=worker`, hiding all Guanjia tools and blocking recursion |
+| **Hitting a 5h / weekly rate limit mid-refactor** while other subscriptions and backup accounts sit idle | **Isolated Multi-Account Pool & Failover**: Credentials stay isolated under `~/.guanjia/native-accounts`; tasks balance by utilization and idle slots, rate-limited accounts cool down briefly, confirmed auth failures skip immediately, and stalled sessions continue via `sessionHandoff`. |
+| **Parallel edits overwriting each other** or manually managing worktrees and merge conflicts | **Dirty-Tree Snapshot + Write Isolation + 3-Way Safe Merge**: Snapshots even uncommitted WIP into detached Git worktrees in parallel; serially merges back only when acceptance passes with zero conflicts (otherwise `task.diff` / `conflict.diff` are preserved and local files are never clobbered). |
+| **Sub-agents reporting *"Fixed!"*** without actually running tests or verifying outputs | **Objective Acceptance Gates**: Enforce `expectedArtifacts` and `acceptance` checks (file assertions, reply checks, or allowlisted `python`/`node` test scripts executed with `shell=False`) before any diff touches your repo. |
+| **Flagship context getting burned on grunt work** before architecture and review finish | **Separate Planning from Execution**: Offload codebase search, parallel edits, and adversarial reviews so your main chat only ingests verified diffs, test outputs, and structured verdicts. |
+| **Multi-agent tools breaking desktop logins** or spawning recursive sub-agent loops | **Profile Isolation & Anti-Recursion Guard**: Isolated profiles never touch your desktop client login state; every worker process inherits `GUANJIA_HOOK_ROLE=worker`, hiding all Guanjia MCP tools and preventing recursion. |
 
 ---
 
 <a id="action"></a>
 
-## 🎬 See It In Action
+## Multi-Executor Dispatch Pipeline
 
-Stay in your normal **Claude Code / Cursor / Codex / Antigravity / Qoder** chat and send one plain prompt:
+Stay in your existing **Claude Code / Cursor / Codex / Antigravity / Qoder** chat and send one prompt:
 
 > *"Refactor the checkout module, add unit tests, run an independent adversarial review, and report back with the real test output and diff."*
 
-Here is what Guanjia orchestrates behind the scenes:
+How Guanjia orchestrates the DAG locally *(schematic)*:
 
-```mermaid
-flowchart LR
-    User["👤 One Prompt in Your Normal Host"] --> Lead["🧠 Main AI (Tech Lead)<br/>Checks guanjia_status slots<br/>Submits guanjia_workflow DAG"]
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-en-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-en-light.png">
+  <img alt="Guanjia Multi-Executor DAG Execution Pipeline" src="docs/assets/workflow-en-dark.png" width="100%">
+</picture>
+</div>
 
-    Lead --> W1["🖥️ Codex #1<br/>Worktree A: Core refactor"]
-    Lead --> W2["🖥️ Qoder #1<br/>Worktree B: Unit tests"]
-    Lead --> W3["🌐 DeepSeek Web<br/>Read-only edge-case audit"]
+<br/>
 
-    W1 --> Gate["✅ Acceptance Gate + 3-Way Merge<br/>Allowlisted test scripts & artifacts<br/>Serial conflict-free merge"]
-    W2 --> Gate
-    W3 --> Review
-
-    Gate --> Review["🔍 Adversarial Review (guanjia_review)<br/>Fresh executor hunts counterexamples<br/>VERDICT: PASS / FIX_REQUIRED"]
-    Review --> Done["📦 Main AI delivers verified diff & test output"]
-```
-
-- **Hit a rate limit mid-run?** Guanjia cools down that account and routes to the next healthy slot automatically — or hands off an active conversation with `sessionHandoff`.
-- **Need to cancel or recover after a disconnect?** Call `guanjia_stop` to cancel in-flight/queued runs, or `guanjia_workflow_resume` to pick up an unfinished DAG by `cwd` or `workflowId`.
+- **Rate-limited mid-run?** The affected account cools down briefly while the queue routes to the next healthy account — or transfers an active conversation via `sessionHandoff`.
+- **Need to cancel or recover after disconnect?** Call `guanjia_stop` to cancel in-flight/queued runs, or `guanjia_workflow_resume` to pick up an unfinished DAG by `cwd` or `workflowId`.
 
 ---
 
 <a id="quickstart"></a>
 
-## ⚡ 30-Second Quick Start
+## Quick Start
+
+> [!NOTE]
+> **Prerequisites**: Currently **Windows only**. Requires **Python 3.12+**, **Node.js 22+**, **Git 2.38+**, and at least one locally installed official target CLI (e.g. Codex, Qoder; web executors also require Chrome or Edge).
 
 ### 1. Install
 
@@ -146,9 +141,9 @@ cd guanjia
 python -m pip install .
 ```
 
-### 2. Add to Any stdio MCP Host
+### 2. Register in Any stdio MCP Host
 
-Paste this into your MCP config (**Claude Code, Codex, Antigravity, Qoder, WorkBuddy, ZCode, Cursor**, etc.):
+Add this entry to your MCP client config (**Claude Code, Cursor, Codex, Antigravity, Qoder, WorkBuddy, ZCode**, etc.):
 
 ```json
 {
@@ -160,114 +155,114 @@ Paste this into your MCP config (**Claude Code, Codex, Antigravity, Qoder, WorkB
 }
 ```
 
-> [!NOTE]
-> If your host cannot find `guanjia-mcp` (common on Windows when Python's `Scripts` directory isn't on `PATH` or inside a virtualenv), specify the full path to `guanjia-mcp.exe` or use the direct source-checkout config in [Technical Reference](#reference).
+> [!TIP]
+> On Windows, if your host cannot find `guanjia-mcp` (commonly when Python's `Scripts` directory isn't on `PATH` or inside a virtualenv), specify the full path to `guanjia-mcp.exe` or use the direct source-checkout config in [Technical Reference](#reference).
 
-### 3. Connect Your Accounts & Go
+### 3. Connect Accounts in the Local Panel & Dispatch
 
-Once your MCP host connects to `guanjia-mcp`, the local control panel starts automatically at **`http://127.0.0.1:18765/`**:
+Once your host connects to `guanjia-mcp`, the control panel starts automatically on **`http://127.0.0.1:18765/`**:
 
-- Ask your AI in chat: **`"Open guanjia_panel"`** (launches directly in your browser);
-- Or run `guanjia-panel` standalone in a terminal *(foreground process; closing the terminal stops that panel instance)*.
+- Ask your AI in chat to call **`guanjia_panel`** (opens in your default browser);
+- Or run `guanjia-panel` standalone in a terminal *(foreground process; see [Technical Reference](#reference) for background daemon mode)*.
 
-Sign in to your CLI accounts (or click to launch the dedicated debug browser for web AIs), rank your preferred models and concurrency limits, and start delegating right from your usual chat.
+Sign in to your local official CLI accounts (or click to launch the dedicated debug browser for web AIs), order your preferred models and concurrency limits, and delegate straight from your usual chat.
 
 ---
 
 <a id="executors"></a>
 
-## 🧩 11 Built-in Executors (Global + China Ecosystem)
+## Built-in Executors
 
-> **Two distinct roles — zero confusion:**
-> - **Commander (MCP Host)**: Any stdio MCP client can lead the team — **Claude Code, Cursor, Codex, Antigravity, Qoder, WorkBuddy, ZCode**, etc.
-> - **Executors (Local Worker Crew)**: The **9 local CLI agents + 2 web AIs** below are Guanjia's built-in workers, preserving each CLI's native code tools and subscription perks.
+> **Two distinct roles:**
+> - **Commander (MCP Host)**: Any stdio MCP client — **Claude Code, Cursor, Codex, Antigravity, Qoder, WorkBuddy, ZCode**, etc.
+> - **Executors (Local Worker Backends)**: **6 local official CLI families (9 regional/edition backends) + 2 read-only web executors** below. *Note: Claude Code CLI is currently used as an MCP host rather than a built-in worker executor.*
 
-| Kind | Executor | Backend ID | Highlights |
+| Kind | Product | Backend ID | Highlights |
 | :--- | :--- | :--- | :--- |
-| 🖥️ **CLI** | **Codex** | `codex` | Isolated multi-account pool · 5h/weekly quota probes · native `app-server` sessions |
-| 🖥️ **CLI** | **Antigravity** | `antigravity` | Isolated multi-account pool · quota & model discovery · ACP managed sessions |
-| 🖥️ **CLI** | **Qoder / Qoder CN / QoderWork CN** | `qoder`, `qoder_cn`, `qoderwork_cn` | Isolated multi-account pool · native SDK bridge · effort & context window controls |
-| 🖥️ **CLI** | **WorkBuddy CN / WorkBuddy AI** | `workbuddy`, `workbuddy_ai` | Isolated multi-account pool · structured auth & failover · effort & context controls |
-| 🖥️ **CLI** | **ZCode** | `zcode` | Isolated multi-account pool · app-server bridge · BigModel & Z.ai dual login |
-| 🖥️ **CLI** | **CatPaw (妙手)** | `miaoshou` | Isolated multi-account pool · native catalog & quota sync |
-| 🌐 **Web** | **DeepSeek Web** | `deepseek_web` | One-click dedicated CDP browser · read-only analysis & review · anti-resend journal |
-| 🌐 **Web** | **Gemini Web** | `gemini_web` | One-click dedicated CDP browser · read-only analysis & review · anti-resend journal |
+| **CLI** | **Codex** | `codex` | Isolated multi-account pool · 5h/weekly quota probes · native `app-server` sessions |
+| **CLI** | **Antigravity** | `antigravity` | Isolated multi-account pool · quota & model discovery · ACP managed sessions |
+| **CLI** | **Qoder** *(Global / CN / Work)* | `qoder`, `qoder_cn`, `qoderwork_cn` | Isolated multi-account pool · native SDK bridge · effort & context window controls |
+| **CLI** | **WorkBuddy** *(CN / AI)* | `workbuddy`, `workbuddy_ai` | Isolated multi-account pool · structured auth & failover · effort & context controls |
+| **CLI** | **ZCode** | `zcode` | Isolated multi-account pool · app-server bridge · BigModel & Z.ai dual login |
+| **CLI** | **CatPaw (妙手)** | `miaoshou` | Isolated multi-account pool · native catalog & quota sync |
+| **Web** | **DeepSeek Web** | `deepseek_web` | Dedicated CDP browser launch · read-only analysis & review · anti-resend journal |
+| **Web** | **Gemini Web** | `gemini_web` | Dedicated CDP browser launch · read-only analysis & review · anti-resend journal |
 
 ---
 
 <a id="capabilities"></a>
 
-## ✨ Key Capabilities
+## Engineering Details
 
-### 🔄 Isolated Multi-Account Pools & Resilient Failover
-- **Zero Desktop App Interference**: Connect multiple accounts per executor under `~/.guanjia/native-accounts` without disturbing your desktop logins.
-- **Load-Balanced Routing & Handoff**: Global and per-account concurrency caps, utilization/idle-based rotation, automatic `NOT_SENT` failover, rate-limit cooldown, instant skip on confirmed auth errors, and `sessionHandoff` when an active session hits a wall.
+### Isolated Multi-Account Pools & Load Balancing
+- **Isolated Account Profiles**: Connect multiple accounts per executor under `~/.guanjia/native-accounts` without altering your desktop app login state.
+- **Resilient Scheduling**: Global and per-account concurrency caps, utilization/idle-based routing, automatic `NOT_SENT` failover, rate-limit cooldown, instant skip on confirmed auth failures, and `sessionHandoff`.
 
-### 🛡️ Parallel Write Isolation & 3-Way Safe Merge
-- **Git Repositories**: Snapshots your live workspace (including uncommitted local edits) into a baseline commit and runs writes in a detached **Git worktree** (respecting `.gitignore` and excluding `.butler-workflow*`).
-- **Non-Git Directories**: Runs in a **filtered working copy** (automatically skipping `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `id_rsa*`, `node_modules`, `.venv`, build output dirs, symlinks, and Windows junctions) backed by a temporary bare Git object store for true 3-way conflict detection.
-- **Objective Acceptance Gates**: Define `expectedArtifacts` and `acceptance` rules (`file_contains`, `file_not_empty`, `reply_non_empty`, `reply_contains`, or allowlisted `script` runs with `shell=False`). Changes merge back serially only after passing with zero conflicts — otherwise `task.diff` and `conflict.diff` are preserved.
+### Parallel Write Isolation & 3-Way Safe Merge
+- **Git Repositories**: Snapshots your live workspace (including uncommitted edits) into a baseline commit and executes writes in a detached **Git worktree** (respecting `.gitignore` and excluding `.butler-workflow*`).
+- **Non-Git Directories**: Runs in a **filtered working copy** (skipping `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `id_rsa*`, `node_modules`, `.venv`, build output dirs, symlinks, and Windows junctions) backed by a temporary bare Git object store for 3-way conflict detection.
+- **Objective Acceptance Gates**: Define `expectedArtifacts` and `acceptance` checks (`file_contains`, `file_not_empty`, `reply_non_empty`, `reply_contains`, or allowlisted `script` runs with `shell=False`). Changes merge serially via `git merge-tree --write-tree` only after passing with zero conflicts; conflicts preserve `task.diff` / `conflict.diff`.
 
-### 🔀 Declarative DAG Workflows & 3 Built-in Role Prompts
-- **Built-in DAG Engine (`guanjia_workflow`)**: Express parallel and dependent tasks (`tasks` or `stages`, `deps`, `maxParallel` 1–16) with checkpoint resume (`guanjia_workflow_resume`) and clean cancellation (`guanjia_stop`).
-- **3 Built-in MCP Prompts**:
+### Declarative DAG Engine & 3 Role Prompts
+- **DAG Workflows (`guanjia_workflow`)**: Express parallel and dependent tasks (`tasks` or `stages`, `deps`, `maxParallel` 1–16) with checkpoint resume (`guanjia_workflow_resume`) and cancellation (`guanjia_stop`).
+- **Built-in MCP Prompts**:
   - `guanjia_delegate`: break down, dispatch, and verify a goal end-to-end;
   - `guanjia_investigate`: read-only root-cause investigation with `file:line` call chains;
-  - `guanjia_review`: independent adversarial review outputting `VERDICT: PASS` or `VERDICT: FIX_REQUIRED` with `file:line` and minimal repros.
+  - `guanjia_review`: independent adversarial review outputting `VERDICT: PASS` or `VERDICT: FIX_REQUIRED` with `file:line` evidence.
 
-### 🎛️ Visual Model Priority & Execution Permissions
-Reorder model priority per executor with `↑` / `↓`, tune reasoning effort and context window *(where supported by the executor)*, and switch between **`full`** *(default autonomous)* and **`accept-edits`** *(enforced per each CLI's native permission policy)* right from the panel:
+### Visual Model Priority & Execution Permissions
+Reorder model priority per executor with `↑` / `↓`, tune reasoning effort and context window *(where supported)*, and switch between **`full`** *(default autonomous)* and **`accept-edits`** *(enforced per each CLI's native permission policy)* right from the panel:
 
 <div align="center">
-  <img alt="Guanjia Model Priority and Permissions Dialog (illustration)" src="docs/assets/panel-models.png" width="74%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/panel-models.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/panel-models-light.png">
+  <img alt="Guanjia Model Priority and Permissions Dialog" src="docs/assets/panel-models.png" width="76%">
+</picture>
 </div>
 
 ---
 
 <a id="requirements"></a>
 
-## 📋 Requirements & Security Boundaries
+## Requirements & Security Boundaries
 
 | Dependency | Minimum Version | Purpose |
 | :--- | :--- | :--- |
-| **OS** | **Windows** | Windows-first; CI-tested on `windows-latest` |
+| **OS** | **Windows only** | CI-verified on `windows-latest`; macOS / Linux are not currently supported |
 | **Python** | **3.12+** | Runs the MCP server, SQLite queue scheduler, and local panel |
 | **Node.js** | **22+** | Runs CLI bridges and the web CDP driver (uses native global `WebSocket`) |
 | **Git** | **2.38+** | Worktree isolation snapshots and 3-way safe merge (`git merge-tree --write-tree`) |
 | **Chrome / Edge** | *(Optional)* | Only needed for `deepseek_web` / `gemini_web` executors |
 
-> [!NOTE]
-> **100% Local, Zero Relay Servers**: Guanjia runs strictly under your Windows user account, binds its panel exclusively to `127.0.0.1` with a per-instance action key, and never resells tokens or uploads your code to any third-party server. See [SECURITY.md](SECURITY.md) for isolation boundaries and permission modes.
+> [!IMPORTANT]
+> **Local Execution & Security Boundaries (see [SECURITY.md](SECURITY.md)):**
+> - **100% Local Process Orchestration**: Directly invokes your locally installed official CLIs and dedicated browser profile with zero relay servers; the panel binds strictly to `127.0.0.1` with a per-instance action key.
+> - **File Isolation ≠ OS Sandbox**: Git worktrees and filtered copies isolate task working files, not OS permissions — worker subprocesses still run under your Windows user account. Default execution permission is `full`; switch per executor to `accept-edits` in the panel when stricter restrictions are desired.
+> - **Upstream Terms**: Multi-account rotation and CDP browser automation depend on upstream client and site behavior; please ensure your usage complies with each provider's Terms of Service.
 
 ---
 
 <a id="reference"></a>
 
-## 📚 Technical Reference
+## Technical Reference
 
 <details>
-<summary><b>🏗️ Architecture Overview</b></summary>
+<summary><b>Architecture Overview</b></summary>
 
-```mermaid
-flowchart LR
-    Host["Any stdio MCP Host<br/>Claude Code · Cursor · Codex · Qoder · Antigravity"]
-    MCP["Guanjia MCP<br/>8 Public Tools · Guides · Anti-Recursion"]
-    Panel["Control Panel<br/>127.0.0.1:18765"]
-    Queue["SQLite Queue &<br/>Isolated Account Pool"]
-    Safe["Isolated Workcopy<br/>+ Auto Acceptance & 3-Way Merge"]
-    Fleet["9 Local CLI + 2 Web Executors<br/>Codex · Antigravity · Qoder · WorkBuddy · ZCode · CatPaw · DeepSeek · Gemini"]
-
-    Host <-->|"stdio MCP"| MCP
-    Panel <-->|"loopback HTTP"| Queue
-    MCP --> Queue
-    Queue --> Safe
-    Safe --> Fleet
-```
+<br/>
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/arch-en-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/arch-en-light.png">
+  <img alt="Guanjia System Architecture Overview" src="docs/assets/arch-en-dark.png" width="100%">
+</picture>
+</div>
 
 </details>
 
 <details>
-<summary><b>🔧 8 Public MCP Tools, Resources & Prompts</b></summary>
+<summary><b>8 Public MCP Tools, Resources & Prompts</b></summary>
 
 ### Public Tools
 | Tool | Purpose |
@@ -289,7 +284,7 @@ flowchart LR
 </details>
 
 <details>
-<summary><b>⚙️ Run from Source, Panel Daemon, Autostart & Environment Variables</b></summary>
+<summary><b>Run from Source, Panel Daemon, Autostart & Environment Variables</b></summary>
 
 ### Option 2: Run Directly from Source (without `pip install`)
 ```json
@@ -335,7 +330,7 @@ python -X utf8 bin/launch_mcp.py --autostart off
 </details>
 
 <details>
-<summary><b>🧪 Development & Testing</b></summary>
+<summary><b>Development & Testing</b></summary>
 
 ```bash
 python -m pip install -e ".[dev]"
@@ -348,6 +343,6 @@ python -X utf8 -m pytest
 
 <div align="center">
 
-**[MIT License](LICENSE)** · Built for developers who want their AI subscriptions working together instead of hitting rate limits alone.
+**[MIT License](LICENSE)** · Local Multi-Executor MCP Orchestration Plane for Windows
 
 </div>

@@ -79,7 +79,7 @@
     <!-- Bottom summary -->
     <rect x="20" y="264" width="328" height="66" rx="10" fill="#161A24" stroke="#23293A"/>
     <text x="36" y="290" fill="#E2E8F0" font-size="13" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">核心：换油箱，不断电但仍单线程</text>
-    <text x="36" y="313" fill="#94A3B8" font-size="12" font-family="'PingFang SC','Microsoft YaHei',sans-serif">只转发模型 API，不派小弟并行干活或合并代码</text>
+    <text x="36" y="313" fill="#94A3B8" font-size="12" font-family="'PingFang SC','Microsoft YaHei',sans-serif">只转发模型 API，不负责任务拆解与并发合回</text>
   </g>
 
   <!-- Card 3: Guanjia (Highlighted) -->
@@ -89,7 +89,7 @@
     <text x="38" y="36" text-anchor="middle" fill="#0B0D13" font-size="16" font-weight="800" font-family="'PingFang SC','Microsoft YaHei',sans-serif">管</text>
     <text x="62" y="38" fill="#FFFFFF" font-size="20" font-weight="800" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">Guanjia 管家</text>
     <rect x="248" y="19" width="96" height="24" rx="12" fill="#10B981" fill-opacity="0.18" stroke="#10B981" stroke-opacity="0.5"/>
-    <text x="296" y="35" text-anchor="middle" fill="#34D399" font-size="11.5" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">AI 带施工队</text>
+    <text x="296" y="35" text-anchor="middle" fill="#34D399" font-size="11.5" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">MCP 编排层</text>
     <text x="24" y="64" fill="#CBD5E1" font-size="13.5" font-weight="500" font-family="'PingFang SC','Microsoft YaHei',sans-serif">不换 IDE：只聊 1 个主 AI，它替你管全队</text>
     <line x1="24" y1="80" x2="344" y2="80" stroke="#263147"/>
 
@@ -116,6 +116,6 @@
     <!-- Bottom summary -->
     <rect x="20" y="264" width="328" height="66" rx="10" fill="#122126" stroke="#1E4D40"/>
     <text x="36" y="290" fill="#34D399" font-size="13" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">核心：不换工具，1 个 AI 自动管 N 个 AI</text>
-    <text x="36" y="313" fill="#CBD5E1" font-size="12" font-family="'PingFang SC','Microsoft YaHei',sans-serif">多号轮转 + Worktree 防改烂 + 跑通测试才合回</text>
+    <text x="36" y="313" fill="#CBD5E1" font-size="12" font-family="'PingFang SC','Microsoft YaHei',sans-serif">多账号轮转 · Worktree 隔离 · 跑通测试再合回</text>
   </g>
 </svg>
