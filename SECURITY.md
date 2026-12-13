@@ -10,11 +10,16 @@ Some adapters use the official client's local installation or isolated profile
 data under `native-accounts` to start a session. These integrations depend on
 the installed client version.
 
-Guanjia keeps connected CLI accounts under its `native-accounts` data directory.
-The web executors use a dedicated Chrome or Edge profile. For parallel workflow
-tasks, Git worktrees or filtered copies isolate working files. The copy filter
-skips common secret files and the executors still run with your Windows account's
-filesystem and network permissions.
+Guanjia keeps connected CLI accounts under its `native-accounts` data directory
+(default `~/.guanjia`). Keep `GUANJIA_DATA_DIR` under your private Windows user
+profile rather than a shared or public folder, as credential files rely on
+Windows user-directory permissions. By default Guanjia does not restrict
+workspace paths; configure `<GUANJIA_DATA_DIR>/mcp-allowed-roots.json` or
+`GUANJIA_ALLOWED_ROOTS` if you want to limit which directories executors may
+target. The web executors use a dedicated Chrome or Edge profile. For parallel
+workflow tasks, Git worktrees or filtered copies isolate working files. The copy
+filter skips common secret files and the executors still run with your Windows
+account's filesystem and network permissions.
 
 ## Panel and execution permissions
 
@@ -27,6 +32,7 @@ open the panel, select the CLI executor and save **允许编辑** (`accept-edits
 under its permission settings. The executor determines the precise prompts and
 restrictions for that mode.
 
-Report suspected vulnerabilities privately through the maintainer's GitHub
-contact channels. Include the Guanjia and executor versions and keep credentials
-and complete logs out of the report.
+Report suspected vulnerabilities privately via GitHub Security Advisories
+(`https://github.com/bystery/guanjia/security/advisories/new`). Include the
+Guanjia and executor versions and keep credentials and complete logs out of the
+report.

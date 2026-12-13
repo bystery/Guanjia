@@ -21,8 +21,19 @@ ORDER_REQUIRED = ("runId", "turnId", "requestId", "round", "cwd", "promptFile", 
 _PY_INTERPRETERS = frozenset({"python", "python3", "py"})
 _NODE_SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs")
 _MODULE_NAME_RE = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$")
+_ALLOWED_PY_MODULES = frozenset({
+    "pytest",
+    "unittest",
+    "py_compile",
+    "compileall",
+    "doctest",
+    "mypy",
+    "ruff",
+    "flake8",
+})
 _SCRIPT_FORMS = (
-    "python|python3|py -m <module> [args]（module 如 pytest/unittest.case）；"
+    "python|python3|py -m <module> [args]（仅限白名单测试/检查模块："
+    "pytest/unittest/py_compile/compileall/doctest/mypy/ruff/flake8）；"
     "python|python3|py <.py 脚本> [args]；"
     "node --check <.js/.mjs/.cjs 脚本>；node <.js/.mjs/.cjs 脚本>"
 )
@@ -254,8 +265,8 @@ def script_argv(cmd, cwd=None, allowed_paths=None) -> tuple[list[str] | None, st
             if len(tokens) < 3:
                 return None, "-m 后须给模块名"
             module = tokens[2]
-            if not _MODULE_NAME_RE.fullmatch(module):
-                return None, f"模块名非法（须形如 pytest 或 unittest.case）: {module}"
+            if not _MODULE_NAME_RE.fullmatch(module) or module.split(".", 1)[0] not in _ALLOWED_PY_MODULES:
+                return None, f"模块不在允许白名单内（仅支持 {', '.join(sorted(_ALLOWED_PY_MODULES))}）: {module}"
             arg_tokens = tokens[3:]
             interpreter, error = _python_exe(tokens[0], cwd)
             if error:
