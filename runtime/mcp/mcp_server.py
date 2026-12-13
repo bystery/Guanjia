@@ -456,12 +456,12 @@ def _gui_python_executable() -> Path:
     return exe
 
 
-def panel_main(*, open_browser: bool = False) -> int:
+def panel_main(*, open_browser: bool = True) -> int:
     _ensure_stdio_streams()
     setup_probe.run(apply=True)
     picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context))
     print(f"管家面板已启动：{picker.url}" if not reused else f"复用管家面板：{picker.url}", flush=True)
-    if open_browser:
+    if open_browser and os.environ.get("GUANJIA_PANEL_NO_OPEN") != "1":
         _open_panel_url(picker.url)
     if not reused:
         try:

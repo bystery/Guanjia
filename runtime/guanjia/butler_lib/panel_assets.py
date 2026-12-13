@@ -35,7 +35,11 @@ def app_version() -> str:
 
 
 def default_panel_entry() -> Path:
-    return Path(__file__).resolve().parents[2] / "mcp" / "panel" / "index.html"
+    here = Path(__file__).resolve()
+    repo_candidate = here.parents[2] / "mcp" / "panel" / "index.html"
+    if repo_candidate.is_file():
+        return repo_candidate
+    return here.parents[1] / "runtime" / "mcp" / "panel" / "index.html"
 
 
 def panel_js_paths(entry: Path) -> list[Path]:

@@ -398,7 +398,7 @@ class McpAndWorkflowTests(unittest.TestCase):
             os.environ, {**cleared, "GUANJIA_HOST": "auto"}
         ):
             self.assertEqual(runtime_config.host_identity(), {"host": "standalone", "hostSource": "unknown"})
-            with patch.dict(os.environ, {"QODER_PLUGIN_ROOT": r"C:\Users\abyss\.qoder-cn\plugins\cache\guanjia\1.2.0"}):
+            with patch.dict(os.environ, {"QODER_PLUGIN_ROOT": r"C:\Users\demo\.qoder-cn\plugins\cache\guanjia\1.2.0"}):
                 self.assertEqual(runtime_config.host_identity(), {"host": "qoder_cn", "hostSource": "launcher_env"})
             runtime_config.observe_client({"name": "qodercli-sdk-bridge"})
             self.assertEqual(runtime_config.host_identity(), {"host": "qoder_cn", "hostSource": "mcp_client"})

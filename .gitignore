@@ -2,6 +2,9 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+build/
+dist/
+*.egg-info/
 
 # Runtime state: run journals, receipts, isolated work copies
 runs/
@@ -24,8 +27,13 @@ id_rsa*
 AGENTS.md
 .qoder/
 
+# Local personal launcher shortcuts
+启动管家.bat
+停止管家.bat
+
 # OS / editor noise
 .DS_Store
 Thumbs.db
+*.lnk
 .idea/
 .vscode/
