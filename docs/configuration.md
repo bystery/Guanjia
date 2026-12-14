@@ -1,6 +1,6 @@
 # 进阶配置、运维与排查
 
-[← 返回首页](../README.md) · [English](en/configuration.md)
+[← 返回首页](../README.md)
 
 ## 环境要求
 
@@ -46,6 +46,18 @@ python -X utf8 bin/launch_mcp.py --autostart on
 python -X utf8 bin/launch_mcp.py --autostart status
 python -X utf8 bin/launch_mcp.py --autostart off
 ```
+
+### 首次一键部署引导
+
+```bash
+# 已安装到 PATH
+guanjia-first-run
+
+# 等价写法：未安装时从仓库根目录源码直启
+python -X utf8 bin/launch_mcp.py --first-run
+```
+
+两者完全等价，**二选一、只需在首次一键部署时显式运行一次**：探测本机 CLI / Node / 浏览器路径，只读扫描并导入本机已登录的官方 CLI 凭证（不修改原客户端配置），输出 `readyToDispatch` / `needsSetup` / `advancedAndPanel` 三段式就绪报告。平时启动 `guanjia-mcp` 或面板**不会触发**该流程。
 
 ---
 

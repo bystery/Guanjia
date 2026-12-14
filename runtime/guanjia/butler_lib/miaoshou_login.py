@@ -14,7 +14,9 @@ import uuid
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import SplitResult, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request, build_opener
+
+from .backend_runtime import NoRedirect
 
 from .account_login import (
     BrowserLogin,
@@ -32,13 +34,6 @@ _ALLOWED_CALLBACK_HOSTS = _ALLOWED_AUTH_HOSTS | frozenset(("ai.catpaw.meituan.co
 _LOGIN_TIMEOUT_S = 540.0
 _POLL_INTERVAL_S = 1.5
 _MAX_CALLBACK_BYTES = 65536
-
-
-class NoRedirect(HTTPRedirectHandler):
-    """Fail fast on unexpected HTTP redirects instead of following auth links blindly."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise HTTPError(req.full_url, code, msg, headers, fp)
 
 
 def home(entry: dict) -> Path | None:

@@ -23,6 +23,7 @@ Issues = "https://github.com/bystery/guanjia/issues"
 [project.scripts]
 guanjia-mcp = "runtime.mcp.mcp_server:cli_main"
 guanjia-panel = "runtime.mcp.mcp_server:panel_main"
+guanjia-first-run = "runtime.mcp.mcp_server:first_run_main"
 
 [tool.setuptools]
 packages = ["runtime.mcp", "runtime.guanjia.drivers", "runtime.guanjia.bridges", "butler_lib", "butler_lib.web_browser"]

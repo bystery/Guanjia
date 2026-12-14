@@ -27,6 +27,52 @@ _INTERNAL_IGNORE_DIRS = {
 _OUTPUT_IGNORE_DIRS = {"runs", "dist", "build", "out", "target", "coverage"}
 _COPY_IGNORE_DIRS = _INTERNAL_IGNORE_DIRS | _OUTPUT_IGNORE_DIRS
 _SENSITIVE_COPY_FILES = (".env", ".env.*", "*.pem", "*.key", "*.pfx", "*.p12", "id_rsa*")
+_DEFAULT_MAX_COPY_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+_DEFAULT_MAX_COPY_FILES = 50_000
+_MIN_FREE_MARGIN_BYTES = 512 * 1024 * 1024  # 512 MiB
+
+
+def _copy_budget() -> tuple[int, int]:
+    max_bytes = int(os.environ.get("GUANJIA_WORKCOPY_MAX_BYTES", str(_DEFAULT_MAX_COPY_BYTES)))
+    max_files = int(os.environ.get("GUANJIA_WORKCOPY_MAX_FILES", str(_DEFAULT_MAX_COPY_FILES)))
+    return max(1, max_bytes), max(1, max_files)
+
+
+def _check_copy_budget(source: Path, dest_parent: Path) -> None:
+    """Pre-flight size/count & free-space check for non-git full-copy workcopies."""
+    max_bytes, max_files = _copy_budget()
+    total_bytes = 0
+    total_files = 0
+    for directory, dirs, files in os.walk(source):
+        excluded = _copy_ignore(source, directory, [*dirs, *files])
+        dirs[:] = [name for name in dirs if name not in excluded]
+        for name in files:
+            if name in excluded:
+                continue
+            total_files += 1
+            if total_files > max_files:
+                raise RuntimeError(
+                    f"E_WORKCOPY_TOO_LARGE: non-git source {source} exceeds {max_files} files"
+                )
+            try:
+                total_bytes += (Path(directory) / name).stat().st_size
+            except OSError:
+                continue
+            if total_bytes > max_bytes:
+                raise RuntimeError(
+                    f"E_WORKCOPY_TOO_LARGE: non-git source {source} exceeds {max_bytes} bytes"
+                )
+    probe = dest_parent if dest_parent.exists() else dest_parent.parent
+    try:
+        free_bytes = shutil.disk_usage(probe).free
+    except OSError:
+        return
+    needed = total_bytes * 2 + _MIN_FREE_MARGIN_BYTES
+    if free_bytes < needed:
+        raise RuntimeError(
+            f"E_WORKCOPY_TOO_LARGE: insufficient disk space on {probe} "
+            f"(free={free_bytes}, needed>={needed})"
+        )
 
 
 def wc_ignore(directory, names, *, include_output_dirs: bool = False) -> set:
@@ -292,6 +338,8 @@ class Workspace:
             self.directory.mkdir()
 
     def prepare(self) -> tuple[dict, str]:
+        if self.git_root is None:
+            _check_copy_budget(self.source, self.directory.parent)
         self._create_directory()
         try:
             if self.git_root is not None:

@@ -9,9 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .backend_runtime import (JsonLineSession, LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED,
+from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED,
                               NativeTurnFiles, hidden_console_kwargs, native_path, redact,
                               reply_fields, same_path, verify_project)
+from .child_rpc import ChildRpcSession
 from .executor_contract import model_scoped_only
 from .dispatch_contract import (COMPLETED, NOT_SENT, QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN,
                                 normalize_model_id)
@@ -127,91 +128,79 @@ def quota_fields(data: dict, *, before_send: bool = False, native_active: bool =
     return fields
 
 
-class Acp:
+class Acp(ChildRpcSession):
     def __init__(self, command: list, cwd: Path, env: dict, io_log: Path):
         child = popen(
             command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
             **hidden_console_kwargs(),
         )
-        self.transport = JsonLineSession(child, io_log)
-        self.seq = 0
         self.denied_permissions: list = []
+        super().__init__(
+            child,
+            io_log,
+            server_handlers={"session/request_permission": self._handle_permission},
+            include_jsonrpc_on_reply=True,
+            unsupported_message="Unsupported by Butler",
+        )
+
+    def _handle_permission(self, frame: dict) -> dict:
+        params = frame.get("params") or {}
+        options = params.get("options") or []
+        allowed = next((option.get("optionId") for option in options
+                        if isinstance(option, dict) and option.get("kind") == "allow_once"
+                        and option.get("optionId")), None)
+        outcome = ({"outcome": "selected", "optionId": allowed}
+                   if getattr(self, "permission_access", None) == "full" and allowed
+                   else {"outcome": "cancelled"})
+        if outcome == {"outcome": "cancelled"}:
+            tool_call = params.get("toolCall") or {}
+            self.denied_permissions.append(
+                {key: tool_call[key] for key in ("name", "title") if tool_call.get(key)}
+            )
+        return {"outcome": outcome}
 
     def stderr_tail(self) -> str:
-        return self.transport.stderr_preview()
-
-    def _send(self, message):
-        self.transport.send({"jsonrpc": "2.0", **message})
+        return self.stderr_preview()
 
     def call(self, method, params, *, timeout: int | None = SESSION_RPC_TIMEOUT_S,
              observe=None, request_cancel=None):
         """单次 JSON-RPC 传输等待。timeout=None 无截止（完成驱动，等原生终态）；
         用户取消经 request_cancel 转发，取消后只留 CANCEL_GRACE_SECONDS 收尾窗口。"""
-        self.seq += 1
-        request_id = self.seq
-        self._send({"id": request_id, "method": method, "params": params})
         deadline = None if timeout is None else time.monotonic() + timeout
-        cancelling = False
-        while True:
-            if observe:
-                observe(None)
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if request_cancel and not cancelling and request_cancel():
-                cancelling = True
-                deadline = time.monotonic() + CANCEL_GRACE_SECONDS
-                remaining = CANCEL_GRACE_SECONDS
-            if remaining is not None and remaining <= 0:
-                if cancelling:
-                    raise AcpError("ACP 取消终态未确认")
-                raise AcpWaitTimeout(f"{method} 响应超时", method)
-            try:
-                msg = self.transport.receive(timeout=0.25 if remaining is None else min(0.25, remaining))
-            except queue.Empty:
-                continue
-            if msg is None:
-                tail = self.stderr_tail()
-                raise AcpError(f"ACP 连接已断开（stderr={tail[-300:]}）" if tail else "ACP 连接已断开")
-            if "method" in msg:
-                if "id" in msg:
-                    if msg["method"] == "session/request_permission":
-                        params = msg.get("params") or {}
-                        options = params.get("options") or []
-                        allowed = next((option.get("optionId") for option in options
-                                        if isinstance(option, dict) and option.get("kind") == "allow_once"
-                                        and option.get("optionId")), None)
-                        outcome = ({"outcome": "selected", "optionId": allowed}
-                                   if getattr(self, "permission_access", None) == "full" and allowed
-                                   else {"outcome": "cancelled"})
-                        if outcome == {"outcome": "cancelled"}:
-                            tool_call = params.get("toolCall") or {}
-                            self.denied_permissions.append(
-                                {key: tool_call[key] for key in ("name", "title")
-                                 if tool_call.get(key)})
-                        self._send({"id": msg["id"], "result": {"outcome": outcome}})
-                    else:
-                        self._send({"id": msg["id"], "error": {"code": -32601, "message": "Unsupported by Butler"}})
-                elif observe:
-                    observe(msg)
-                continue
-            if msg.get("id") != request_id:
-                continue
-            if "error" in msg:
-                error = msg["error"]
-                if isinstance(error, dict):
-                    raise AcpError(f"{method}: {redact(error.get('message'))}",
-                                   error.get("data"), code=error.get("code"))
-                raise AcpError(f"{method}: failed")
-            result = msg.get("result")
-            if not isinstance(result, dict):
-                raise AcpError(f"{method}: 缺少结构化回执")
-            return result
+
+        def _on_closed(_detail: str | None) -> Exception:
+            tail = self.stderr_tail()
+            return AcpError(f"ACP 连接已断开（stderr={tail[-300:]}）" if tail else "ACP 连接已断开")
+
+        def _on_rpc_error(error) -> Exception:
+            if isinstance(error, dict):
+                return AcpError(f"{method}: {redact(error.get('message'))}",
+                                error.get("data"), code=error.get("code"))
+            return AcpError(f"{method}: failed")
+
+        return super().call(
+            method,
+            params,
+            deadline=deadline,
+            poll_interval_s=0.25,
+            on_notification=observe,
+            on_tick=(lambda: observe(None)) if observe else None,
+            request_cancel=request_cancel,
+            cancel_grace_s=CANCEL_GRACE_SECONDS,
+            on_timeout=lambda cancelling: (
+                AcpError("ACP 取消终态未确认") if cancelling else AcpWaitTimeout(f"{method} 响应超时", method)
+            ),
+            on_closed=_on_closed,
+            on_rpc_error=_on_rpc_error,
+            on_invalid_result=lambda _frame: AcpError(f"{method}: 缺少结构化回执"),
+        )
 
     def cancel(self, session_id):
-        self._send({"method": "session/cancel", "params": {"sessionId": session_id}})
+        self.send_rpc({"method": "session/cancel", "params": {"sessionId": session_id}})
 
     def close(self):
-        self.transport.close(grace=5)
+        super().close(grace=5)
 
 
 def _project_path(client: Acp, native: str, cwd: Path) -> str | None:

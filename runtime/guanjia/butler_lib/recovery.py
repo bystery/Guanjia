@@ -118,7 +118,7 @@ def reconcile_uncertain_web_runs(root: Path, *, now: float | None = None) -> dic
     report = {"examined": 0, "reconciled": 0, "errors": 0}
     cutoff = now - _WEB_RECONCILE_WINDOW_S
     for row in rows:
-        if row["backend"] not in ("deepseek_web", "gemini_web"):
+        if row["backend"] not in dispatch_contract.DIRECT_WEB_BACKENDS:
             continue
         finished_at = row["finished_at"] or row["updated_at"] or 0.0
         if finished_at < cutoff:

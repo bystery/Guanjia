@@ -23,10 +23,6 @@
 </p>
 
 <p>
-  <b>简体中文</b> &nbsp;·&nbsp; <a href="README_en.md">English</a>
-</p>
-
-<p>
   <a href="#action">派工流水线</a> &nbsp;·&nbsp;
   <a href="#quickstart">快速上手</a> &nbsp;·&nbsp;
   <a href="#vs">定位对比</a> &nbsp;·&nbsp;
@@ -73,6 +69,24 @@
 > [!NOTE]
 > 需要 **Windows** 环境、**Python 3.12+**、**Node.js 22+**、**Git 2.38+**，以及至少一个本机已安装的官方目标 CLI（使用网页执行者需 Chrome 或 Edge）。
 
+### 方式一：发给你的 AI，一句话全自动部署（推荐）
+
+把下面这段话原样复制，发给你正在使用的任意本地 AI 脚手架（Claude Code / Cursor / Codex / Antigravity / Qoder / WorkBuddy / ZCode），剩下的交给它：
+
+```text
+请帮我把 Guanjia（本机多执行者 MCP 编排服务）部署到我这台 Windows 电脑上：
+1. 检查环境：Windows + Python 3.12+ / Node.js 22+ / Git 2.38+，然后克隆 https://github.com/bystery/guanjia.git 并执行 python -m pip install .（若不便全局安装，则直接用仓库内的 bin/launch_mcp.py 源码直启）。
+2. 把 guanjia 注册到你当前宿主的 stdio MCP 配置，command 优先写 guanjia-mcp.exe 的绝对路径，找不到则写 python -X utf8 <仓库绝对路径>/bin/launch_mcp.py。
+3. 显式运行一次 guanjia-first-run（未安装到 PATH 时用 python -X utf8 bin/launch_mcp.py --first-run），让它探测本机已安装的 CLI 并复用我已登录的官方 CLI 账号凭证（只读导入，绝不修改原客户端配置），然后按它返回的 readyToDispatch / needsSetup / advancedAndPanel 三组结果向我汇报：
+   1) 当前可直接派工的：列出已就绪的执行者、自动导入的账号与默认推荐模型，提醒我重载 MCP / 新开对话后即可派工，并附一句示例指令；
+   2) 当前需要安装或补充登录的：区分「本机尚未安装的 CLI」和「已安装但待登录 / 待拉起调试浏览器的执行者」，并问我要不要顺手帮我安装；
+   3) 高级功能 & Web 控制面板：给出 http://127.0.0.1:18765/ 的入口（可用 guanjia_panel 工具或 guanjia-panel 命令打开），简列多账号隔离池轮转容灾、5h/周额度探测、模型优先级与思考档/权限策略、并发槽位上限、guanjia_workflow DAG 编排。
+不要堆砌原始 JSON，也不要跳过第 3 步。
+```
+
+<details>
+<summary>手动安装与配置步骤（备选）</summary>
+
 ### 1. 安装
 
 ```bash
@@ -106,6 +120,8 @@ python -m pip install .
 - 或在终端前台独立运行 `guanjia-panel`（后台常驻与开机自启见 [进阶配置、运维与排查](docs/configuration.md)）。
 
 在面板中登录本机官方 CLI 账号（或点击拉起网页专用调试浏览器）、排好模型优先级与并发上限，回到原聊天窗口即可开始派工。
+
+</details>
 
 ---
 

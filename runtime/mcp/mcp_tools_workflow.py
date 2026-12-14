@@ -396,7 +396,7 @@ def _task_monitors(state_dir: Path, tasks: dict, previous_summary: int, runner: 
     return [
         {"taskId": tid, "runId": task.get("run_id"),
          "completionMonitor": watch_command(
-             "watch_hidden.py", "--workflow", state_dir, tid, previous_summary,
+             "watch_workflow.py", "--task", state_dir, tid, previous_summary,
              task.get("run_id") or "", *runner, task["status"] if resuming else "",
          )}
         for tid, task in tasks.items()

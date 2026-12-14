@@ -423,12 +423,12 @@ def _turn_cfg(prompt: str, cwd: Path, run_dir: Path, home: Path, native_home: Pa
               entry: dict, provider: str, model: str, start_plan, profile: dict,
               timeout_s: int | None, permission: str, *, resume=None, progress=False) -> dict:
     """_run/_managed_run 共用的驱动 cfg 组装（唯一事实源）；managed 追加续聊与进度键。"""
+    ensure_credential_secret(home)
     files = NativeTurnFiles(run_dir)
     cfg = {"cwd": str(cwd), "prompt": prompt, "model": model, "providerId": provider,
            "dataBaseDir": str(home), "runDir": str(run_dir), "reasoningLevel": profile.get("effort"),
            "turnTimeoutMs": None if timeout_s is None else timeout_s * 1000,
            "zcodePath": ZCODE_CJS.require(), "electronBin": ZCODE_ELECTRON.require(),
-           "credentialSecret": ensure_credential_secret(home),
            "seedFiles": list(ZCODE_SEED_FILES), "permissionMode": permission,
            "permissionAccess": profile.get("access", "accept-edits"), "startPlan": start_plan}
     if resume:
@@ -752,6 +752,8 @@ def _quota(entry: dict, *, plan_only: bool = False) -> dict:
                                 creationflags=NO_WINDOW,
                                 env={**os.environ, **credential_secret_env(home)})
         value = json.loads(result.stdout)
+        if not isinstance(value, dict):
+            raise ValueError(f"zcode_quota returned {type(value).__name__}")
         if plan_only and value.get("status") in ("observed", "no_plan"):
             _remember_plan(entry, value)
         return value

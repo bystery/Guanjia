@@ -52,8 +52,40 @@ PICKER_PAGE = Path(__file__).with_name("panel") / "index.html"
 BASE_DIR = Path(runtime_config.__file__).resolve().parents[1]
 
 
+_SERVER_LOGGER = None
+
+
+def _server_logger():
+    global _SERVER_LOGGER
+    if _SERVER_LOGGER is not None:
+        return _SERVER_LOGGER
+    import logging
+    from logging.handlers import RotatingFileHandler
+
+    logger = logging.getLogger("guanjia.mcp.server")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    try:
+        log_path = runtime_config.data_dir() / "server.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(log_path, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        logger.addHandler(handler)
+    except OSError:
+        return None
+    _SERVER_LOGGER = logger
+    return _SERVER_LOGGER
+
+
 def _log(*args) -> None:
-    print("[guanjia-mcp]", *(redact(str(arg)) for arg in args), file=sys.stderr, flush=True)
+    message = "[guanjia-mcp] " + " ".join(redact(str(arg)) for arg in args)
+    logger = _server_logger()
+    if logger is not None:
+        try:
+            logger.info(message)
+        except OSError:
+            pass
+    print(message, file=sys.stderr, flush=True)
 
 
 def _detached_popen_kwargs(extra_env: dict | None = None, *, worker_role: bool = True) -> dict:
@@ -237,12 +269,8 @@ TOOLS = [
 ]
 
 
-def _tool_status_visible(args: dict) -> dict:
-    return _tool_status(_context, args)
-
-
 _TOOL_HANDLERS = {
-    "guanjia_status": _tool_status_visible,
+    "guanjia_status": partial(_tool_status, _context),
     "guanjia_panel": partial(_tool_panel, _context),
     "guanjia_dispatch": partial(_tool_dispatch, _context),
     "guanjia_result": partial(_tool_result, _context),
@@ -330,7 +358,7 @@ def _tools_call(params) -> dict:
         if exc.extra:
             payload.update(exc.extra)
     except Exception as exc:
-        print(redact(traceback.format_exc()), file=sys.stderr, end="")
+        _log(f"tool {name} crashed:\n{traceback.format_exc()}")
         payload = {"error": "E_TOOL_EXCEPTION",
                    "detail": f"{name}: {type(exc).__name__}: {redact(str(exc))}", "isError": True}
     payload = dict(payload) if isinstance(payload, dict) else {"payload": payload}
@@ -455,6 +483,15 @@ def _gui_python_executable() -> Path:
         if pythonw.is_file():
             return pythonw
     return exe
+
+
+def first_run_main() -> int:
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    from butler_lib import first_run
+
+    print(json.dumps(first_run.run(), ensure_ascii=False, separators=(",", ":")), flush=True)
+    return 0
 
 
 def panel_main(*, open_browser: bool = True) -> int:

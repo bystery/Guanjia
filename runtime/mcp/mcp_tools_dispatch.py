@@ -17,7 +17,6 @@ from butler_lib import (
     parent_chain,
     process_identity,
     queue_store,
-    recovery,
     runs_store,
     runtime_config,
 )
@@ -170,7 +169,6 @@ def _inherit_continue_from(ctx: McpContext, args: dict) -> tuple[dict, dict | No
         )
     root = ctx.runs_root()
     require_run_scope(root, run_id, args, strict_owner=True)
-    recovery.settle_runs(root, run_ids=[run_id])
     if "sessionHandoff" in args and type(args["sessionHandoff"]) is not bool:
         raise _ToolError("E_MANAGED_OPTIONS", "sessionHandoff 必须为布尔值")
     handoff = args.get("sessionHandoff") is True
@@ -417,7 +415,7 @@ def _dispatch_response(order: dict, *, queue_verdict: dict | None = None) -> dic
 
 def _completion_monitor(order: dict) -> dict:
     return {
-        **watch_command("watch_hidden.py", runtime_config.data_dir(), order["runId"], order["requestId"]),
+        **watch_command("watch_workflow.py", "--run", runtime_config.data_dir(), order["runId"], order["requestId"]),
         "watchdogSeconds": runtime_config.completion_watchdog_seconds(),
         "autoConfirm": True,
         "liveness": {"checkIntervalSeconds": 20,

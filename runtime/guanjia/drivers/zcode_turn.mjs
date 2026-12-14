@@ -20,9 +20,18 @@ control.on('line', line => {
     signalCancel(CANCEL);
   } else console.error('ZCode driver received an unknown control message');
 });
+function loadCredentialSecret(dataBaseDir) {
+  if (!dataBaseDir) return null;
+  const secretPath = join(dataBaseDir, '.zcode', 'v2', '.credential-secret');
+  if (!existsSync(secretPath)) return null;
+  const value = readFileSync(secretPath, 'utf-8').trim();
+  return /^[A-Za-z0-9]{32,}$/.test(value) ? value : null;
+}
+
+const credentialSecret = loadCredentialSecret(cfg.dataBaseDir);
 // 凭据编解码在驱动进程内也会发生（startPlanHost 读原生 token）：本进程同样注入独立 secret。
-if (typeof cfg.credentialSecret === 'string' && cfg.credentialSecret) {
-  process.env.ZCODE_CREDENTIAL_SECRET = cfg.credentialSecret;
+if (credentialSecret) {
+  process.env.ZCODE_CREDENTIAL_SECRET = credentialSecret;
 }
 const t0 = Date.now();
 // 完成驱动：turnTimeoutMs 为 null/缺省 → 无任务级截止，等原生完成事件；
@@ -43,15 +52,15 @@ const PERMISSION_MODE = cfg.permissionMode || 'yolo'; // yolo=owned 隔离实例
 const PERMISSION_MODE_ALLOWED = ['yolo', 'build'];
 const ZCODE_SEED_FILES = cfg.seedFiles || ['provider_config.json', 'config.json', 'credentials.json', 'onboarding-record.json'];
 function preflight() {
-  if (!cfg.credentialSecret) {
-    return { ok: false, reason: 'ZCODE_CREDENTIAL_SECRET 未注入：拒绝按本机路径派生凭据密钥',
+  if (!cfg.dataBaseDir) {
+    return { ok: false, reason: 'cfg.dataBaseDir 缺失 —— yolo 仅允许 owned 隔离数据根，拒绝落到用户 ~/.zcode 实例' };
+  }
+  if (!credentialSecret) {
+    return { ok: false, reason: '隔离数据根缺少合法的 .credential-secret：拒绝按本机路径派生凭据密钥',
       errorCode: 'E_ACCOUNT_AUTH_REQUIRED' };
   }
   if (!PERMISSION_MODE_ALLOWED.includes(PERMISSION_MODE)) {
     return { ok: false, reason: `权限档非法：'${PERMISSION_MODE}' 不在允许集 ${JSON.stringify(PERMISSION_MODE_ALLOWED)}` };
-  }
-  if (!cfg.dataBaseDir) {
-    return { ok: false, reason: 'cfg.dataBaseDir 缺失 —— yolo 仅允许 owned 隔离数据根，拒绝落到用户 ~/.zcode 实例' };
   }
   const isolatedV2 = join(cfg.dataBaseDir, '.zcode', 'v2');
   const missing = ZCODE_SEED_FILES.filter((f) => !existsSync(join(isolatedV2, f)));
@@ -99,7 +108,7 @@ try {
     reasoningLevel: cfg.reasoningLevel || null, permissionMode: PERMISSION_MODE,
     permissionAccess: cfg.permissionAccess || 'accept-edits',
     dataBaseDir: cfg.dataBaseDir,
-    credentialSecret: cfg.credentialSecret || null,
+    credentialSecret: credentialSecret || null,
     runDir: cfg.runDir,
     resumeSessionId: cfg.resumeSessionId || null,
     onEvent: observe,

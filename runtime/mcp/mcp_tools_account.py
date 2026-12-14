@@ -245,8 +245,10 @@ def _tool_quota_refresh_all(args: dict) -> dict:
 
 
 def _picker_start_browser(args: dict) -> dict:
+    from butler_lib.dispatch_contract import DIRECT_WEB_BACKENDS
+
     route = backend_name(args.get("backend"))
-    if route not in ("deepseek_web", "gemini_web"):
+    if route not in DIRECT_WEB_BACKENDS:
         raise ValueError("仅网页执行者可以打开浏览器")
     if os.name != "nt":
         raise ValueError("外部浏览器启动目前仅支持 Windows")

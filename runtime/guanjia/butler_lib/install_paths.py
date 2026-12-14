@@ -75,13 +75,6 @@ def _version_sort_key(path: Path) -> tuple:
     )
 
 
-def _file_version_key(path: str) -> tuple[int, ...]:
-    version = windows_file_version(path)
-    if not version:
-        return ()
-    return tuple(int(part) for part in version.split(".") if part.isdigit())
-
-
 @lru_cache(maxsize=32)
 def _cli_version_key(path: str, _modified: int, _size: int, arg: str) -> tuple:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -181,7 +174,6 @@ class InstallPath:
     candidate_globs: tuple[tuple[Path, str], ...] = ()
     windows_product: tuple[str, str] | None = None
     msix_product: tuple[str, str] | None = None
-    prefer_newest: bool = False
     version_arg: str | None = None
 
     def explicit(self) -> str | None:
@@ -234,7 +226,7 @@ class InstallPath:
             verified = _existing(explicit)
             return self._report(verified or explicit, "explicit", verified is not None)
         saved_path = _existing(saved.get(self.key))
-        if self.version_arg or self.prefer_newest:
+        if self.version_arg:
             auto = self._auto_candidates()
             if saved_path and os.path.normcase(saved_path) not in {os.path.normcase(p) for p in auto}:
                 return self._report(saved_path, "saved", True)
@@ -242,14 +234,9 @@ class InstallPath:
                 p for p in auto if not saved_path or os.path.normcase(p) != os.path.normcase(saved_path)
             ]
             if pool:
-                version_key = (
-                    (lambda p: _executable_version_key(p, self.version_arg))
-                    if self.version_arg
-                    else _file_version_key
-                )
                 best = pool[0] if len(pool) == 1 else max(
                     enumerate(pool),
-                    key=lambda item: (version_key(item[1]), -item[0]),
+                    key=lambda item: (_executable_version_key(item[1], self.version_arg), -item[0]),
                 )[1]
                 default_norm = os.path.normcase(_existing(self.default) or "")
                 if saved_path and os.path.normcase(best) == os.path.normcase(saved_path):

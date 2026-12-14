@@ -1,6 +1,6 @@
 # 系统架构与安全机制
 
-[← 返回首页](../README.md) · [English](en/architecture.md)
+[← 返回首页](../README.md)
 
 ## 系统架构总览
 

@@ -76,7 +76,7 @@ class McpAndWorkflowTests(unittest.TestCase):
         self.assertEqual({tool["name"] for tool in tools}, _VISIBLE_TOOLS)
 
     def test_status_brief_minimal(self):
-        payload = mcp_server._tool_status_visible({"detail": "brief"})
+        payload = mcp_server._TOOL_HANDLERS["guanjia_status"]({"detail": "brief"})
         self.assertIsInstance(payload["available"], bool)
         self.assertTrue(_STATUS_MINIMAL_FIELDS <= set(payload), payload)
         self.assertTrue(set(payload) <= _STATUS_MINIMAL_FIELDS | {"reason"}, payload)
@@ -412,16 +412,6 @@ class McpAndWorkflowTests(unittest.TestCase):
         self.assertEqual(snap["modelCompatibility"], "no_accounts")
         self.assertIsNone(snap.get("refreshFailed"))
 
-        with patch(
-            "butler_lib.install_paths.windows_file_version",
-            side_effect=lambda p: {"test-a": "0.174.0", "test-b": "0.167.0", "test-c": "0.174.1"}.get(p),
-        ):
-            v174 = install_paths._file_version_key("test-a")
-            v167 = install_paths._file_version_key("test-b")
-            v174_1 = install_paths._file_version_key("test-c")
-        self.assertGreater(v174, v167)
-        self.assertGreater(v174_1, v174)
-
     def test_prompt_templates_workflow_handoff_and_tail_errors(self):
         from butler_lib import (
             backend_browser,
@@ -445,7 +435,7 @@ class McpAndWorkflowTests(unittest.TestCase):
                 "acceptance": [{"type": "reply_non_empty"}, {"type": "script", "cmd": "pytest -q"}],
             }
         )
-        self.assertIn("按照 AGENTS.md 中的规则完成目标", p1)
+        self.assertIn("按任务目标推进", p1)
         self.assertIn(f"当前目录为 {repo} 的隔离副本", p1)
         self.assertIn("实现功能 A", p1)
         self.assertIn("pytest -q", p1)
@@ -494,7 +484,7 @@ class McpAndWorkflowTests(unittest.TestCase):
                 "sessionHandoff": True,
             }
         )
-        self.assertIn("按照 AGENTS.md 中的规则完成目标", p4b)
+        self.assertIn("按任务目标推进", p4b)
         self.assertIn("原始需求目标", p4b)
         self.assertIn("原会话异常/失效，由你新开会话接力", p4b)
         self.assertTrue(p4b.endswith("继续验证"))

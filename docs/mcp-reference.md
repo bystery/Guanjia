@@ -1,6 +1,6 @@
 # MCP 工具、资源与 Prompt 手册
 
-[← 返回首页](../README.md) · [English](en/mcp-reference.md)
+[← 返回首页](../README.md)
 
 ## 8 个公开 MCP 工具
 

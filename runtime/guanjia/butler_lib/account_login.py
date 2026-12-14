@@ -140,16 +140,16 @@ def _clean_profile(backend: str, reference: str, directory: Path) -> None:
         if directory != profile_directory(backend, reference) or not directory.is_dir():
             return
         shutil.rmtree(directory)
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Failed to clean login profile %s: %s", directory, exc)
 
 
 def _kill_process(process) -> None:
     """委托 process_identity.end_process 强杀进程树，保证 .bin 句柄与子进程完整释放。"""
     try:
         end_process(process)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logging.getLogger(__name__).warning("Failed to terminate login process: %s", exc)
 
 
 def _abandon_profile(backend: str, directory: Path, process) -> None:

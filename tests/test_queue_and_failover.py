@@ -161,8 +161,7 @@ class QueueAndRotationTests(unittest.TestCase):
         for label, make_unavailable in cases.items():
             with self.subTest(label=label):
                 candidates, wait_until, _ = self._load_order(make_unavailable)
-                # 修复前 codex 分母含不可用账号 1/4 < qoder 2/4，会错误地排在前面；
-                # 修复后 codex 分母只含可用账号 1/2 == qoder 2/4，按 lastLaunchAt 由 qoder 胜出。
+                # 不可用账号不计入负载分母：codex 1/2 与 qoder 2/4 负载比持平，按 lastLaunchAt 由 qoder 胜出。
                 self.assertEqual(candidates[0][0], ("qoder", "qoder-b1"))
                 # a1 有 1 个在途但仍未达上限，须计入分母且留在候选，否则 rank 会除零或漏选。
                 self.assertIn(("codex", "codex-a1"), [c[0] for c in candidates])
@@ -513,7 +512,7 @@ class QueueAndRotationTests(unittest.TestCase):
 
         self.assertTrue(result["accepted"])
         self.assertEqual(sent[0], "case-A-prompt")
-        self.assertIn("按照 AGENTS.md 中的规则完成目标", sent[1])
+        self.assertIn("按任务目标推进", sent[1])
         self.assertIn("原始需求目标", sent[1])
         self.assertIn("原会话异常/失效", sent[1])
         self.assertEqual(sent[1], (run_dir / "order-prompt.md").read_text(encoding="utf-8"))

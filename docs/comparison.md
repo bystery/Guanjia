@@ -1,6 +1,6 @@
-# 定位对比：与 T3 Code、Magpie、原生 Subagents
+# 定位对比：与 T3 Code、Magpie
 
-[← 返回首页](../README.md) · [English](en/comparison.md)
+[← 返回首页](../README.md)
 
 [T3 Code](https://github.com/pingdotgg/t3code) 是多线程 Agent 客户端，[Magpie](https://github.com/yetone/magpie) 是本地 HTTP API 代理，宿主原生 Subagents 仍受限于单一厂商账号体系；**Guanjia（管家）** 处于 MCP 编排层，不替换你的 IDE/CLI，让主力 AI 直接调度本机跨厂商官方 CLI 与多账号池。
 

@@ -34,6 +34,7 @@ def backend_status(backend: str, *, queue_snapshot: dict | None = None) -> dict:
         "wired": True,
         "installed": availability.get("available", False),
         "installReason": availability.get("reason"),
+        "missingDependencies": list(availability.get("missing") or ()),
         "defaultModel": next(iter(models), None),
         "dispatchable": dispatchable,
         "managedSession": REGISTRY[backend].managed_run is not None,
@@ -51,25 +52,30 @@ CDP_BLOCKED = "page_blocked"
 CDP_READY = "send_receive_ready"
 
 
-def browser_setup_command() -> str | None:
+def browser_setup_command(
+    *, info: dict | None = None, conflict: str | None = None, check_conflict: bool = True
+) -> str | None:
     from butler_lib import browser_profile
     from butler_lib.install_paths import saved_paths
     from butler_lib.setup_probe import BROWSER_EXE
 
-    info = BROWSER_EXE.inspect(saved_paths())
+    if info is None:
+        info = BROWSER_EXE.inspect(saved_paths())
     if not info.get("verified"):
         return None
     value = Path(info["value"])
     if value.name.lower() not in ("chrome.exe", "msedge.exe"):
         return None
-    if browser_profile.conflict(value):
+    if conflict is None and check_conflict:
+        conflict = browser_profile.conflict(value)
+    if conflict:
         return None
     try:
         from butler_lib.web_browser.transport import debug_port
 
         port = debug_port()
     except (OSError, ValueError):
-        port = 9333
+        return None
     return f'"{value}" --remote-debugging-port={port} --user-data-dir="{Path.home() / ".guanjia-browser"}"'
 
 
@@ -88,7 +94,7 @@ def cdp_readiness(installed: bool, account_rows: list) -> dict:
                 "reason": "调试浏览器未启动，且专属档案与当前选定的浏览器品牌不一致",
                 "userAction": f"{mismatch}。请改回创建该档案的浏览器；确需换用请删除该档案目录并重新登录",
             }
-        command = browser_setup_command()
+        command = browser_setup_command(info=info, conflict=mismatch, check_conflict=False)
         if command:
             return {
                 "tier": CDP_NOT_CONNECTED,
@@ -141,8 +147,8 @@ def backend_readiness(name: str, status: dict, *, session_denial: str | None = N
     rows = status.get("accounts") or []
     if not status.get("installed"):
         if reply_only:
-            reason = str(status.get("installReason") or "")
-            if "node" in reason.lower():
+            missing = status.get("missingDependencies") or ()
+            if any(Path(item).stem.lower() == "node" or str(item).lower() == "node" for item in missing):
                 return {
                     "state": "blocked",
                     "reason": "未检测到 Node.js（网页执行者需要 Node.js 22+）",

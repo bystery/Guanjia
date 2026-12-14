@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Literal, NotRequired, TypedDict
 
 DEFAULT_PERMISSION = "fullAccess"
+DIRECT_WEB_BACKENDS = ("deepseek_web", "gemini_web")
 
 
 class AccountBinding(TypedDict):

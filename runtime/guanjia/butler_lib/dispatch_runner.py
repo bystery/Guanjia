@@ -676,7 +676,18 @@ def orchestrate_order(
                     if runs_store.cancel_requested(run_id):
                         return _cancel_terminal()
                     inherited = order.get("model") if order.get("nativeSessionId") else None
-                    directory = catalog.prepare_dispatch(candidate, inherited_model=inherited)
+                    try:
+                        directory = catalog.prepare_dispatch(candidate, inherited_model=inherited)
+                    except Exception as exc:
+                        detail = f"{type(exc).__name__}: {redact(str(exc))}"
+                        queue_event("catalog_prepare_failed", backend=candidate, error=detail)
+                        if bound:
+                            return _terminal("E_BACKEND_UNAVAILABLE", f"执行者 {candidate} 目录准备失败：{detail}", account=bound)
+                        excluded_backends.add(candidate)
+                        poll.snapshot = None
+                        poll.refresh_at = 0
+                        dispatch_queue.resume_prepared(run_id)
+                        continue
                     if directory and directory.get("refreshFailed"):
                         queue_event("catalog_refresh_failed", backend=candidate,
                                     diagnostics=sanitize_obj(directory["diagnostics"]))

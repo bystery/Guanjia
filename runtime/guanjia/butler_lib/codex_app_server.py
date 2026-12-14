@@ -10,8 +10,9 @@ import subprocess
 import time
 from pathlib import Path
 
-from .backend_runtime import (JsonLineSession, LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED,
+from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED,
                               NO_WINDOW, NativeTurnFiles, redact, reply_fields, sanitize_obj, verify_project)
+from .child_rpc import ChildRpcSession
 from .dispatch_contract import (BACKEND_UNAVAILABLE, CANCELLED, COMPLETED, FAILED, NOT_SENT, QUOTA_EXHAUSTED,
                                 RATE_LIMITED, UNKNOWN)
 from .run_control import popen
@@ -223,86 +224,44 @@ def _belongs(state: _TurnState, method: str, params: dict) -> bool:
     return True
 
 
-class AppServerSession:
+class AppServerSession(ChildRpcSession):
     """Codex app-server 的请求配对与服务端通知分流。"""
 
     def __init__(self, proc: subprocess.Popen, io_log: Path | None = None):
-        self.transport = JsonLineSession(proc, io_log)
-        self.proc = proc
-        self._next_id = 1
-
-    def write(self, payload: dict) -> bool:
-        try:
-            self.transport.send(payload)
-            return True
-        except BrokenPipeError:
-            return False
-
-    def stderr_preview(self) -> str:
-        return self.transport.stderr_preview()
-
-    def next_request_id(self) -> int:
-        request_id = self._next_id
-        self._next_id += 1
-        return request_id
+        super().__init__(proc, io_log, server_handlers=_SERVER_REQUEST_RESULTS)
 
     def poll(self, deadline: float | None) -> dict:
-        remaining = None if deadline is None else max(0, deadline - time.monotonic())
-        try:
-            frame = self.transport.receive(remaining)
-        except queue.Empty as exc:
-            raise WaitTimeout(f"local wait budget exhausted（{LOCAL_WAIT_MESSAGE}）") from exc
-        except OSError as exc:
-            raise SessionClosed(f"app-server stdout: {redact(str(exc))}") from exc
-        if frame is None:
-            raise SessionClosed("app-server 在收尾前关闭了 stdout")
-        return frame
-
-    def answer_server_request(self, frame: dict) -> bool:
-        request_id = frame.get("id")
-        if request_id is None:
-            return False
-        method = str(frame.get("method") or "").casefold()
-        result = _SERVER_REQUEST_RESULTS.get(method)
-        payload = ({"id": request_id, "result": dict(result)} if result is not None else
-                   {"id": request_id, "error": {"code": -32601,
-                                                "message": f"unsupported server request: {method}"}})
-        return self.write(payload)
+        return super().poll(
+            deadline,
+            on_timeout=lambda: WaitTimeout(f"local wait budget exhausted（{LOCAL_WAIT_MESSAGE}）"),
+            on_closed=lambda detail: SessionClosed(
+                f"app-server stdout: {detail}" if detail else "app-server 在收尾前关闭了 stdout"
+            ),
+        )
 
     def handle(self, frame: dict, state: _TurnState | None) -> None:
         """统一分流：服务端请求先应答；通知进状态机；其余（未配对响应等）丢弃。"""
-        method = frame.get("method")
-        if method and frame.get("id") is not None:
-            self.answer_server_request(frame)
-            return
-        if method and state is not None:
-            _dispatch(state, frame)
+        self.handle_incoming(frame, (lambda f: _dispatch(state, f)) if state is not None else None)
 
     def call(self, method: str, params: dict | None, state: _TurnState | None = None,
              deadline: float | None = None) -> dict:
         """请求/响应配对等待：等待期间的服务端请求照常应答、通知照常进状态机。"""
-        request_id = self.next_request_id()
-        if not self.write({"jsonrpc": "2.0", "id": request_id, "method": method,
-                           "params": params or {}}):
-            raise SessionError(f"protocol: cannot write {method} to codex app-server stdin")
-        while True:
-            frame = self.poll(deadline)
-            if frame.get("method"):
-                self.handle(frame, state)
-                continue
-            if frame.get("id") != request_id:
-                continue
-            if "error" in frame:
-                error = frame["error"]
-                raise SessionError(_error_message(error), classify_error(error), error)
-            result = frame.get("result")
-            if not isinstance(result, dict):
-                raise SessionError(f"invalid {method} result", payload=frame)
-            return result
+        return super().call(
+            method,
+            params,
+            deadline=deadline,
+            on_notification=(lambda f: _dispatch(state, f)) if state is not None else None,
+            on_write_error=lambda: SessionError(f"protocol: cannot write {method} to codex app-server stdin"),
+            on_timeout=lambda _cancelling: WaitTimeout(f"local wait budget exhausted（{LOCAL_WAIT_MESSAGE}）"),
+            on_closed=lambda detail: SessionClosed(
+                f"app-server stdout: {detail}" if detail else "app-server 在收尾前关闭了 stdout"
+            ),
+            on_rpc_error=lambda error: SessionError(_error_message(error), classify_error(error), error),
+            on_invalid_result=lambda frame: SessionError(f"invalid {method} result", payload=frame),
+        )
 
     def close(self) -> int | None:
-        self.transport.close(grace=1)
-        return self.proc.returncode
+        return super().close(grace=1)
 
 
 def spawn(exe, home, cwd: Path) -> subprocess.Popen:

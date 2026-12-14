@@ -36,9 +36,9 @@ def main(argv: list[str] | None = None) -> int:
     is_autostart = argv == ["--autostart"] or (
         len(argv) == 2 and argv[0] == "--autostart" and argv[1] in ("on", "off", "status")
     )
-    if not is_autostart and argv not in ([], ["--probe"], ["--panel"], ["--panel-daemon"], ["--panel-start"], ["--panel-stop"], ["--no-panel"]):
+    if not is_autostart and argv not in ([], ["--probe"], ["--first-run"], ["--panel"], ["--panel-daemon"], ["--panel-start"], ["--panel-stop"], ["--no-panel"]):
         print(
-            "usage: python launch_mcp.py [--probe | --panel | --panel-daemon | --panel-start | --panel-stop | --autostart {on,off,status} | --no-panel]",
+            "usage: python launch_mcp.py [--probe | --first-run | --panel | --panel-daemon | --panel-start | --panel-stop | --autostart {on,off,status} | --no-panel]",
             file=sys.stderr,
         )
         return 2
@@ -50,6 +50,9 @@ def main(argv: list[str] | None = None) -> int:
     prepare_environment(runtime, data_dir, version)
     from runtime.mcp import mcp_server
     from runtime.mcp.mcp_context import allowed_roots
+
+    if argv == ["--first-run"]:
+        return mcp_server.first_run_main()
 
     if is_autostart:
         action = argv[1] if len(argv) == 2 else "status"

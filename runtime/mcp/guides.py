@@ -5,10 +5,12 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable
 
+from butler_lib.dispatch_contract import DIRECT_WEB_BACKENDS as _WEB_DIRECT_BACKENDS
+
 STRATEGY_URI = "guanjia://guide/strategy"
 TOOLS_URI = "guanjia://guide/tools"
 
-_WEB_DIRECT_BACKENDS = ("deepseek_web", "gemini_web")
+_NO_MUTATION_RULE = "1. 不得改动任何文件，也不得在仓库内遗留临时脚本或未跟踪产物（含子任务）。"
 
 _RESOURCE_SPECS = (
     (STRATEGY_URI, "管家派工策略", "中大型任务的拆分、派发、监控与真实代码验收准则"),
@@ -205,7 +207,7 @@ def get_prompt(name: str, arguments: dict | None = None, *, worker_role: bool = 
         )
     elif name == "guanjia_investigate":
         parts = [
-            "1. 不得改动任何文件，也不得在仓库内遗留临时脚本或未跟踪产物（含子任务）。",
+            _NO_MUTATION_RULE,
             "2. 直接基于真实源码回答目标问题，只输出客观事实：",
             "   - 独占一行的结论与根因（先说结论）。",
             "   - 关键调用链与证据（必须带 `文件:行号`）。",
@@ -219,8 +221,8 @@ def get_prompt(name: str, arguments: dict | None = None, *, worker_role: bool = 
     else:
         changed = args.get("changed_files")
         parts = [
-            "1. 不得改动任何文件，也不得在仓库内遗留临时脚本或未跟踪产物（含子任务）。",
-            "2. 默认改动存在边界漏洞、异常路径或逻辑缺陷，主动寻找能击穿当前实现的反例；仅将真实可复现的缺陷列为阻塞项，不要为了凑数吹毛求疵。",
+            _NO_MUTATION_RULE,
+            "2. 重点核查边界漏洞、异常路径与逻辑缺陷，寻找可复现的反例；仅将真实缺陷列为阻塞项，避免主观或非阻塞建议。",
             "3. 最终报告必须以独占一行的 `VERDICT: PASS` 或 `VERDICT: FIX_REQUIRED` 开头：",
             "   - 若为 `VERDICT: PASS`：后面只写实跑的校验命令及结果，其他不写。",
             "   - 若为 `VERDICT: FIX_REQUIRED`：后面只用编号列表逐条列出阻塞项（每条必须包含 `文件:行号`、可直接执行的最小复现命令或代码片段、碰到的是什么经典问题的变体以及有什么解法）及实跑的校验结果。",

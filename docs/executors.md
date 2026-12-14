@@ -1,6 +1,6 @@
 # 内置执行者清单
 
-[← 返回首页](../README.md) · [English](en/executors.md)
+[← 返回首页](../README.md)
 
 Guanjia 分为两层角色：
 
