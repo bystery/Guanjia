@@ -10,9 +10,6 @@
 
 ### 只跟 1 个主力 AI 聊天，让它通过 MCP 调度本机多个官方 CLI 与网页 AI 并行干活。
 
-**不用换 IDE，不用手切终端，不用等单账号限流。**<br/>
-接入一条标准 stdio MCP，把你本机已安装的官方 CLI 与网页 AI 统一编排起来——由主力 AI 负责拆解任务、并发派工、多账号轮转容灾、隔离工作副本修改，跑通测试且无冲突再合回仓库。
-
 <p>
   <a href="docs/configuration.md#环境要求"><img alt="Windows" src="https://img.shields.io/badge/Platform-Windows-0F172A?style=flat-square&logo=windows&logoColor=38BDF8"></a>
   <a href="https://www.python.org/downloads/"><img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-0F172A?style=flat-square&logo=python&logoColor=60A5FA"></a>
@@ -37,7 +34,7 @@
 
 ## 一句话接入你的 AI
 
-把下面这句话原样发给你正在用的本地 AI（Claude Code / Cursor / Codex / Antigravity / Qoder / WorkBuddy / ZCode），它会自动完成安装、接入 MCP，并只读复用本机已登录的官方 CLI 账号（不改动原客户端配置）：
+下面这句话发给你的（Claude Code / Cursor / Codex / Antigravity / Qoder / WorkBuddy / ZCode），会自动安装、接入：
 
 ```text
 帮我把 https://github.com/bystery/guanjia 部署到这台电脑并接入你当前的 MCP，克隆后严格按仓库里的 docs/ai-setup.md 执行，完成后告诉我现在能直接派哪些 AI 干活。
