@@ -29,35 +29,6 @@
   <a href="#details">工程细节与文档</a>
 </p>
 
-<br/>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/panel-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/panel-light.png">
-  <img alt="Guanjia 本机控制面板" src="docs/assets/panel-dark.png" width="94%">
-</picture>
-
-<br/>
-<sub>内置本机控制面板（<code>127.0.0.1:18765</code>）——管理多账号隔离池、实时并发槽位、5 小时/本周额度探测、限流冷却与模型优先级。</sub>
-
-</div>
-
----
-
-<a id="action"></a>
-
-## 一次多执行者派工流水线
-
-在平时使用的主力 AI 对话框里发出一句目标：
-
-> *“重构订单折扣引擎并同步改造账单导出服务，跑通测试后做独立对抗审查，给出真实 diff 和测试输出。”*
-
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-zh-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-zh-light.svg">
-  <img alt="Guanjia 多执行者派工流水线" src="docs/assets/workflow-zh-dark.svg" width="100%">
-</picture>
 </div>
 
 ---
@@ -110,6 +81,39 @@ python -m pip install .
 在面板中登录本机官方 CLI 账号（或点击拉起网页专用调试浏览器）、排好模型优先级与并发上限，回到原聊天窗口即可开始派工。
 
 </details>
+
+---
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/panel-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/panel-light.png">
+  <img alt="Guanjia 本机控制面板" src="docs/assets/panel-dark.png" width="94%">
+</picture>
+
+<br/>
+<sub>内置本机控制面板（<code>127.0.0.1:18765</code>）——管理多账号隔离池、实时并发槽位、5 小时/本周额度探测、限流冷却与模型优先级。</sub>
+
+</div>
+
+---
+
+<a id="action"></a>
+
+## 一次多执行者派工流水线
+
+在平时使用的主力 AI 对话框里发出一句目标：
+
+> *“重构订单折扣引擎并同步改造账单导出服务，跑通测试后做独立对抗审查，给出真实 diff 和测试输出。”*
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-zh-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-zh-light.svg">
+  <img alt="Guanjia 多执行者派工流水线" src="docs/assets/workflow-zh-dark.svg" width="100%">
+</picture>
+</div>
 
 ---
 
