@@ -9,6 +9,12 @@
 <br/>
 
 ### 只跟 1 个主力 AI 聊天，让它通过 MCP 调度本机多个官方 CLI 与网页 AI 并行干活。
+<p>
+  <a href="#action">派工流水线</a> &nbsp;·&nbsp;
+  <a href="#install">一句话接入</a> &nbsp;·&nbsp;
+  <a href="#vs">定位对比</a> &nbsp;·&nbsp;
+  <a href="#details">工程细节与文档</a>
+</p>
 
 <p>
   <a href="docs/configuration.md#环境要求"><img alt="Windows" src="https://img.shields.io/badge/Platform-Windows-0F172A?style=flat-square&logo=windows&logoColor=38BDF8"></a>
@@ -17,13 +23,6 @@
   <a href="https://git-scm.com/"><img alt="Git 2.38+" src="https://img.shields.io/badge/Git-2.38%2B-0F172A?style=flat-square&logo=git&logoColor=FB923C"></a>
   <a href="https://modelcontextprotocol.io/"><img alt="MCP stdio" src="https://img.shields.io/badge/Protocol-MCP_stdio-0F172A?style=flat-square&color=4F46E5"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-0F172A?style=flat-square&color=059669"></a>
-</p>
-
-<p>
-  <a href="#action">派工流水线</a> &nbsp;·&nbsp;
-  <a href="#install">一句话接入</a> &nbsp;·&nbsp;
-  <a href="#vs">定位对比</a> &nbsp;·&nbsp;
-  <a href="#details">工程细节与文档</a>
 </p>
 
 </div>
