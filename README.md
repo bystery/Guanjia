@@ -8,7 +8,7 @@
 
 <br/>
 
-### 只跟 1 个主力 AI 聊天，让它通过 MCP 调度本机多个官方 CLI 与网页 AI 并行干活。
+### 一句话让便宜模型干粗活，让强模型做验收。
 <p>
   <a href="#action">派工流水线</a> &nbsp;·&nbsp;
   <a href="#install">一句话接入</a> &nbsp;·&nbsp;
