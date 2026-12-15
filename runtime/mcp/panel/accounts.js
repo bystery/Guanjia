@@ -136,6 +136,7 @@ function rowHtml(account) {
     ? `<button type="button" class="btn btn-small btn-primary" data-action="relogin" title="重新登录并覆盖更新该账号凭据">重新登录</button>`
     : "";
   const reloginMenu = canLogin ? `<button type="button" data-action="relogin">重新登录</button>` : "";
+  const toggleLabel = account.enabled === false ? "启用" : "停用";
   return `<div class="${cardClass}" data-id="${esc(account.account)}">
     <div class="acct-head">
       <div class="acct-identity">
@@ -146,8 +147,8 @@ function rowHtml(account) {
       <div class="acct-actions">
         ${reloginBtn}
         <button type="button" class="btn btn-small${isTesting ? " is-busy" : ""}" data-action="test" title="只读查询余额与登录态，不影响队列"${isTesting ? ' aria-busy="true"' : ""}>${isTesting ? "查询中" : "测试"}</button>
-        <button type="button" class="btn btn-small${isBusy ? " is-busy" : ""}" data-action="reset-skip" title="清空 12h 跳过与失败计数"${isBusy ? " disabled" : ""}>解除跳过</button>
-        <details class="acct-menu"><summary class="icon-btn" title="更多" aria-label="更多">···</summary><div class="acct-menu-panel">${reloginMenu}<button type="button" data-action="edit">编辑</button><button type="button" data-action="toggle">${account.enabled === false ? "启用" : "停用"}</button>${account.enabled === false ? '<button type="button" data-action="remove">移出账号池</button>' : ""}</div></details>
+        <button type="button" class="btn btn-small${isBusy ? " is-busy" : ""}" data-action="toggle" title="${toggleLabel}该账号"${isBusy ? " disabled" : ""}>${toggleLabel}</button>
+        <details class="acct-menu"><summary class="icon-btn" title="更多" aria-label="更多">···</summary><div class="acct-menu-panel">${reloginMenu}<button type="button" data-action="edit">编辑</button><button type="button" data-action="reset-skip">解除跳过</button>${account.enabled === false ? '<button type="button" data-action="remove">移出账号池</button>' : ""}</div></details>
       </div>
     </div>
   </div>`;
@@ -258,7 +259,13 @@ async function editAccount(changes) {
       showSettings(latest, { preserveModelDraft: true });
     }
     accountDialog.close();
-    showToast(changes.operation === "remove" ? "已移出账号池" : "账号设置已保存");
+    showToast(
+      changes.operation === "remove"
+        ? "已移出账号池"
+        : "enabled" in changes
+          ? (changes.enabled ? "账号已启用" : "账号已停用")
+          : "账号设置已保存",
+    );
     void refreshQueue();
     void refreshReadiness(product);
   } catch (error) {
@@ -400,12 +407,6 @@ accountList.addEventListener("click", event => {
 accountDialog.addEventListener("close", () => {
   focusAccountControl(accountEditorFocus);
   accountEditorFocus = null;
-});
-
-accountList.addEventListener("change", event => {
-  if (event.target.dataset.action !== "toggle") return;
-  quotaAccount.value = event.target.closest(".acct").dataset.id;
-  editAccount({ enabled: event.target.checked });
 });
 
 saveAccount.addEventListener("click", () => editAccount({ nickname: nickname.value, note: note.value }));
