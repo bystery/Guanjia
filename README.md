@@ -9,11 +9,13 @@
 <br/>
 
 ### 一句话让便宜模型干粗活，让强模型做验收。
+
 <p>
-  <a href="#action">派工流水线</a> &nbsp;·&nbsp;
-  <a href="#install">一句话接入</a> &nbsp;·&nbsp;
+  <a href="#install">一句话配置</a> &nbsp;·&nbsp;
+  <a href="#action">怎么用</a> &nbsp;·&nbsp;
+  <a href="#panel">多账号池面板</a> &nbsp;·&nbsp;
   <a href="#vs">定位对比</a> &nbsp;·&nbsp;
-  <a href="#details">工程细节与文档</a>
+  <a href="#details">文档</a>
 </p>
 
 <p>
@@ -33,8 +35,6 @@
 
 ## 一句话配置
 
-下面这句话发给你的（Claude Code / Cursor / Codex / Antigravity / Qoder / WorkBuddy / ZCode），会自动安装、接入：
-
 ```text
 帮我把 https://github.com/bystery/guanjia 部署到这台电脑并接入你当前的 MCP，克隆后严格按仓库里的 docs/ai-setup.md 执行，完成后告诉我现在能直接派哪些 AI 干活。
 ```
@@ -52,7 +52,7 @@ python -m pip install .
 
 ### 2. 注册到任意 stdio MCP 宿主
 
-将以下配置加入 **Claude Code / Cursor / Codex / Antigravity / Qoder / WorkBuddy / ZCode** 等 stdio MCP 客户端：
+将以下配置加入 **Claude Code / Cursor / Codex / Antigravity / Qoder / WorkBuddy / ZCode** 等客户端：
 
 ```json
 {
@@ -65,20 +65,40 @@ python -m pip install .
 ```
 
 > [!TIP]
-> 若宿主找不到 `guanjia-mcp`（通常因 Python `Scripts` 目录未加入 `PATH` 或使用了虚拟环境），可填写 `guanjia-mcp.exe` 的完整路径，或使用 [进阶配置、运维与排查](docs/configuration.md) 中的「源码直启」配置。
+> 若找不到 `guanjia-mcp`（通常因 Python `Scripts` 目录未加入 `PATH` 或使用了虚拟环境），可填写 `guanjia-mcp.exe` 的完整路径，或使用 [进阶配置、运维与排查](docs/configuration.md) 中的「源码直启」配置。
 
-### 3. 在本机面板登录账号并派工
+### 3. 打开控制面板
 
-宿主连上 `guanjia-mcp` 后，控制面板自动监听 **`http://127.0.0.1:18765/`**：
+宿主连上 `guanjia-mcp` 后，控制面板监听 **`http://127.0.0.1:18765/`**：
 
 - 在主对话中让 AI 调用 **`guanjia_panel`**（自动用默认浏览器打开）；
-- 或在终端前台独立运行 `guanjia-panel`（后台常驻与开机自启见 [进阶配置、运维与排查](docs/configuration.md)）。
-
-在面板中登录本机官方 CLI 账号（或点击拉起网页专用调试浏览器）、排好模型优先级与并发上限，回到原聊天窗口即可开始派工。
+- 或在终端独立运行 `guanjia-panel`（后台常驻与开机自启见 [进阶配置、运维与排查](docs/configuration.md)）。
 
 </details>
 
 ---
+
+<a id="action"></a>
+
+## 怎么用？
+
+> *“我要重构这个模块，让 antigravity 来规划，qoder 来实现，最后 codex 验收。”*
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-zh-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-zh-light.svg">
+  <img alt="Guanjia 规划-实现-验收全自动流水线" src="docs/assets/workflow-zh-dark.svg" width="100%">
+</picture>
+</div>
+
+---
+
+<a id="panel"></a>
+
+## 自由配置模型、账号与思考强度
+
+把你的多个账号直接放进账号池，配好模型优先级和思考强度——系统**自动选号、限流自动换号、并发自动排队**，省心不操心：
 
 <div align="center">
 
@@ -89,26 +109,8 @@ python -m pip install .
 </picture>
 
 <br/>
-<sub>内置本机控制面板（<code>127.0.0.1:18765</code>）——管理多账号隔离池、实时并发槽位、5 小时/本周额度探测、限流冷却与模型优先级。</sub>
+<sub>多账号池自动选号 · 限流自动切号 · 实时查看剩余额度 · 自由调节模型优先级与思考强度。</sub>
 
-</div>
-
----
-
-<a id="action"></a>
-
-## 一次多执行者派工流水线
-
-在平时使用的主力 AI 对话框里发出一句目标：
-
-> *“重构订单折扣引擎并同步改造账单导出服务，跑通测试后做独立对抗审查，给出真实 diff 和测试输出。”*
-
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-zh-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-zh-light.svg">
-  <img alt="Guanjia 多执行者派工流水线" src="docs/assets/workflow-zh-dark.svg" width="100%">
-</picture>
 </div>
 
 ---
@@ -117,7 +119,7 @@ python -m pip install .
 
 ## 定位对比：与 T3 Code、Magpie、原生 Subagents
 
-[T3 Code](https://github.com/pingdotgg/t3code) 是多线程 Agent 客户端，[Magpie](https://github.com/yetone/magpie) 是本地 HTTP API 代理，宿主原生 Subagents 仍受限于单一厂商账号体系；**Guanjia（管家）** 处于 MCP 编排层，不替换你的 IDE/CLI，让主力 AI 直接调度本机跨厂商官方 CLI 与多账号池。
+[T3 Code](https://github.com/pingdotgg/t3code) 需要切到新客户端自己盯多个窗口，[Magpie](https://github.com/yetone/magpie) 是本地 HTTP API 代理，宿主原生 Subagents 绑死单一账号；**Guanjia（管家）**不换你现在的主力 AI，发一句话自动开工作树、多账号池自动选号、全自动跑测合回。
 
 <div align="center">
 <picture>
@@ -127,28 +129,28 @@ python -m pip install .
 </picture>
 </div>
 
-> 三者架构正交，可以组合使用——详细维度对比与组合方案见 [定位对比详解](docs/comparison.md)。
+> 三者架构正交，可以组合使用——详细对比见 [定位对比详解](docs/comparison.md)。
 
 ---
 
 <a id="details"></a>
 
-## 工程细节与文档
+## 核心特性与文档
 
-- **多账号隔离与容灾**：各执行者凭据独立存于 `~/.guanjia/native-accounts`，不修改本机桌面客户端登录态；支持全局/单号并发上限、限流短冷却自动切号与 `sessionHandoff` 接力。
-- **并发写隔离与三方安全合回**：Git 仓库基于实时工作区快照拉起独立 detached Worktree，非 Git 目录使用过滤副本；通过交付物与白名单测试门禁且三方无冲突后串行合回，存在冲突只保留 diff，绝不覆盖本地文件。
-- **声明式 DAG 与防递归护栏**：支持 `guanjia_workflow` 依赖编排、`guanjia_workflow_resume` 断点续跑与 `guanjia_stop` 精准取消；子进程自动注入 worker 角色隐藏 Guanjia 工具，阻断递归套娃。
-- **100% 本地直连**：无远程中转服务，控制面板仅监听 `127.0.0.1` 并注入实例级动作密钥。
+- **一句话自动配置**：复制一句话发给主力 AI 自动装好并接入，省去手写配置。
+- **自动开工作树，全自动省心**：改代码全程在独立工作树里完成并自动跑测，通过且无冲突才合回；有冲突只留 diff，不覆盖你的本地文件，不用自己盯着看。
+- **多账号池自动选号**：把多个账号放进池子，按并发与剩余额度自动分配，限流自动切下一个号顶上。
+- **复杂任务自动编排 DAG**：多步骤依赖任务自动拆解并行执行，支持断点续跑与随时取消。
 
-### 二级文档目录
+### 更多文档
 
 | 文档 | 内容 |
 | :--- | :--- |
-| [**内置执行者清单**](docs/executors.md) | 6 款本地官方 CLI（9 个国际/国内/工作版后端）与 2 个网页只读执行者的详细能力、模型优先级与权限说明 |
-| [**系统架构与安全机制**](docs/architecture.md) | 架构总览图、Worktree / 非 Git 过滤规则、客观验收门禁（`shell=False`）、三方合回与防递归设计 |
-| [**MCP 工具与 Prompt 手册**](docs/mcp-reference.md) | 8 个公开 MCP 工具、内置 Resources 与 3 套标准 Prompts（`delegate` / `investigate` / `review`） |
-| [**进阶配置、运维与排查**](docs/configuration.md) | 环境要求、源码直启、后台面板守护、Windows 开机自启、环境变量、常见问题排查与开发测试 |
-| [**定位对比详解**](docs/comparison.md) | 与 T3 Code、Magpie、原生 Subagents 的 6 维对比表及正交组合用法 |
+| [**内置执行者清单**](docs/executors.md) | 已支持工具清单、模型优先级与权限说明 |
+| [**系统架构与安全机制**](docs/architecture.md) | 架构总览、工作树隔离、自动验收与三方安全合回 |
+| [**MCP 工具与 Prompt 手册**](docs/mcp-reference.md) | 公开 MCP 工具、内置 Resources 与标准 Prompts |
+| [**进阶配置、运维与排查**](docs/configuration.md) | 环境要求、源码直启、后台面板守护、开机自启与常见问题排查 |
+| [**定位对比详解**](docs/comparison.md) | 与 T3 Code、Magpie、原生 Subagents 的 6 维对比表及组合用法 |
 
 ---
 

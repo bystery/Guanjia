@@ -1,88 +1,88 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 316" width="1040" height="316" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 284" width="1040" height="284" fill="none">
   <defs>
     <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#64748B" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#818CF8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
     <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#34D399" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="arrow-sky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#38BDF8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#FBBF24" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
   </defs>
 
-  <rect x="0.5" y="0.5" width="1039" height="315" rx="14" fill="#0D1117" stroke="#21262D"/>
+  <rect x="0.5" y="0.5" width="1039" height="283" rx="14" fill="#0D1117" stroke="#21262D"/>
 
-  <!-- Main AI -->
-  <g transform="translate(28, 112)">
-    <rect width="166" height="84" rx="10" fill="#161B22" stroke="#30363D"/>
-    <text x="83" y="36" text-anchor="middle" fill="#F0F6FC" font-size="14" font-weight="600" font-family="'PingFang SC','Microsoft YaHei','Segoe UI',system-ui,sans-serif">你的主力 AI</text>
-    <text x="83" y="59" text-anchor="middle" fill="#8B949E" font-size="11.5" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Claude / Cursor / Codex</text>
+  <!-- Left: Main AI -->
+  <g transform="translate(24, 92)">
+    <rect width="144" height="88" rx="10" fill="#161B22" stroke="#30363D"/>
+    <text x="72" y="36" text-anchor="middle" fill="#F0F6FC" font-size="14" font-weight="700" font-family="'PingFang SC','Microsoft YaHei','Segoe UI',system-ui,sans-serif">你的主力 AI</text>
+    <text x="72" y="59" text-anchor="middle" fill="#94A3B8" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif">发一句话派活</text>
   </g>
-
-  <line x1="194" y1="154" x2="256" y2="154" stroke="#64748B" stroke-width="1.5" marker-end="url(#arrow-muted)"/>
-  <text x="225" y="143" text-anchor="middle" fill="#8B949E" font-size="11" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">MCP</text>
 
   <!-- Guanjia Orchestration Boundary -->
-  <rect x="262" y="24" width="536" height="264" rx="12" fill="#11161F" stroke="#2D333B" stroke-dasharray="4 4"/>
-  <text x="280" y="48" fill="#8B949E" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif">Guanjia 本机编排层</text>
-  <text x="780" y="48" text-anchor="end" fill="#6E7681" font-size="11" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">100% local</text>
+  <rect x="216" y="22" width="626" height="240" rx="12" fill="#11161F" stroke="#2D333B" stroke-dasharray="4 4"/>
+  <text x="236" y="46" fill="#8B949E" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif">Guanjia 全自动托管 · 自动开工作树 · 多账号池自动切号</text>
 
-  <!-- Fan-out -->
-  <path d="M 262 154 C 278 154, 278 94, 296 94" stroke="#484F58" stroke-width="1.4" fill="none"/>
-  <line x1="262" y1="154" x2="296" y2="154" stroke="#484F58" stroke-width="1.4"/>
-  <path d="M 262 154 C 278 154, 278 214, 296 214" stroke="#484F58" stroke-width="1.4" fill="none"/>
-  <circle cx="262" cy="154" r="2.5" fill="#64748B"/>
+  <!-- Arrow: Main AI -> Stage 1 -->
+  <line x1="168" y1="136" x2="234" y2="136" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
+  <text x="192" y="125" text-anchor="middle" fill="#8B949E" font-size="11" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">MCP</text>
 
-  <!-- Worker 1 -->
-  <g transform="translate(296, 68)">
-    <rect width="208" height="52" rx="8" fill="#161B22" stroke="#2D333B"/>
-    <circle cx="18" cy="21" r="3.5" fill="#34D399"/>
-    <text x="30" y="25" fill="#E6EDF3" font-size="13" font-weight="600" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">Codex</text>
-    <text x="30" y="42" fill="#8B949E" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">Worktree A 隔离写 · 跑测</text>
+  <!-- Stage 1: Antigravity (Plan) -->
+  <g transform="translate(238, 78)">
+    <rect width="174" height="116" rx="10" fill="#151929" stroke="#4F46E5"/>
+    <rect x="14" y="14" width="60" height="21" rx="10.5" fill="#6366F1" fill-opacity="0.22"/>
+    <text x="44" y="28.5" text-anchor="middle" fill="#A5B4FC" font-size="11" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">01 规划</text>
+    <text x="14" y="59" fill="#F0F6FC" font-size="15" font-weight="700" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">Antigravity</text>
+    <text x="14" y="81" fill="#94A3B8" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">调研代码结构</text>
+    <text x="14" y="99" fill="#94A3B8" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">输出重构方案</text>
   </g>
 
-  <!-- Worker 2 -->
-  <g transform="translate(296, 128)">
-    <rect width="208" height="52" rx="8" fill="#161B22" stroke="#2D333B"/>
-    <circle cx="18" cy="21" r="3.5" fill="#34D399"/>
-    <text x="30" y="25" fill="#E6EDF3" font-size="13" font-weight="600" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">Qoder / 其他 CLI</text>
-    <text x="30" y="42" fill="#8B949E" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">Worktree B 隔离写 · 跑测</text>
+  <!-- Arrow: Stage 1 -> Stage 2 -->
+  <line x1="412" y1="136" x2="438" y2="136" stroke="#818CF8" stroke-width="1.6" marker-end="url(#arrow-indigo)"/>
+
+  <!-- Stage 2: Qoder (Implement) -->
+  <g transform="translate(442, 78)">
+    <rect width="174" height="116" rx="10" fill="#111E1B" stroke="#10B981"/>
+    <rect x="14" y="14" width="60" height="21" rx="10.5" fill="#10B981" fill-opacity="0.2"/>
+    <text x="44" y="28.5" text-anchor="middle" fill="#6EE7B7" font-size="11" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">02 实现</text>
+    <text x="14" y="59" fill="#F0F6FC" font-size="15" font-weight="700" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">Qoder</text>
+    <text x="14" y="81" fill="#94A3B8" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">自动开工作树写代码</text>
+    <text x="14" y="99" fill="#94A3B8" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">自动跑测 · 不脏主目录</text>
   </g>
 
-  <!-- Worker 3 -->
-  <g transform="translate(296, 188)">
-    <rect width="208" height="52" rx="8" fill="#161B22" stroke="#2D333B"/>
-    <circle cx="18" cy="21" r="3.5" fill="#38BDF8"/>
-    <text x="30" y="25" fill="#E6EDF3" font-size="13" font-weight="600" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">DeepSeek / Gemini</text>
-    <text x="30" y="42" fill="#8B949E" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">网页只读 · 调研与审查</text>
+  <!-- Arrow: Stage 2 -> Stage 3 -->
+  <line x1="616" y1="136" x2="642" y2="136" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrow-emerald)"/>
+
+  <!-- Stage 3: Codex (Verify) -->
+  <g transform="translate(646, 78)">
+    <rect width="174" height="116" rx="10" fill="#1E1912" stroke="#D97706"/>
+    <rect x="14" y="14" width="60" height="21" rx="10.5" fill="#F59E0B" fill-opacity="0.2"/>
+    <text x="44" y="28.5" text-anchor="middle" fill="#FCD34D" font-size="11" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">03 验收</text>
+    <text x="14" y="59" fill="#F0F6FC" font-size="15" font-weight="700" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">Codex</text>
+    <text x="14" y="81" fill="#94A3B8" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">独立审查 Diff</text>
+    <text x="14" y="99" fill="#94A3B8" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">过测且无冲突才合回</text>
   </g>
 
-  <!-- Converge to Merge Gate -->
-  <path d="M 504 94 C 536 94, 536 124, 568 124" stroke="#34D399" stroke-width="1.5" fill="none" marker-end="url(#arrow-emerald)"/>
-  <path d="M 504 154 C 536 154, 536 124, 568 124" stroke="#34D399" stroke-width="1.5" fill="none"/>
-
-  <!-- Merge Gate -->
-  <g transform="translate(574, 82)">
-    <rect width="198" height="84" rx="10" fill="#0F201B" stroke="#238636"/>
-    <text x="99" y="36" text-anchor="middle" fill="#E6EDF3" font-size="13.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">验收 &amp; 安全合回</text>
-    <text x="99" y="58" text-anchor="middle" fill="#7EE787" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">实跑测试 · 无冲突才合并</text>
-  </g>
-
-  <!-- Read-only bypass -->
-  <path d="M 504 214 L 780 214 C 814 214, 814 170, 848 170" stroke="#38BDF8" stroke-width="1.4" stroke-dasharray="4 3" fill="none" marker-end="url(#arrow-sky)"/>
-  <text x="673" y="204" text-anchor="middle" fill="#79C0FF" font-size="11" font-family="'PingFang SC','Microsoft YaHei',sans-serif">只读结论直达</text>
-
-  <!-- Merge Gate -> Delivery -->
-  <path d="M 772 124 L 806 124 C 824 124, 824 140, 848 140" stroke="#34D399" stroke-width="1.5" fill="none" marker-end="url(#arrow-emerald)"/>
+  <!-- Feedback loop: Stage 3 -> Stage 2 -->
+  <path d="M 733 194 L 733 214 L 529 214 L 529 198" stroke="#FBBF24" stroke-opacity="0.75" stroke-width="1.4" stroke-dasharray="4 3" fill="none" marker-end="url(#arrow-amber)"/>
+  <text x="631" y="229" text-anchor="middle" fill="#FCD34D" font-size="10.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">验收未通过 · 自动打回返工</text>
 
   <!-- Footnote -->
-  <text x="530" y="270" text-anchor="middle" fill="#6E7681" font-size="11" font-family="'PingFang SC','Microsoft YaHei',sans-serif">多账号轮转容灾 · 限流自动冷却 · 冲突仅保留 diff，不覆盖本地文件</text>
+  <text x="529" y="250" text-anchor="middle" fill="#6E7681" font-size="10.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">全程自动跑完，不用自己盯窗口 · 有冲突只留 diff，不覆盖你的代码</text>
 
-  <!-- Delivery -->
-  <g transform="translate(854, 112)">
-    <rect width="158" height="84" rx="10" fill="#161B22" stroke="#30363D"/>
-    <text x="79" y="36" text-anchor="middle" fill="#F0F6FC" font-size="14" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">回到原窗口</text>
-    <text x="79" y="59" text-anchor="middle" fill="#8B949E" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">真实 diff · 测试输出</text>
+  <!-- Arrow: Stage 3 -> Delivery -->
+  <line x1="820" y1="136" x2="882" y2="136" stroke="#34D399" stroke-width="1.6" marker-end="url(#arrow-emerald)"/>
+  <text x="862" y="125" text-anchor="middle" fill="#7EE787" font-size="10.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">通过</text>
+
+  <!-- Right: Delivery -->
+  <g transform="translate(886, 92)">
+    <rect width="130" height="88" rx="10" fill="#0F201B" stroke="#238636"/>
+    <text x="65" y="34" text-anchor="middle" fill="#E6EDF3" font-size="14" font-weight="700" font-family="'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif">回到原窗口</text>
+    <text x="65" y="55" text-anchor="middle" fill="#7EE787" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">安全合回代码</text>
+    <text x="65" y="73" text-anchor="middle" fill="#8B949E" font-size="10.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">真实 diff · 验收报告</text>
   </g>
 </svg>
