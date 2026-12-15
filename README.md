@@ -31,7 +31,7 @@
 
 <a id="install"></a>
 
-## 一句话接入你的 AI
+## 一句话配置
 
 下面这句话发给你的（Claude Code / Cursor / Codex / Antigravity / Qoder / WorkBuddy / ZCode），会自动安装、接入：
 
