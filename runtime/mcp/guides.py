@@ -47,16 +47,12 @@ _PROMPT_SPECS = (
 
 _PROMPTS_BY_NAME = {item["name"]: item for item in _PROMPT_SPECS}
 
-_CORE_DISPATCH_RULES = (
-    "1. 派前调用 `guanjia_status` 查空闲槽位与可用执行者；无可用账号时调 `guanjia_panel` 配置。通常省略 `backend` 由队列自动分配。",
-    "2. 独立任务用 `guanjia_dispatch`，有先后依赖用 `guanjia_workflow`；派发后挂起回执中的 `completionMonitor`，按完成顺序用 `guanjia_result` 验收。",
-    "3. 停滞或重派前先 `guanjia_stop` 确认终态；终态以真实 `git diff`、源码与测试输出核验，不凭回复自述判定。",
-)
-
 _INITIALIZE_INSTRUCTIONS = "\n".join(
     (
         "管家（Guanjia）本地多执行者调度约定：",
-        *_CORE_DISPATCH_RULES,
+        "1. 派前调用 `guanjia_status` 查空闲槽位与可用执行者；无可用账号时调 `guanjia_panel` 配置。通常省略 `backend` 由队列自动分配。",
+        "2. 独立任务用 `guanjia_dispatch`，有先后依赖用 `guanjia_workflow`；派发后挂起回执中的 `completionMonitor`，按完成顺序用 `guanjia_result` 验收。",
+        "3. 停滞或重派前先 `guanjia_stop` 确认已停止；验收以 `git diff`、按需抽查源码与真实测试输出为准（大改动交 `guanjia_review`），不凭回复自述判定。",
         f"完整策略与工具清单见 `{STRATEGY_URI}`、`{TOOLS_URI}`，或调用模板 `guanjia_delegate` / `guanjia_investigate` / `guanjia_review`。",
     )
 )
@@ -65,11 +61,15 @@ _STRATEGY_GUIDE = "\n".join(
     (
         "# 管家策略",
         "",
+        "主队上下文是最高优先级稀缺资源，任何冗余输出与无效读取均视为违规。"
+        "派发后必须挂 completionMonitor 等通知，严禁高频 `guanjia_result` 轮询。",
+        "",
         "## 1. 需求对齐与拆分",
         "- 能通过读代码确认的事实不提问；存在边界歧义时，用通俗推荐选项一次问清。",
         "- 极小改动直接处理；大范围读改与并行任务派发执行，主对话聚焦目标推进与核验。",
         "",
         "## 2. 质量与收口",
+        "- 主队只读回执摘要与产物路径拍板；需要细节时按 `replyFile`/产物路径单独取，绝不把大源码、大日志吞进上下文。",
         "- 只读调研或定位 Bug 时使用 `guanjia_investigate`；大范围或高风险改动后使用 `guanjia_review` 做独立审查（仅传原始需求与改动文件清单）。",
         "- 向用户汇报结论与变更事实，避免裸露内部状态码。",
     )
