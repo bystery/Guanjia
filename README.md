@@ -36,7 +36,7 @@
 ## 一句话配置
 
 ```text
-帮我把 https://github.com/bystery/guanjia 部署到这台电脑并接入你当前的 MCP，克隆后严格按仓库里的 docs/ai-setup.md 执行，完成后告诉我现在能直接派哪些 AI 干活。
+帮我把 https://github.com/bystery/Guanjia 部署到这台电脑并接入你当前的 MCP，克隆后严格按仓库里的 docs/ai-setup.md 执行，完成后告诉我现在能直接派哪些 AI 干活。
 ```
 
 <details>
