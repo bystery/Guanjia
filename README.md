@@ -119,7 +119,7 @@ python -m pip install .
 
 ## 定位对比：与 T3 Code、Magpie、原生 Subagents
 
-[T3 Code](https://github.com/pingdotgg/t3code) 需要切到新客户端自己盯多个窗口，[Magpie](https://github.com/yetone/magpie) 是本地 HTTP API 代理，宿主原生 Subagents 绑死单一账号；**Guanjia（管家）**不换你现在的主力 AI，发一句话自动开工作树、多账号池自动选号、全自动跑测合回。
+[T3 Code](https://github.com/pingdotgg/t3code) 需要切到新客户端自己盯多个窗口，[Magpie](https://github.com/yetone/magpie) 是本地 HTTP API 代理，宿主原生 Subagents 绑死单一账号；**Guanjia（管家）** 不换你现在的主力 AI，发一句话自动开工作树、多账号池自动选号、全自动跑测合回。
 
 <div align="center">
 <picture>
