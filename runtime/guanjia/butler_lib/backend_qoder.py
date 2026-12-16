@@ -11,9 +11,10 @@ from . import dispatch_contract as contract
 from . import qoder_login, qoder_session
 from .account_login import BrowserLogin, profile_directory
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, not_sent_refusal
-from .backend_runtime import (Backend, BRIDGES_DIR, CatalogPolicy, DRIVERS_DIR, NODE,
-                              NativeTurnFiles, ProfileSpec, attach_facts, discover_models,
-                              hidden_console_kwargs, node_preload_args, redact, run_driver)
+from .backend_core import Backend, CatalogPolicy, ProfileSpec, attach_facts, discover_models
+from .driver_exec import BRIDGES_DIR, DRIVERS_DIR, NODE, hidden_console_kwargs, node_preload_args, run_driver
+from .session_io import NativeTurnFiles
+from .secrets import redact
 
 from .install_paths import InstallPath, windows_product_path
 
@@ -142,30 +143,6 @@ def _browser_login(command: tuple[InstallPath, ...], product: str) -> BrowserLog
                         verify_profile_on_exit=True)
 
 
-def _run(command: tuple[InstallPath, ...], product: str,
-         prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeout_s: int | None) -> DispatchReceipt:
-    run_dir.mkdir(parents=True, exist_ok=True)
-    if error := _effort_allowed(profile):
-        return error
-    model = profile["model"]
-    native_profile = _bound_profile(product, profile["accountEntry"])
-    if native_profile is None:
-        return not_sent_refusal("E_ACCOUNT_AUTH_REQUIRED")
-    cfg = _turn_cfg(cwd, run_dir, profile, profile.get("effort", "product_default"),
-                    timeout_s, command, product, native_profile)
-    cfg["prompt"] = prompt
-    # 驱动等待：None=完成驱动（协议桥 等原生 result 事件，无任务截止）；
-    # 显式预算仅作为本地观察窗口，保留收尾宽限。
-    files = NativeTurnFiles(run_dir)
-    result = run_driver(_TURN_DRIVER, run_dir / _TURN_CONFIG, cfg,
-                        None if timeout_s is None else timeout_s + 60,
-                        cancel_requested=files.cancel_requested)
-    result = _qoder_receipt(result, cfg)
-    result["argv_flags"] = {"permissionMode": cfg["permissionMode"], "model": model,
-                            "reusedConversation": False, "adapter": product}
-    return result
-
-
 def _managed_run(command: tuple[InstallPath, ...], product: str, prompt: str, cwd: Path, run_dir: Path,
                  profile: ExecutionProfile, timeout_s: int | None) -> DispatchReceipt:
     """原生会话恢复；每会话使用隔离存储，凭据保持所选账号绑定。"""
@@ -246,12 +223,11 @@ def _quota_driver(request: dict, *, timeout: int = 13) -> dict:
 
 def _backend(product: str, command: tuple[InstallPath, ...], model: str | None) -> Backend:
     display = {"qoder_cn": "Qoder CN", "qoder": "Qoder"}.get(product, "QoderWork CN")
-    return Backend(partial(_run, command, product), partial(_models, product, command),
+    return Backend(partial(_managed_run, command, product), partial(_models, product, command),
                    (str(BRIDGES_DIR / "qoder_sdk_core.mjs"), str(DRIVERS_DIR / _TURN_DRIVER)), model, _PERMISSION,
                    permission_options=_PERMISSIONS,
                    display_name=display,
                    install_paths=tuple(dict.fromkeys((NODE, *command))),
-                   managed_run=partial(_managed_run, command, product),
                    managed_account_selection=True, managed_efforts=_EFFORTS,
                    can_set_context=True, stall_seconds=120, native_accounts_only=True,
                    # SDK 目录保留全部模型，避免展示用的 enabled 状态拦截已配置模型。
@@ -262,6 +238,7 @@ def _backend(product: str, command: tuple[InstallPath, ...], model: str | None) 
                    profile_spec=ProfileSpec(
                        ("qoder",), ("user", "machine_id", "auth.v1.dat", "auth-v2.dat", "local state"),
                        cleanup_folders=(("logs", "log"), (".cache", "cache"), ("tmp", "tmp")),
+                       profile_env_keys=("QODER_CONFIG_DIR",),
                    ))
 
 

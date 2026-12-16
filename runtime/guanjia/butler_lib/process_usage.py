@@ -56,9 +56,20 @@ def _profile_hints() -> tuple:
             "chrome", "msedge", "electron", "claude", "node", "python")
 
 
+@cache
+def _profile_env_keys() -> tuple[str, ...]:
+    from .backends import REGISTRY
+
+    extra = [
+        key
+        for backend in REGISTRY.values()
+        if backend.profile_spec is not None
+        for key in backend.profile_spec.profile_env_keys
+    ]
+    return tuple(dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", *extra)))
+
+
 _COMMAND_NAMES = re.compile(r"(?<![\w.-])([\w.-]+\.(?:exe|mjs|cjs|js|py))\b", re.IGNORECASE)
-_PROFILE_ENV_KEYS = ("HOME", "USERPROFILE", "CODEX_HOME", "CODEBUDDY_CONFIG_DIR",
-                     "QODER_CONFIG_DIR", "APPDATA", "LOCALAPPDATA")
 
 _PROCESS_BASIC_INFORMATION = 0
 
@@ -219,7 +230,7 @@ def _record_from(handle, pid: int, name: str) -> dict:
     record["cmdline"] = cmdline
     record["cwd"] = cwd
     if environment is not None:
-        record["env"] = {key: environment.get(key) for key in _PROFILE_ENV_KEYS}
+        record["env"] = {key: environment.get(key) for key in _profile_env_keys()}
     record["unreadable"] = _is_profile_process(name, cmdline) and (
         not cmdline or cwd is None or environment is None)
     return record
@@ -330,7 +341,7 @@ def usage_snapshot() -> list[dict] | None:
                         record["error"] = "进程信息不可读（psutil）"
                         continue
                     if key == "env":
-                        value = {key: value.get(key) for key in _PROFILE_ENV_KEYS}
+                        value = {key: value.get(key) for key in _profile_env_keys()}
                     elif key == "cmdline":
                         value = " ".join(value)
                     elif key == "openFiles":

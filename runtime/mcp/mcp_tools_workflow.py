@@ -90,7 +90,7 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
                 return {"ok": False, "error": error, "detail": t.get("id")}
             if managed or t.get("expectedReply") is not None:
                 adapter = get_backend(backend)
-                if not adapter.managed_run:
+                if not adapter.supports_managed_session:
                     return {"ok": False, "error": "E_MANAGED_OPTIONS", "detail": t.get("id")}
             t["backend"] = backend
         t_cwd = str(t.get("cwd") or "").strip()

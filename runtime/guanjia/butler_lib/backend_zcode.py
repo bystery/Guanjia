@@ -17,9 +17,11 @@ from pathlib import Path
 from .account_login import BrowserLogin, LoginFailure, profile_directory
 from .executor_contract import model_scoped_only
 from .dispatch_contract import AccountBinding, DispatchReceipt, ExecutionProfile
-from .backend_runtime import (Backend, CatalogPolicy, DRIVERS_DIR, NODE, NO_WINDOW, ProfileSpec,
-                              NativeTurnFiles, attach_facts, discover_models, redact, reply_fields, run_driver,
-                              verify_project)
+from .backend_core import Backend, CatalogPolicy, ProfileSpec, attach_facts, discover_models, reply_fields, verify_project
+from .driver_exec import DRIVERS_DIR, NODE, NO_WINDOW, run_driver
+from .session_io import NativeTurnFiles
+from .secrets import redact
+from .storage import file_lock, write_json
 from .dispatch_contract import (NOT_SENT, QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN,
                                 not_sent_refusal)
 from .zcode_credentials import credential_secret_env, ensure_credential_secret, profile_file
@@ -82,10 +84,10 @@ def ensure_isolated_telemetry(home: Path) -> Path:
     if path.is_file() and path.stat().st_size > 0:
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"deviceMid": secrets.token_hex(16)}, ensure_ascii=False)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(payload)
+    with file_lock(path.with_suffix(".lock")):
+        if path.is_file() and path.stat().st_size > 0:
+            return path
+        write_json(path, {"deviceMid": secrets.token_hex(16)})
     return path
 
 
@@ -481,35 +483,8 @@ def _zcode_receipt(result: dict, profile: dict, provider: str, permission: str,
 
 
 def _run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeout_s: int | None) -> DispatchReceipt:
-    """ZCode CLI 单次真实发送（zcode.cjs app-server --stdio，bridges/zcode_app_server.mjs 适配器原文复用）。
-    隔离数据根 owned；发送一次不重发；收尾 stdin.end()，不 taskkill。
-    timeout_s=None 完成驱动：等原生 turn 终态事件，不设任务截止。"""
-    error, native_home, provider, model, start_plan = _plan_preflight(profile)
-    if error:
-        return error
-    entry = profile["accountEntry"]
-    access = profile.get("access", "accept-edits")
-    permission = _PERMISSION if access == "full" else "build"
-    cwd, run_dir = Path(cwd), Path(run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    home = native_home
-    ensure_isolated_telemetry(home)
-    seed_info = {"nativeProfile": True, "dataBaseDir": str(home)}
-    cfg = _turn_cfg(prompt, cwd, run_dir, home, native_home, entry, provider, model,
-                    start_plan, profile, timeout_s, permission)
-    result = _drive_turn(run_dir, cfg, timeout_s, str(profile["account"]))
-    result["isolation"] = seed_info
-    result["argv_flags"] = {"permissionMode": permission, "model": model, "reusedConversation": False,
-                            "adapter": "zcode_app_server.mjs",
-                            "reasoning": "Flash 新会话未指定时使用 high，显式档优先"}
-    return _zcode_receipt(result, profile, provider, permission)
-
-
-def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile, timeout_s: int | None) -> DispatchReceipt:
     """ZCode 托管型单轮：同原生会话跨进程续聊（session/resume）+ 原生停止（session/stop）。
-    协议证据（静态核对 zcode.cjs 内建 schema）：session/resume 参数
-    {sessionId 必填, workspace{workspacePath,workspaceKey}}，返回快照含 .session/.settings；
-    会话库持久于 ZCODE_DATA_BASE_DIR（.zcode/v2 + sessions），故各轮共用同一隔离数据根。"""
+    会话库持久于 ZCODE_DATA_BASE_DIR（.zcode/v2 + sessions），各轮共用同一隔离数据根。"""
     error, native_home, provider, model, start_plan = _plan_preflight(profile)
     if error:
         return error
@@ -779,13 +754,14 @@ BACKENDS = {
                          None, _PERMISSION,
                          stall_seconds=600,
                          install_paths=(NODE, ZCODE_CJS, ZCODE_ELECTRON),
-                         managed_run=_managed_run, managed_account_selection=True, quota=_quota,
+                         managed_account_selection=True, quota=_quota,
                          managed_efforts=("disabled", "enabled", "low", "medium", "high", "xhigh", "max"),
                          native_accounts_only=True,
                          profile_spec=ProfileSpec(
                              ("zcode",), (".credential-secret", "credentials.json", "config.json",
                                           "provider_config.json", "telemetry-state.json"),
                              session_layout="zcode",
+                             session_rel_paths=(Path(".zcode/cli/db"), Path(".zcode/v2/sessions")),
                          ),
                          catalog_policy=CatalogPolicy(cache_tag="plans-v8", entitlements=True, cache_first=True,
                                                       offer_evidence="active_plan", account_revision=_catalog_account_revision),

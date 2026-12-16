@@ -137,7 +137,17 @@ def load_pool(backend: str, default_entries: list | None = None, *, include_disa
     return entries if include_disabled else [e for e in entries if e.get("enabled") is not False]
 
 
-def save_account(backend: str, defaults: list, account: str, changes: dict, *, add=False) -> None:
+def save_account(
+    backend: str,
+    defaults: list,
+    account: str,
+    changes: dict,
+    *,
+    add=False,
+    reset_state: bool = False,
+) -> None:
+    target_entry = None
+    should_reset = False
     with db.transaction() as conn:
         pool = _read_pool_rows(conn, backend, defaults)
         entry = next((row for row in pool if row["account"] == account), None)
@@ -151,14 +161,20 @@ def save_account(backend: str, defaults: list, account: str, changes: dict, *, a
                 for row in pool
             ):
                 raise AccountAlreadyConnected("该账号已在账号池中")
-            pool.append(_normalize_entry(backend, {"account": account, **changes}))
+            target_entry = _normalize_entry(backend, {"account": account, **changes})
+            pool.append(target_entry)
         elif entry is not None:
             entry.update(changes)
+            target_entry = _normalize_entry(backend, entry)
+            pool = [target_entry if row is entry else row for row in pool]
         else:
             raise ValueError("账号不存在")
         _write_pool_rows(conn, backend, pool)
-        if add or reenabled:
-            queue_store.reset_account_state(conn, backend, account)
+        should_reset = bool(add or reenabled or reset_state)
+        if should_reset:
+            _reset_account_runtime_state(conn, backend, account)
+    if should_reset and target_entry is not None:
+        _clear_negative_auth_cache(target_entry)
 
 
 def _clear_negative_auth_cache(entry: dict) -> None:
@@ -194,22 +210,22 @@ def _clear_quota_observation(conn, backend: str, account: str) -> None:
         db.write_kv(conn, key, existing)
 
 
+def _reset_account_runtime_state(conn, backend: str, account: str) -> None:
+    queue_store.reset_account_state(conn, backend, account)
+    _clear_quota_observation(conn, backend, account)
+
+
 def _read_quota_observations(backend: str) -> dict:
     return db.get_kv_object(_quota_kv_key(backend))
 
 
 def _carry_over_sessions(backend: str, old_dir: Path, new_dir: Path) -> None:
     """Preserve isolated native session history when re-logging into the same account."""
-    rel_paths = {
-        "zcode": (Path(".zcode/cli/db"), Path(".zcode/v2/sessions")),
-        "codex": (Path("sessions"),),
-        "antigravity": (
-            Path(".gemini/antigravity-cli/conversations"),
-            Path(".gemini/antigravity-cli/brain"),
-            Path(".gemini/config/projects"),
-        ),
-        "miaoshou": (Path(".meituan-catpaw/data"),),
-    }.get(backend, ())
+    from .backends import REGISTRY
+
+    adapter = REGISTRY.get(backend)
+    spec = adapter.profile_spec if adapter is not None else None
+    rel_paths = spec.session_rel_paths if spec is not None else ()
     for rel in rel_paths:
         src = old_dir / rel
         dst = new_dir / rel
@@ -263,8 +279,7 @@ def upsert_login_account(
         if existing is None:
             pool.append(_normalize_entry(backend, {"account": reference, **entry}))
             _write_pool_rows(conn, backend, pool)
-            queue_store.reset_account_state(conn, backend, reference)
-            _clear_quota_observation(conn, backend, reference)
+            _reset_account_runtime_state(conn, backend, reference)
             return reference, False
 
         old_profile = existing.get("nativeProfile")
@@ -289,8 +304,7 @@ def upsert_login_account(
         normalized = _normalize_entry(backend, updated)
         new_pool = [normalized if row is existing else row for row in pool]
         _write_pool_rows(conn, backend, new_pool)
-        queue_store.reset_account_state(conn, backend, target_account)
-        _clear_quota_observation(conn, backend, target_account)
+        _reset_account_runtime_state(conn, backend, target_account)
     _clear_negative_auth_cache(normalized)
     if isinstance(old_profile, str) and old_profile and old_profile != reference:
         old_dir = native_account_dir(backend, old_profile)

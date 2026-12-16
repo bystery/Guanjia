@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -92,18 +91,6 @@ def _inflight_view(runs_root: Path, *, diag: bool = False) -> dict:
     return view
 
 
-def _backend_readiness_row(name: str, queue_snapshot: dict) -> tuple[str, dict, dict]:
-    denial = session_access.denial(name)
-    status = executor_readiness.backend_status(name, queue_snapshot=queue_snapshot)
-    readiness = executor_readiness.backend_readiness(name, status, session_denial=denial)
-    return name, status, readiness
-
-
-def _all_backend_readiness(queue_snapshot: dict) -> list[tuple[str, dict, dict]]:
-    with ThreadPoolExecutor(max_workers=max(1, len(REGISTRY))) as pool:
-        return list(pool.map(lambda name: _backend_readiness_row(name, queue_snapshot), sorted(REGISTRY)))
-
-
 def _short_goal(text: str) -> str:
     clean = " ".join(str(text or "").split())
     if len(clean) <= JOURNAL_SUMMARY_CHARS:
@@ -126,7 +113,7 @@ def _tool_status(ctx: McpContext, args: dict) -> dict:
         raise _ToolError("E_BAD_STATUS_DETAIL", "detail 必须为 brief、full 或 diag")
     if mode == "brief":
         snap = dispatch_queue.snapshot()
-        rows = _all_backend_readiness(snap)
+        rows = executor_readiness.all_backend_readiness(snap)
         dispatchable = [name for name, _, rd in rows if rd["state"] == "ready"]
         blocked = [{"backend": name, "reason": rd["reason"]} for name, _, rd in rows if rd["state"] != "ready"]
         return {
@@ -173,7 +160,7 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, *, diag: 
                    if ctx.record_visible(runs_store.order_of(row), scope)]
     queue_snapshot = dispatch_queue.snapshot()
     backends = []
-    for name, status, rd in _all_backend_readiness(queue_snapshot):
+    for name, status, rd in executor_readiness.all_backend_readiness(queue_snapshot):
         denial = session_access.denial(name)
         clean_rd = {k: v for k, v in rd.items() if v is not None and v != ""}
         row = {
@@ -303,6 +290,9 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, *, diag: 
 
 
 def _tool_result(ctx: McpContext, args: dict) -> dict:
+    full = args.get("full", False)
+    if type(full) is not bool:
+        raise _ToolError("E_BAD_RESULT_ARGS", "full 必须为布尔值")
     payload = _result_payload(ctx, args, auto_ack=True)
     if payload.get("error") == "E_RUN_NOT_FOUND":
         from .mcp_tools_workflow import workflow_task_result
@@ -319,7 +309,7 @@ def _tool_result(ctx: McpContext, args: dict) -> dict:
         task = workflow_task_result(ctx, args, payload["runId"])
         if task is not None:
             return task
-    return _slim_result(payload)
+    return _slim_result(payload, full=full)
 
 
 def _tool_wait(ctx: McpContext, args: dict) -> dict:

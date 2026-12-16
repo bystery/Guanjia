@@ -12,7 +12,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from . import db, process_identity, process_usage, runs_store
-from .backend_runtime import redact
+from .secrets import redact
 from .fs_safety import is_link_or_junction, rmtree_force
 from .parent_chain import RUN_ID_RE
 from .path_security import canonical_cwd, canonical_display, same_cwd, scoped_file

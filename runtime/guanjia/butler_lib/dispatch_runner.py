@@ -25,11 +25,11 @@ from butler_lib.executor_contract import (
 from .process_usage import runner_tree_cpu_times
 from .storage import read_native_reply_preview
 from . import accounts, catalog, dispatch_queue, executor_policy, run_control, runs_store, session_access
-from .backend_runtime import sanitize_obj, tail_text
+from .secrets import sanitize_obj, tail_text
 from .backends import REGISTRY, account_pool, run_order
 
 WATCH_INTERVAL_S = 30
-BUSY_CPU_SECONDS = 0.05
+BUSY_CPU_SECONDS = 2.0
 DEFAULT_MAX_RUNTIME_S = 21600
 DEFAULT_IDLE_TIMEOUT_S = 900
 MAX_RUNTIME_ENV = "GUANJIA_RUN_MAX_RUNTIME_S"
@@ -38,11 +38,9 @@ IDLE_ERROR_CODE = "E_RUNNER_IDLE_TIMEOUT"
 MAX_ERROR_CODE = "E_RUNNER_TIMEOUT"
 ACTIVITY_FILES = (
     "native-frame.json",
-    "native-io.log",
     "native-turn.json",
     "native-reply.txt",
     "browser/journal.json",
-    "browser/diagnostics.log",
 )
 
 _TIMEOUT_ERRORS = {
@@ -476,75 +474,104 @@ def _pool_entry(backend: str, account: str) -> dict | None:
     return None
 
 
-def orchestrate_order(
-    order: dict,
-    run_dir,
-    prompt: str,
-    *,
-    timeout_s: int | None = None,
-    prepare=None,
-    on_wait=None,
-) -> dict:
-    """Dispatch one model per acquired slot and reclaim capacity between attempts."""
-    from butler_lib import dispatch_contract as contract
+_SAFE_FAILED_FAILOVER_CATEGORIES = frozenset({
+    CATEGORY_RATE_LIMITED,
+    CATEGORY_MODEL_UNAVAILABLE,
+    CATEGORY_ACCOUNT_UNAVAILABLE,
+    CATEGORY_TRANSIENT,
+    CATEGORY_EXECUTOR_UNAVAILABLE,
+})
 
-    run_dir = Path(run_dir)
-    backend = str(order.get("backend") or "")
-    requested_backend = order.get("pinnedBackend") or backend
-    adapter = REGISTRY[backend] if backend else None
-    cwd = Path(order.get("cwd") or ".")
-    active_prompt = prompt
-    prepared = False
 
-    def _prepare_execution() -> None:
-        nonlocal order, cwd, active_prompt, prepared
-        if prepare is not None:
-            order, active_prompt = prepare(order)
-            cwd = Path(order["cwd"])
-        prepared = True
-    attempts: list = []
-    missing_models: set[str] = set()
+class _OrderRunner:
+    """Explicit state machine for one dispatched order across slots, accounts, and models."""
 
-    def _final(receipt: dict, *, accepted: bool | None = None) -> dict:
+    def __init__(self, order: dict, run_dir: Path, prompt: str, *, timeout_s: int | None, prepare, on_wait) -> None:
+        from butler_lib import dispatch_contract as contract
+
+        self.contract = contract
+        self.order = order
+        self.run_dir = Path(run_dir)
+        self.active_prompt = prompt
+        self.timeout_s = timeout_s
+        self.prepare = prepare
+        self.on_wait = on_wait
+        self.backend = str(order.get("backend") or "")
+        self.requested_backend = order.get("pinnedBackend") or self.backend
+        self.adapter = REGISTRY[self.backend] if self.backend else None
+        self.cwd = Path(order.get("cwd") or ".")
+        self.prepared = False
+        self.attempts: list = []
+        self.missing_models: set[str] = set()
+        self.exhausted_models: dict[tuple[str, str], set[str]] = {}
+
+    def prepare_execution(self) -> None:
+        if not self.prepared:
+            if self.prepare is not None:
+                self.order, self.active_prompt = self.prepare(self.order)
+                self.cwd = Path(self.order["cwd"])
+            self.prepared = True
+
+    def final(self, receipt: dict, *, accepted: bool | None = None) -> dict:
         merged = dict(receipt)
-        merged.setdefault("backend", backend)
-        merged["requestedBackend"] = requested_backend
-        merged["attempts"] = list(attempts)
+        merged.setdefault("backend", self.backend)
+        merged["requestedBackend"] = self.requested_backend
+        merged["attempts"] = list(self.attempts)
         if accepted is not None:
             merged["accepted"] = bool(accepted)
             merged["ok"] = bool(accepted)
         return merged
 
-    def _terminal(code, error, *, account=None, state=contract.NOT_SENT) -> dict:
+    def terminal(self, code, error, *, account=None, state=None, diagnostics=None) -> dict:
         terminal = {
             "accepted": False,
             "ok": False,
-            "dispatchState": state,
+            "dispatchState": self.contract.NOT_SENT if state is None else state,
             "error_code": code or "E_TASK_FAILED",
             "error": str(error),
         }
         if account:
             terminal["account"] = account
-        return _final(terminal, accepted=False)
+        if diagnostics is not None:
+            terminal["diagnostics"] = diagnostics
+        return self.final(terminal, accepted=False)
 
-    def _cancel_terminal() -> dict:
-        return _terminal("E_CANCELLED_BEFORE_SEND", _CANCEL_ERROR, state=contract.CANCELLED)
+    def cancel_terminal(self) -> dict:
+        return self.terminal("E_CANCELLED_BEFORE_SEND", _CANCEL_ERROR, state=self.contract.CANCELLED)
 
-    exhausted_models: dict[tuple[str, str], set[str]] = {}
+    def _queue_event(self, run_id: str, event: str, **fields) -> None:
+        print(json.dumps({"at": time.time(), "event": event, "runId": run_id, **fields}, ensure_ascii=False),
+              file=sys.stderr, flush=True)
 
-    def _run_model(account: str, entry: dict, *, bound: bool = False):
-        hard_skipped, soft_busy = dispatch_queue.model_cooldowns(backend, account)
-        rejected = exhausted_models.setdefault((backend, account), set())
-        inherited = order.get("model") if order.get("managedSession") and order.get("nativeSessionId") else None
-        policy = None if inherited else executor_policy.read(backend)
+    def _sync_order_for_backend(self, new_backend: str, account: str) -> str | None:
+        from . import orders
+
+        candidate = {**self.order, "backend": new_backend, "account": account}
+        if err := orders.validate_options(candidate, new_backend):
+            return err
+        if self.order.get("backend") == new_backend and self.order.get("account") == account:
+            return None
+        self.order.update(candidate)
+        if runs_store.get(self.order["runId"]) is not None:
+            runs_store.update_order(self.order)
+        return None
+
+    def _run_model(self, account: str, entry: dict, *, bound: bool = False):
+        contract = self.contract
+        hard_skipped, soft_busy = dispatch_queue.model_cooldowns(self.backend, account)
+        rejected = self.exhausted_models.setdefault((self.backend, account), set())
+        inherited = (self.order.get("model")
+                     if self.order.get("managedSession") and self.order.get("nativeSessionId") else None)
+        policy = None if inherited else executor_policy.read(self.backend)
         models = ([inherited] if inherited else
-                  catalog.dispatch_models(backend, policy, account=account, cache_only=True))
+                  catalog.dispatch_models(self.backend, policy, account=account, cache_only=True))
         if not models:
-            missing_models.add(backend)
-            if not inherited and not catalog.dispatch_models(backend, policy, cache_only=True):
+            self.missing_models.add(self.backend)
+            if not inherited and not catalog.dispatch_models(self.backend, policy, cache_only=True):
                 return ("transfer", CATEGORY_EXECUTOR_UNAVAILABLE)
         non_hard = [model for model in models
-                    if not _model_skipped(hard_skipped, model) and contract.normalize_model_id(model) not in rejected]
+                    if not _model_skipped(hard_skipped, model)
+                    and contract.normalize_model_id(model) not in rejected]
         if not non_hard:
             return ("transfer", CATEGORY_MODEL_UNAVAILABLE)
         available = [model for model in non_hard if not _model_skipped(soft_busy, model)]
@@ -554,19 +581,19 @@ def orchestrate_order(
             if bound:
                 return ("defer", wait_s)
             return ("transfer", CATEGORY_RATE_LIMITED)
-        if runs_store.cancel_requested(run_dir.name):
-            return _cancel_terminal()
+        if runs_store.cancel_requested(self.run_dir.name):
+            return self.cancel_terminal()
 
-        if not prepared:
-            _prepare_execution()
+        self.prepare_execution()
         model = available[0]
-        receipt = _dispatch_once(backend, active_prompt, cwd, run_dir, order, entry, model, timeout_s)
-        attempts.append({**receipt, "account": account, "model": model})
-        outcome = adapter.classify_outcome(receipt, has_side_effect=_has_side_effect(receipt))
+        receipt = _dispatch_once(self.backend, self.active_prompt, self.cwd, self.run_dir,
+                                 self.order, entry, model, self.timeout_s)
+        self.attempts.append({**receipt, "account": account, "model": model})
+        outcome = self.adapter.classify_outcome(receipt, has_side_effect=_has_side_effect(receipt))
         category = _category_of(outcome)
         if category == CATEGORY_OK:
-            dispatch_queue.record_outcome(backend, account, category=category, model=model)
-            return _final(receipt, accepted=True)
+            dispatch_queue.record_outcome(self.backend, account, category=category, model=model)
+            return self.final(receipt, accepted=True)
         state = contract.dispatch_state(receipt)
         model_limited = category == CATEGORY_RATE_LIMITED and model_scoped_only(receipt)
         local_model_refusal = (
@@ -580,29 +607,38 @@ def orchestrate_order(
                          CATEGORY_RATE_LIMITED, CATEGORY_TRANSIENT)
                 and not local_model_refusal):
             dispatch_queue.record_outcome(
-                backend, account, category=category, model=model, retry_after_s=outcome.retry_after_s,
+                self.backend, account, category=category, model=model, retry_after_s=outcome.retry_after_s,
                 reset_at=outcome.reset_at, reason=_outcome_reason(outcome, receipt), model_scoped=model_limited,
                 auth_invalid=outcome.auth_invalid,
             )
         elif (category == CATEGORY_EXECUTOR_UNAVAILABLE
               and receipt.get("error_code") in _BACKEND_WIDE_REFUSAL_CODES):
             dispatch_queue.record_outcome(
-                backend, account, category=category, model=model,
+                self.backend, account, category=category, model=model,
                 reason=_outcome_reason(outcome, receipt), backend_wide=True,
             )
         if (
             state == contract.NOT_SENT
             and receipt.get("error_code") in ("E_NATIVE_SESSION_NOT_FOUND", "E_NATIVE_SESSION_NOT_RESUMABLE")
-            and order.get("nativeSessionId")
-            and not order.get("sessionHandoff")
+            and self.order.get("nativeSessionId")
+            and not self.order.get("sessionHandoff")
         ):
             return ("handoff", receipt.get("error_code"))
-        if outcome.has_side_effect or category == CATEGORY_TASK_FAILED or state != contract.NOT_SENT:
+        zero_side_effect_failed = (
+            state == contract.FAILED
+            and category in _SAFE_FAILED_FAILOVER_CATEGORIES
+            and not outcome.has_side_effect
+            and not receipt.get("reply")
+            and not receipt.get("partialReply")
+        )
+        if outcome.has_side_effect or category == CATEGORY_TASK_FAILED or (
+            state != contract.NOT_SENT and not zero_side_effect_failed
+        ):
             receipt.setdefault("error_code", "E_TASK_FAILED")
-            return _final(receipt, accepted=False)
+            return self.final(receipt, accepted=False)
         if category == CATEGORY_QUEUED:
             delay = outcome.retry_after_s if outcome.retry_after_s is not None else 15.0
-            return ("defer", min(delay, 120.0))
+            return ("backpressure", min(delay, 120.0))
         if category == CATEGORY_MODEL_UNAVAILABLE:
             rejected.add(contract.normalize_model_id(model))
             if len(available) > 1:
@@ -614,42 +650,29 @@ def orchestrate_order(
             return ("transfer", CATEGORY_RATE_LIMITED)
         return ("transfer", category)
 
-    def _run_web() -> dict:
-        if runs_store.cancel_requested(order["runId"]):
-            return _cancel_terminal()
-        runs_store.set_queue_state(order["runId"], "running", backend=backend)
-        _prepare_execution()
+    def run_web(self) -> dict:
+        if runs_store.cancel_requested(self.order["runId"]):
+            return self.cancel_terminal()
+        runs_store.set_queue_state(self.order["runId"], "running", backend=self.backend)
+        self.prepare_execution()
         receipt = _dispatch_once(
-            backend,
-            active_prompt,
-            cwd,
-            run_dir,
-            order,
-            {"account": adapter.default_account},
+            self.backend,
+            self.active_prompt,
+            self.cwd,
+            self.run_dir,
+            self.order,
+            {"account": self.adapter.default_account},
             None,
-            timeout_s,
+            self.timeout_s,
         )
-        attempts.append(dict(receipt))
-        return _final(receipt, accepted=receipt.get("accepted") is True)
+        self.attempts.append(dict(receipt))
+        return self.final(receipt, accepted=receipt.get("accepted") is True)
 
-    def _sync_order_for_backend(new_backend: str, account: str) -> str | None:
-        from . import orders
-
-        candidate = {**order, "backend": new_backend, "account": account}
-        if err := orders.validate_options(candidate, new_backend):
-            return err
-        if order.get("backend") == new_backend and order.get("account") == account:
-            return None
-        order.update(candidate)
-        if runs_store.get(order["runId"]) is not None:
-            runs_store.update_order(order)
-        return None
-
-    def _run_queue(*, pinned_backend: str | None, bound: str | None = None) -> dict:
-        nonlocal adapter, backend, active_prompt
-        run_id = order["runId"]
-        excluded = set()
-        excluded_backends = set()
+    def run_queue(self, *, pinned_backend: str | None, bound: str | None = None) -> dict:
+        contract = self.contract
+        run_id = self.order["runId"]
+        excluded: set[tuple[str, str]] = set()
+        excluded_backends: set[str] = set()
         account_soft_fails: dict[tuple[str, str], dict[str, int]] = {}
         queue_defers = 0
         total_soft_retries = 0
@@ -657,10 +680,6 @@ def orchestrate_order(
         poll = dispatch_queue.AdmissionPoll()
         prepared_backends: set[str] = set()
         last_wait = None
-
-        def queue_event(event: str, **fields) -> None:
-            print(json.dumps({"at": time.time(), "event": event, "runId": run_id, **fields}, ensure_ascii=False),
-                  file=sys.stderr, flush=True)
 
         try:
             while not runs_store.cancel_requested(run_id):
@@ -674,85 +693,91 @@ def orchestrate_order(
                 if state == "prepare":
                     candidate = decision["backend"]
                     if runs_store.cancel_requested(run_id):
-                        return _cancel_terminal()
-                    inherited = order.get("model") if order.get("nativeSessionId") else None
+                        return self.cancel_terminal()
+                    inherited = self.order.get("model") if self.order.get("nativeSessionId") else None
                     try:
                         directory = catalog.prepare_dispatch(candidate, inherited_model=inherited)
                     except Exception as exc:
                         detail = f"{type(exc).__name__}: {redact(str(exc))}"
-                        queue_event("catalog_prepare_failed", backend=candidate, error=detail)
+                        self._queue_event(run_id, "catalog_prepare_failed", backend=candidate, error=detail)
                         if bound:
-                            return _terminal("E_BACKEND_UNAVAILABLE", f"执行者 {candidate} 目录准备失败：{detail}", account=bound)
+                            return self.terminal("E_BACKEND_UNAVAILABLE", f"执行者 {candidate} 目录准备失败：{detail}",
+                                                 account=bound)
                         excluded_backends.add(candidate)
                         poll.snapshot = None
                         poll.refresh_at = 0
                         dispatch_queue.resume_prepared(run_id)
                         continue
                     if directory and directory.get("refreshFailed"):
-                        queue_event("catalog_refresh_failed", backend=candidate,
-                                    diagnostics=sanitize_obj(directory["diagnostics"]))
+                        self._queue_event(run_id, "catalog_refresh_failed", backend=candidate,
+                                          diagnostics=sanitize_obj(directory["diagnostics"]))
                     prepared_backends.add(candidate)
                     poll.snapshot = None
                     poll.refresh_at = 0
                     dispatch_queue.resume_prepared(run_id)
                     continue
                 if state == "evicted":
-                    queue_event("evicted", errorCode=decision["error_code"],
-                                error=decision.get("error"),
-                                diagnostics=decision.get("diagnostics"),
-                                excludedAccounts=sorted(excluded), excludedBackends=sorted(excluded_backends))
-                    if attempts:
-                        return _final(attempts[-1], accepted=False)
-                    if missing_models:
-                        return _terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE, account=bound)
-                    return _terminal(decision["error_code"], decision["error"], account=bound)
+                    self._queue_event(run_id, "evicted", errorCode=decision["error_code"],
+                                      error=decision.get("error"),
+                                      diagnostics=decision.get("diagnostics"),
+                                      excludedAccounts=sorted(excluded), excludedBackends=sorted(excluded_backends))
+                    if self.attempts:
+                        return self.final(self.attempts[-1], accepted=False)
+                    if self.missing_models:
+                        return self.terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE,
+                                             account=bound, diagnostics=decision.get("diagnostics"))
+                    return self.terminal(decision["error_code"], decision["error"],
+                                         account=bound, diagnostics=decision.get("diagnostics"))
                 if state == "queued":
                     runs_store.set_queue_state(run_id, "queued", position=decision.get("position"))
-                    if on_wait is not None:
-                        on_wait(decision["position"])
+                    if self.on_wait is not None:
+                        self.on_wait(decision["position"])
                     wait_until = decision["waitUntil"]
                     wait_key = (decision["position"], wait_until)
                     if wait_key != last_wait:
-                        queue_event("queued", position=decision["position"], waitUntil=wait_until,
-                                    pinnedBackend=pinned_backend, pinnedAccount=bound)
+                        self._queue_event(run_id, "queued", position=decision["position"], waitUntil=wait_until,
+                                          pinnedBackend=pinned_backend, pinnedAccount=bound)
                         last_wait = wait_key
                     delay = (min(max(0.0, wait_until - time.time()), dispatch_queue.ADMISSION_REFRESH_S)
                              if wait_until else _POLL_INTERVAL_S)
-                    if not _poll_wait(run_dir, delay):
-                        return _cancel_terminal()
+                    if not _poll_wait(self.run_dir, delay):
+                        return self.cancel_terminal()
                     continue
                 if state == "cancelled":
-                    return _cancel_terminal()
+                    return self.cancel_terminal()
                 if state != "launch":
                     raise ValueError(f"E_BAD_REPICK_STATE: repick_slot 返回非法 state: {state!r}")
+
                 new_backend, account = decision["backend"], decision["account"]
                 next_model_account = last_wait = None
-                if opt_err := _sync_order_for_backend(new_backend, account):
-                    queue_event("options_refused", backend=new_backend, account=account, errorCode=opt_err)
+                if opt_err := self._sync_order_for_backend(new_backend, account):
+                    self._queue_event(run_id, "options_refused", backend=new_backend, account=account, errorCode=opt_err)
                     if bound:
-                        return _terminal(opt_err, "原续聊配置当前不可用", account=bound)
+                        return self.terminal(opt_err, "原续聊配置当前不可用", account=bound)
                     refusal = {"backend": new_backend, "account": account, "accepted": False,
                                "dispatchState": contract.NOT_SENT, "error_code": opt_err,
                                "error": f"执行者策略拒绝本轮配置（{opt_err}）"}
-                    attempts.append(refusal)
+                    self.attempts.append(refusal)
                     if outcome_from_receipt(refusal).category == CATEGORY_EXECUTOR_UNAVAILABLE:
                         excluded_backends.add(new_backend)
                     else:
                         excluded.add((new_backend, account))
                     continue
-                backend, adapter = new_backend, REGISTRY[new_backend]
-                runs_store.set_queue_state(run_id, "running", backend=backend, account=account)
-                entry = _pool_entry(backend, account)
-                state = dispatch_queue.account_skip_state(backend, account)
-                remaining = state["busyUntil"] - time.time()
-                if entry is None or state["status"] in ("SKIPPED_12H", "DISABLED"):
+
+                self.backend, self.adapter = new_backend, REGISTRY[new_backend]
+                runs_store.set_queue_state(run_id, "running", backend=self.backend, account=account)
+                entry = _pool_entry(self.backend, account)
+                acct_state = dispatch_queue.account_skip_state(self.backend, account)
+                remaining = acct_state["busyUntil"] - time.time()
+                if entry is None or acct_state["status"] in ("SKIPPED_12H", "DISABLED"):
                     kind, value = "transfer", CATEGORY_ACCOUNT_UNAVAILABLE
                 elif remaining > 0:
-                    queue_event("busy_yield", backend=backend, account=account, waitUntil=state["busyUntil"])
+                    self._queue_event(run_id, "busy_yield", backend=self.backend, account=account,
+                                      waitUntil=acct_state["busyUntil"])
                     continue
                 else:
-                    before_attempts = len(attempts)
-                    result = _run_model(account, entry, bound=bool(bound))
+                    before_attempts = len(self.attempts)
+                    result = self._run_model(account, entry, bound=bool(bound))
                     if isinstance(result, dict):
                         return result
                     kind, value = result
@@ -760,36 +785,40 @@ def orchestrate_order(
                         kind == "transfer"
                         and value == CATEGORY_RATE_LIMITED
                         and not bound
-                        and len(attempts) == before_attempts
-                        and exhausted_models.get((backend, account))
+                        and len(self.attempts) == before_attempts
+                        and self.exhausted_models.get((self.backend, account))
                     ):
-                        excluded.add((backend, account))
+                        excluded.add((self.backend, account))
 
-                queue_event(kind, backend=backend, account=account, outcome=value,
-                            errorCode=attempts[-1].get("error_code") if attempts else None)
+                self._queue_event(run_id, kind, backend=self.backend, account=account, outcome=value,
+                                  errorCode=self.attempts[-1].get("error_code") if self.attempts else None)
                 if kind == "handoff":
-                    order.pop("nativeSessionId", None)
-                    order["sessionHandoff"] = True
-                    order.setdefault("originalGoal", order.get("originalGoal") or order.get("goal"))
-                    if order.get("promptFile"):
+                    self.order.pop("nativeSessionId", None)
+                    self.order["sessionHandoff"] = True
+                    self.order.setdefault("originalGoal", self.order.get("originalGoal") or self.order.get("goal"))
+                    if self.order.get("promptFile"):
                         from .runner_common import write_run_prompt
 
-                        active_prompt = write_run_prompt(order)
-                    next_model_account = (backend, account)
+                        self.active_prompt = write_run_prompt(self.order)
+                    next_model_account = (self.backend, account)
                     continue
                 if kind == "next_model":
-                    next_model_account = (backend, account)
+                    next_model_account = (self.backend, account)
                     continue
                 if kind == "next_model_soft":
                     total_soft_retries += 1
                     if total_soft_retries >= _MAX_TOTAL_SOFT_RETRIES:
-                        return _final(attempts[-1], accepted=False)
-                    next_model_account = (backend, account)
+                        return self.final(self.attempts[-1], accepted=False)
+                    next_model_account = (self.backend, account)
+                    continue
+                if kind == "backpressure":
+                    dispatch_queue.defer_slot(run_id, value, pinned_backend=pinned_backend, pinned_account=bound,
+                                              excluded_accounts=excluded, excluded_backends=excluded_backends)
                     continue
                 if kind == "defer":
                     queue_defers += 1
                     if queue_defers > _MAX_QUEUE_DEFERS:
-                        return _final(attempts[-1], accepted=False) if attempts else _terminal(
+                        return self.final(self.attempts[-1], accepted=False) if self.attempts else self.terminal(
                             "E_QUEUE_DEFER_LIMIT", "队列连续重排等待次数超限，已停止重试", account=account
                         )
                     dispatch_queue.defer_slot(run_id, value, pinned_backend=pinned_backend, pinned_account=bound,
@@ -797,46 +826,62 @@ def orchestrate_order(
                     continue
                 if cap := _SOFT_ATTEMPTS_PER_ACCOUNT.get(value):
                     total_soft_retries += 1
-                    counts = account_soft_fails.setdefault((backend, account), {})
+                    counts = account_soft_fails.setdefault((self.backend, account), {})
                     counts[value] = counts.get(value, 0) + 1
                     if total_soft_retries >= _MAX_TOTAL_SOFT_RETRIES or (bound and counts[value] >= cap):
-                        return _final(attempts[-1], accepted=False) if attempts else _terminal(
+                        return self.final(self.attempts[-1], accepted=False) if self.attempts else self.terminal(
                             contract.RATE_LIMITED, "账号模型处于临时限流冷却中", account=account
                         )
                     if bound:
-                        busy_until = dispatch_queue.account_skip_state(backend, account)["busyUntil"]
-                        if attempts and attempts[-1].get("model"):
-                            norm_model = contract.normalize_model_id(attempts[-1]["model"])
-                            busy_until = max(busy_until, dispatch_queue.skipped_models(backend, account).get(norm_model, 0.0))
+                        busy_until = dispatch_queue.account_skip_state(self.backend, account)["busyUntil"]
+                        if self.attempts and self.attempts[-1].get("model"):
+                            norm_model = contract.normalize_model_id(self.attempts[-1]["model"])
+                            busy_until = max(
+                                busy_until,
+                                dispatch_queue.skipped_models(self.backend, account).get(norm_model, 0.0),
+                            )
                         wait_s = max(1.0, min(120.0, busy_until - time.time()))
-                        queue_event("retry_wait", backend=backend, account=account, delay=wait_s)
+                        self._queue_event(run_id, "retry_wait", backend=self.backend, account=account, delay=wait_s)
                         dispatch_queue.defer_slot(run_id, wait_s, pinned_backend=pinned_backend, pinned_account=bound,
                                                   excluded_accounts=excluded, excluded_backends=excluded_backends)
                     elif counts[value] >= cap:
-                        excluded.add((backend, account))
+                        excluded.add((self.backend, account))
                     continue
                 if bound:
-                    if attempts:
-                        return _final(attempts[-1], accepted=False)
-                    if backend in missing_models:
-                        return _terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE, account=bound)
+                    if self.attempts:
+                        return self.final(self.attempts[-1], accepted=False)
+                    if self.backend in self.missing_models:
+                        return self.terminal("E_MODEL_SELECTION_REQUIRED", _MODEL_SELECTION_MESSAGE, account=bound)
                     if value == CATEGORY_MODEL_UNAVAILABLE:
-                        return _terminal("E_ACCOUNT_MODEL_UNAVAILABLE", "原续聊模型当前不可用", account=bound)
-                    return _terminal("E_ACCOUNT_UNAVAILABLE", f"原续聊账号当前状态为 {state['status']}", account=bound)
+                        return self.terminal("E_ACCOUNT_MODEL_UNAVAILABLE", "原续聊模型当前不可用", account=bound)
+                    return self.terminal("E_ACCOUNT_UNAVAILABLE", f"原续聊账号当前状态为 {acct_state['status']}",
+                                         account=bound)
                 if value == CATEGORY_EXECUTOR_UNAVAILABLE:
-                    excluded_backends.add(backend)
+                    excluded_backends.add(self.backend)
                 elif value in (CATEGORY_ACCOUNT_UNAVAILABLE, CATEGORY_MODEL_UNAVAILABLE):
-                    excluded.add((backend, account))
-            return _cancel_terminal()
+                    excluded.add((self.backend, account))
+            return self.cancel_terminal()
         finally:
             dispatch_queue.release_run(run_id)
 
-    if adapter is not None and adapter.reply_only:
-        return _run_web()
+
+def orchestrate_order(
+    order: dict,
+    run_dir,
+    prompt: str,
+    *,
+    timeout_s: int | None = None,
+    prepare=None,
+    on_wait=None,
+) -> dict:
+    """Dispatch one model per acquired slot and reclaim capacity between attempts."""
+    runner = _OrderRunner(order, Path(run_dir), prompt, timeout_s=timeout_s, prepare=prepare, on_wait=on_wait)
+    if runner.adapter is not None and runner.adapter.reply_only:
+        return runner.run_web()
     pinned_account = str(order.get("pinnedAccount") or order.get("managedAccount") or "")
     if (order.get("continueFrom") and not order.get("sessionHandoff")) or pinned_account:
         bound = pinned_account or str(order.get("account") or "")
         if not bound:
-            return _terminal("E_MANAGED_IDENTITY_UNVERIFIED", "续聊订单缺少可绑定的原账号，无法继续会话")
-        return _run_queue(pinned_backend=order.get("pinnedBackend") or backend, bound=bound)
-    return _run_queue(pinned_backend=order.get("pinnedBackend"))
+            return runner.terminal("E_MANAGED_IDENTITY_UNVERIFIED", "续聊订单缺少可绑定的原账号，无法继续会话")
+        return runner.run_queue(pinned_backend=order.get("pinnedBackend") or runner.backend, bound=bound)
+    return runner.run_queue(pinned_backend=order.get("pinnedBackend"))

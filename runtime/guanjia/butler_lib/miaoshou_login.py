@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import logging
 import os
 import secrets
 import sys
@@ -16,7 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import SplitResult, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
-from .backend_runtime import NoRedirect
+from .backend_core import NoRedirect
 
 from .account_login import (
     BrowserLogin,
@@ -25,6 +26,7 @@ from .account_login import (
     reported_failure,
     retry_transient_http,
 )
+from .secrets import redact
 from .storage import write_json
 
 GATEWAY_BASE = "https://catx.nocode.cn"
@@ -255,8 +257,11 @@ def run(directory: Path) -> None:
         entry_url = (cfg.get("data") or {}).get("loginEntryUrl")
         if cfg.get("code") != 0 or not isinstance(entry_url, str) or not allowed_link(urlsplit(entry_url)):
             raise ValueError("Invalid login-config")
-    except (OSError, ValueError, TypeError):
-        raise LoginFailure("link_unavailable") from None
+    except (OSError, ValueError, TypeError) as exc:
+        detail = f"{type(exc).__name__}: {redact(str(exc))}"
+        logging.getLogger(__name__).warning("miaoshou login config failed: %s", detail)
+        print(f"miaoshou_login link_unavailable: {detail}", file=sys.stderr, flush=True)
+        raise LoginFailure("link_unavailable", f"未能生成授权链接（{detail}）") from exc
 
     state = uuid.uuid4().hex
     sid = uuid.uuid4().hex
@@ -289,10 +294,13 @@ def run(directory: Path) -> None:
             try:
                 polled = gateway_get("/api/gateway/passport/poll-token", query={"sid": sid}, timeout=8.0)
             except HTTPError as exc:
+                detail = f"HTTP {exc.code}: {redact(str(exc))}"
+                logging.getLogger(__name__).warning("miaoshou login poll failed: %s", detail)
+                print(f"miaoshou_login poll_token: {detail}", file=sys.stderr, flush=True)
                 if exc.code in (401, 403):
-                    raise LoginFailure("authorization_denied") from None
+                    raise LoginFailure("authorization_denied", f"厂商未完成授权（{detail}）") from exc
                 if exc.code not in (408, 429) and exc.code < 500:
-                    raise LoginFailure("authorization_failed") from None
+                    raise LoginFailure("authorization_failed", f"厂商授权回执无法取得或核验（{detail}）") from exc
                 continue
             except (URLError, TimeoutError, ValueError):
                 continue
@@ -307,8 +315,11 @@ def run(directory: Path) -> None:
 
         try:
             uid, label = _verified_user(token)
-        except (OSError, ValueError, TypeError):
-            raise LoginFailure("identity_unverified") from None
+        except (OSError, ValueError, TypeError) as exc:
+            detail = f"{type(exc).__name__}: {redact(str(exc))}"
+            logging.getLogger(__name__).warning("miaoshou login userinfo failed: %s", detail)
+            print(f"miaoshou_login identity_unverified: {detail}", file=sys.stderr, flush=True)
+            raise LoginFailure("identity_unverified", f"无法确认 CLI 账号身份（{detail}）") from exc
 
         try:
             auth_file = directory / "auth.json"
@@ -317,8 +328,11 @@ def run(directory: Path) -> None:
                 "account": {"uid": uid, "userName": label},
             })
             auth_file.chmod(0o600)
-        except OSError:
-            raise LoginFailure("profile_save_failed") from None
+        except OSError as exc:
+            detail = f"{type(exc).__name__}: {redact(str(exc))}"
+            logging.getLogger(__name__).warning("miaoshou login profile save failed: %s", detail)
+            print(f"miaoshou_login profile_save_failed: {detail}", file=sys.stderr, flush=True)
+            raise LoginFailure("profile_save_failed", f"授权完成，CLI 账号档案保存失败（{detail}）") from exc
     finally:
         if server is not None:
             server.shutdown()

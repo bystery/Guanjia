@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import miaoshou_account, miaoshou_login, miaoshou_session
-from .backend_runtime import Backend, CatalogPolicy, ProfileSpec
+from .backend_core import Backend, CatalogPolicy, ProfileSpec
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, not_sent_refusal
 from .install_paths import windows_product_path
 
@@ -29,22 +29,10 @@ def _executable() -> str:
 
 def _run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
          timeout_s: int | None) -> DispatchReceipt:
-    return _dispatch(prompt, cwd, run_dir, profile, timeout_s, managed=False)
-
-
-def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
-                 timeout_s: int | None) -> DispatchReceipt:
-    return _dispatch(prompt, cwd, run_dir, profile, timeout_s, managed=True)
-
-
-def _dispatch(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
-              timeout_s: int | None, *, managed: bool) -> DispatchReceipt:
     try:
         executable = _executable()
     except FileNotFoundError as exc:
         return not_sent_refusal("E_BACKEND_UNAVAILABLE", error=str(exc))
-    if not managed:
-        profile = {k: v for k, v in profile.items() if k not in ("managedSession", "nativeSessionId")}
     return miaoshou_session.run(executable, prompt, Path(cwd), Path(run_dir), profile, timeout_s)
 
 
@@ -59,7 +47,6 @@ BACKENDS = {
         display_name="妙手",
         install_paths=(CATPAW_EXE,),
         stall_seconds=180,
-        managed_run=_managed_run,
         managed_account_selection=True,
         native_accounts_only=True,
         profile_spec=ProfileSpec(
@@ -72,6 +59,7 @@ BACKENDS = {
                 (".mtsso", "cache"),
                 ("AppData", "cache"),
             ),
+            session_rel_paths=(Path(".meituan-catpaw/data"),),
         ),
         catalog_policy=CatalogPolicy(cache_tag="v2", entitlements=True, offer_evidence="native_models"),
         quota=miaoshou_account.quota,

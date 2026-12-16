@@ -36,7 +36,7 @@ def identity(token: str) -> str:
              and isinstance(issuer, str) and issuer else token)
     return hashlib.sha256(value.encode()).hexdigest()
 
-from .backend_runtime import NoRedirect
+from .backend_core import NoRedirect
 
 def _expired(token: str) -> bool:
     expires = claims(token).get("exp")

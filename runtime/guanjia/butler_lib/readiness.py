@@ -2,9 +2,10 @@
 """Executor configuration, account and browser readiness."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import accounts, catalog, executor_policy
+from . import accounts, catalog, executor_policy, session_access
 from . import dispatch_contract as contract
 from .backends import REGISTRY, account_pool
 
@@ -37,7 +38,7 @@ def backend_status(backend: str, *, queue_snapshot: dict | None = None) -> dict:
         "missingDependencies": list(availability.get("missing") or ()),
         "defaultModel": next(iter(models), None),
         "dispatchable": dispatchable,
-        "managedSession": REGISTRY[backend].managed_run is not None,
+        "managedSession": REGISTRY[backend].supports_managed_session,
         "replyOnlyExecutor": REGISTRY[backend].reply_only,
         "accountSelection": REGISTRY[backend].managed_account_selection,
         "managedEfforts": REGISTRY[backend].managed_efforts,
@@ -188,3 +189,25 @@ def backend_readiness(name: str, status: dict, *, session_denial: str | None = N
     if policy_denial == "E_MODEL_NOT_ALLOWED":
         return {"state": "blocked", "reason": "模型配置为空或默认模型被排除", "userAction": "点击右上角「模型配置」添加或调整默认模型"}
     return {"state": "blocked", "reason": "暂无可用账号（凭据缺失或处于冷却/跳过中）", "userAction": "在管家设置重新登录、启用账号或解除跳过"}
+
+
+def all_backend_readiness(
+    queue_snapshot: dict | None = None,
+    *,
+    backends: list[str] | tuple[str, ...] | None = None,
+) -> list[tuple[str, dict, dict]]:
+    """Compute (name, status, readiness) concurrently for registered executors."""
+    if queue_snapshot is None:
+        from . import dispatch_queue
+
+        queue_snapshot = dispatch_queue.snapshot()
+
+    def _row(name: str) -> tuple[str, dict, dict]:
+        denial = session_access.denial(name)
+        status = backend_status(name, queue_snapshot=queue_snapshot)
+        readiness = backend_readiness(name, status, session_denial=denial)
+        return name, status, readiness
+
+    targets = sorted(REGISTRY) if backends is None else list(backends)
+    with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
+        return list(pool.map(_row, targets))

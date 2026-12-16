@@ -20,8 +20,7 @@
 - **握手引导（`initialize.instructions`）**：宿主连接时自动注入精简派工与真实代码验收规范，无需手写长篇 System Prompt。
 - **标准 `resources`**：
   - `guanjia://guide/strategy`：派工策略与隔离合回原则；
-  - `guanjia://guide/tools`：实时同步当前可用执行者与工具用法；
-  - `ui://guanjia/model-picker.html`：MCP App 内嵌控制面板。
+  - `guanjia://guide/tools`：实时同步当前可用执行者与工具用法。
 
 ## 3 套内置 Prompts
 

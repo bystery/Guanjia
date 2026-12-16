@@ -25,6 +25,7 @@ RETRY_SCHEMA = "butler-orphan-gc-retry/1"
 NATIVE_ROOT = "native-accounts"
 
 _REF = re.compile(r"[a-f0-9]{32}")
+_STAGING_DIR = re.compile(r"\.(?:backup|stage)-[a-f0-9]{32}")
 _BACKEND = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_PROGRESS_NAME = "native-turn.json"
 _EXAMPLES_LIMIT = 20
@@ -308,6 +309,7 @@ def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = Fal
 
     # 先把候选收齐：任一 backend 不可读都视为判定失败，本轮整体不删（fail-closed）。
     candidates: list[tuple[str, Path]] = []
+    staging_candidates: list[tuple[str, Path]] = []
     try:
         for backend_dir in sorted(root.iterdir()):
             if (not backend_dir.is_dir() or _is_link(backend_dir)
@@ -316,6 +318,8 @@ def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = Fal
             for path in sorted(backend_dir.iterdir()):
                 if _REF.fullmatch(path.name):
                     candidates.append((backend_dir.name, path))
+                elif _STAGING_DIR.fullmatch(path.name) and path.is_dir() and not _is_link(path):
+                    staging_candidates.append((backend_dir.name, path))
     except OSError as exc:
         out["errors"] += 1
         out["detail"] = "native-accounts 不可读，本轮不删除：%s" % exc
@@ -402,6 +406,26 @@ def sweep_orphans(data_dir, *, older_than_days: float = 1.0, dry_run: bool = Fal
             if verdict["queue"]:
                 queued.append({"path": str(path), "reason": verdict["reason"],
                                "at": now_iso(), "backend": backend})
+
+    for backend, path in staging_candidates:
+        try:
+            size_bytes, latest, _ = _tree_stats(path, path.lstat().st_mtime)
+        except OSError:
+            continue
+        if latest > cutoff or process_usage.profile_usage(backend, path, records()) is not None:
+            continue
+        out["examined"] += 1
+        if dry_run:
+            out["wouldRemove"] += 1
+            out["wouldRemoveBytes"] += size_bytes
+            continue
+        try:
+            _remove_tree(path)
+            out["removed"] += 1
+            out["removedBytes"] += size_bytes
+        except OSError:
+            out["errors"] += 1
+            out["kept"] += 1
 
     if dry_run:
         out["retryQueued"] = len(queued)

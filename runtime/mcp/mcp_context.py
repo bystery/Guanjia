@@ -15,10 +15,9 @@ from threading import BoundedSemaphore, Lock
 
 from butler_lib.fs_safety import read_json_dict
 
-from butler_lib import runs_store, runtime_config, session_access
-from butler_lib.backends import backend_name
+from butler_lib import account_login, runs_store, runtime_config, session_access
+from butler_lib.backends import backend_name, get_backend
 from butler_lib.jsonrpc import WORKER_COUNT
-from butler_lib.login_broker import LoginBroker
 from butler_lib.path_security import realpath as _realpath, within as _within
 from butler_lib.storage import STATE_FILENAME
 from butler_lib.tool_errors import ToolError as _ToolError
@@ -62,14 +61,10 @@ class McpContext:
     local_picker: object | None = None
     local_picker_lock: Lock = field(default_factory=Lock, init=False, repr=False)
     picker_start_lock: Lock = field(default_factory=Lock, init=False, repr=False)
-    login_jobs: LoginBroker = field(init=False)
-
-    def __post_init__(self) -> None:
-        self.login_jobs = LoginBroker(self._spawn_login_runner)
-
-    def _spawn_login_runner(self, cmd):
-        process, _ = self.spawn_runner_detached(cmd, runtime_config.data_dir() / "login-broker.log")
-        return process
+    login_jobs: account_login.LoginJobs = field(
+        default_factory=lambda: account_login.LoginJobs(lambda backend: get_backend(backend).default_pool()),
+        init=False,
+    )
 
     def session_scope(self, args: dict) -> str | None:
         owner = args.get("ownerSessionId")

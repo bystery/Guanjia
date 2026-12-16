@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from . import db, dispatch_contract, runs_store
-from .backend_runtime import same_path
+from .backend_core import same_path
 from .path_security import same_cwd
 
 _ID = re.compile(r"w-butler-[a-f0-9]{32}")

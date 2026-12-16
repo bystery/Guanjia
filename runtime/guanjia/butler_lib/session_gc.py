@@ -439,18 +439,6 @@ def _scan_antigravity(ctx: _Context, backend: str) -> None:
     ctx.note("antigravity: 保留 oauth token、.gemini/config、installation_id、builtin、updater")
 
 
-def _scan_zcode(ctx: _Context, backend: str) -> None:
-    for profile in _profile_dirs(ctx, backend):
-        db_dir = profile / ".zcode" / "cli" / "db"
-        for path in _iter_files(db_dir):
-            # 会话库是单一共享 SQLite：无经核验的离线行级删除路径，整库保留。
-            ctx.consider(_Candidate(path, backend, "session-db", _newest_mtime(path),
-                                    None, str(profile)), "no native delete capability")
-    ctx.note("zcode: 会话库 .zcode/cli/db 为共享 SQLite，无经核验的离线删除路径"
-             "（原生 deleteSession 需启动 app-server）；保留并记录")
-    ctx.note("zcode: 保留 .zcode/v2 的凭据/配置/secret/telemetry")
-
-
 def _scan_logs_and_cache(ctx: _Context, backend: str, folders) -> None:
     """只回收可再生的 logs/cache；会话、凭据与产品配置一律保留。"""
     for profile in _profile_dirs(ctx, backend):
@@ -518,37 +506,6 @@ def _scan_workbuddy_plugins(ctx: _Context, backends: tuple[str, ...]) -> None:
                 )
 
 
-def _scan_workbuddy(ctx: _Context, backend: str) -> None:
-    for profile in _profile_dirs(ctx, backend):
-        for path in _iter_files(profile):
-            ctx.consider(_Candidate(path, backend, "account-profile",
-                                    _newest_mtime(path), None, str(profile)),
-                         "account credential")
-
-
-def _report_managed_sessions(ctx: _Context) -> None:
-    managed_dir = ctx.runs_root / "managed-sessions"
-    if not managed_dir.is_dir() or _is_link(managed_dir):
-        return
-    try:
-        entries = [path for path in managed_dir.iterdir()
-                   if path.is_dir() and not _is_link(path)]
-    except OSError as exc:
-        ctx.report["errors"] += 1
-        ctx.note(f"managed-sessions unreadable ({_os_reason(exc)})")
-        return
-    known = set()
-    if db.db_path(ctx.data_dir).is_file():
-        with db.connect(ctx.data_dir) as conn:
-            known = {row["session_key"] for row in conn.execute("SELECT session_key FROM sessions").fetchall()}
-    without_pointer = sorted(entry.name for entry in entries if entry.name not in known)
-    ctx.report["managedSessions"] = {"entries": len(entries),
-                                     "withoutPointer": len(without_pointer),
-                                     "examples": without_pointer[:5]}
-    if without_pointer:
-        ctx.note("managed-sessions: 存在未登记到 SQLite sessions 表的会话 home，将由 runs_gc 孤儿清扫按宽限窗处理")
-
-
 def collect_session_residue(data_dir, runs_root, *, older_than_days: float = 1.0,
                             dry_run: bool = False, now: float | None = None,
                             pid_source=None) -> dict:
@@ -560,7 +517,7 @@ def collect_session_residue(data_dir, runs_root, *, older_than_days: float = 1.0
     if not ctx.dry_run:
         ctx.load_ledger()
         ctx.retry_ledger()
-    scanners = {"antigravity": _scan_antigravity, "zcode": _scan_zcode, "workbuddy": _scan_workbuddy}
+    scanners = {"antigravity": _scan_antigravity}
     workbuddy = []
     for backend, adapter in REGISTRY.items():
         spec = adapter.profile_spec
@@ -568,13 +525,12 @@ def collect_session_residue(data_dir, runs_root, *, older_than_days: float = 1.0
             continue
         if spec.cleanup_folders:
             _scan_logs_and_cache(ctx, backend, spec.cleanup_folders)
-        if spec.session_layout:
+        if spec.session_layout in scanners:
             scanners[spec.session_layout](ctx, backend)
         if spec.session_layout == "workbuddy":
             workbuddy.append(backend)
     if workbuddy:
         _scan_workbuddy_plugins(ctx, tuple(workbuddy))
-        _report_managed_sessions(ctx)
     if not ctx.dry_run:
         ctx.save_ledger()
     ctx.report["retryQueued"] = len(ctx.ledger)

@@ -7,7 +7,7 @@ import traceback
 from pathlib import Path
 
 from . import process_identity, runs_store
-from .backend_runtime import redact
+from .secrets import redact
 from .storage import now_iso, write_atomic_text, write_json
 
 

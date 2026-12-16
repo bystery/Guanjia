@@ -110,29 +110,16 @@ class PanelContractTests(unittest.TestCase):
         rows = {row["account"]: row for row in snap["rows"]}
         self.assertEqual(rows["a3"]["status"], "ACTIVE")
 
-    def test_mcp_picker_action_contract(self) -> None:
-        from runtime.mcp import mcp_server
-        from runtime.mcp import mcp_tools_account
-
+    def test_picker_http_actions_contract(self) -> None:
         picker = self._start_picker()
-        saved_picker = mcp_server._context.local_picker
-        self.addCleanup(setattr, mcp_server._context, "local_picker", saved_picker)
-        mcp_server._context.local_picker = picker
-
-        def action(name: str, values: dict) -> dict:
-            return mcp_tools_account._tool_picker_action(mcp_server._context,
-                {"key": picker.key, "action": name, "args": values},
-            )
-
         backend = {"backend": BACKEND}
         init = self._post(picker, "init", backend)
         self.assertEqual([row["id"] for row in init["executors"]], [BACKEND])
         self.assertNotIn("sessionScope", init)
-        self.assertNotIn("sessionScope", action("init", backend))
 
         saved = self._post(picker, "account", {**backend, "account": "a1", "nickname": "changed"})
         self.assertIs(saved["saved"], True)
-        settings = action("settings", {**backend, "access": "accept-edits"})
+        settings = self._post(picker, "settings", {**backend, "access": "accept-edits"})
         rows = {row["account"]: row for row in settings["accounts"]}
         self.assertEqual(rows["a1"]["nickname"], "changed")
         self.assertEqual(self._post(picker, "settings", backend)["globalSettings"]["access"], "accept-edits")
@@ -157,11 +144,10 @@ class PanelContractTests(unittest.TestCase):
         self.assertEqual(refreshed_a1["nativeProfile"], "newprof1" * 4)
         self.assertEqual(refreshed_a1["nickname"], "changed")
 
-        scope = action("session-access", {"allowed": [BACKEND]})
+        scope = self._post(picker, "session-access", {"allowed": [BACKEND]})
         self.assertEqual(scope["sessionAllowed"], [BACKEND])
         self.assertEqual(self._post(picker, "init", backend)["sessionAllowed"], [BACKEND])
         self.assertEqual(self._post(picker, "login", {"operation": "active"}), {"job": None})
-        self.assertEqual(action("login", {"operation": "active"}), {"job": None})
 
     def test_modular_panel_assets_and_js_syntax(self) -> None:
         rendered = panel_assets.render_panel_html(version="1.2.0-test", key="test-key")

@@ -73,7 +73,7 @@ async function saveMax(value) {
   queueWriteBusy = true;
   setQueueDisabled(true);
   try {
-    const result = await call("queue-set-config", "", { patch: { maxConcurrency: value } });
+    const result = await call("queue-set-config", { patch: { maxConcurrency: value } });
     if (seq === queueConfigSeq) adoptConfig(result);
     showToast("全局并发已保存");
   } catch (error) {
@@ -97,7 +97,7 @@ async function saveScaffold(value) {
   queueWriteBusy = true;
   setQueueDisabled(true);
   try {
-    const result = await call("queue-set-config", "", { patch: { scaffolds: { [product]: { maxAccountInFlight: value } } } });
+    const result = await call("queue-set-config", { patch: { scaffolds: { [product]: { maxAccountInFlight: value } } } });
     if (seq === queueConfigSeq) {
       adoptConfig(result);
       renderAccounts();
@@ -145,7 +145,7 @@ function adoptQueueSnapshot(snap, updateConfig) {
 async function refreshQueue() {
   const seq = queueConfigSeq, busy = queueWriteBusy;
   try {
-    const snap = await call("queue-snapshot", "", {});
+    const snap = await call("queue-snapshot", {});
     adoptQueueSnapshot(snap, !busy && seq === queueConfigSeq);
   } catch (error) {
     console.error("读取队列快照失败", error);

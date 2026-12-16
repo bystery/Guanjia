@@ -83,6 +83,7 @@ _EXECUTOR_REFUSAL_CODES = frozenset({
     "E_WEB_DEFAULT_ONLY",
     "E_ATTACHMENT_UNSUPPORTED",
     "E_MIAOSHOU_AGENT_ERROR",
+    "E_PREFLIGHT_FAILED",
 })
 
 # 本地 ZCode 保持窗按账号生效，沿用限流退避与换账号语义。
@@ -199,6 +200,7 @@ def outcome_from_receipt(
     *,
     has_side_effect: bool = False,
     extra_account_codes: tuple[str, ...] | frozenset[str] = (),
+    extra_refusal_codes: tuple[str, ...] | frozenset[str] = (),
 ) -> TurnOutcome:
     """把派工回执分类成 TurnOutcome；只读分类，绝不改写或吞掉原回执。"""
     state = dispatch_state(receipt)
@@ -234,7 +236,7 @@ def outcome_from_receipt(
         category = CATEGORY_RATE_LIMITED
     elif model_unavailable:
         category = CATEGORY_MODEL_UNAVAILABLE
-    elif state == NOT_SENT and code in _EXECUTOR_REFUSAL_CODES:
+    elif state == NOT_SENT and (code in _EXECUTOR_REFUSAL_CODES or code in extra_refusal_codes):
         category = CATEGORY_EXECUTOR_UNAVAILABLE
     elif code in _ACCOUNT_UNAVAILABLE_CODES or code in extra_account_codes:
         category = CATEGORY_ACCOUNT_UNAVAILABLE

@@ -48,7 +48,7 @@ function flushModelSave(product = backend.value) {
     if (!snapshot) return;
     if (product === backend.value) markSaveState("saving");
     try {
-      const result = await call("settings", "guanjia_executor_settings", {
+      const result = await call("settings", {
         backend: product,
         ...(snapshot.allowedModels.length ? { rankedModels: true, allowedModels: snapshot.allowedModels, modelOptions: snapshot.modelOptions } : {}),
         ...(snapshot.access ? { access: snapshot.access } : {}),
@@ -257,7 +257,7 @@ async function loadModels(force = false, preserveDrafts = false) {
     renderModelOrder();
     if (!form.replyOnlyExecutor) renderAccountSkeleton();
   }
-  const policyRequest = call("settings", "guanjia_executor_settings", { backend: product }).then(policy => {
+  const policyRequest = call("settings", { backend: product }).then(policy => {
     if (!current()) return;
     showSettings(policy, { preserveModelDraft: keepDrafts });
     modelPolicy.hidden = form.replyOnlyExecutor;
@@ -269,7 +269,7 @@ async function loadModels(force = false, preserveDrafts = false) {
     return;
   }
   const capabilities = form.catalogCapabilities;
-  const readModels = args => call("models", "guanjia_models", { backend: product, ...args });
+  const readModels = args => call("models", { backend: product, ...args });
   const refreshBtn = $("#refresh-models");
   if (force && refreshBtn) {
     refreshBtn.disabled = true;

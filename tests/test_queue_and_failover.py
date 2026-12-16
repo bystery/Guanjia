@@ -560,7 +560,7 @@ class QueueAndRotationTests(unittest.TestCase):
         import uuid
 
         from butler_lib import db, dispatch_worker, runs_store
-        from butler_lib import accounts, backend_runtime, catalog, executor_policy
+        from butler_lib import accounts, backend_core, catalog, executor_policy
         from butler_lib.backends import REGISTRY, get_backend
 
         run_id = "w-butler-" + uuid.uuid4().hex
@@ -620,13 +620,13 @@ class QueueAndRotationTests(unittest.TestCase):
             with ExitStack() as stack:
                 if not installed:
                     stack.enter_context(mock.patch.object(
-                        backend_runtime.Backend, "installed", return_value=True))
+                        backend_core.Backend, "installed", return_value=True))
                 dispatch_mock = stack.enter_context(mock.patch.object(
                     dispatch_runner, "run_order",
                     return_value={"accepted": True, "dispatchState": "completed",
                                   "reply": "ok"}))
                 stack.enter_context(mock.patch.object(
-                    backend_runtime.Backend, "availability", return_value={"available": True}))
+                    backend_core.Backend, "availability", return_value={"available": True}))
                 stack.enter_context(mock.patch.object(
                     catalog, "account_model_offers", return_value={}))
 
@@ -780,7 +780,7 @@ class QueueAndRotationTests(unittest.TestCase):
 
     def test_auto_discovered_model_cooldown_reflected_in_snapshot_and_admission(self):
         """allowedModels/defaultModel 未配置时，capture_admission 应回落到缓存目录模型校验冷却。"""
-        from butler_lib import accounts, backend_runtime, catalog
+        from butler_lib import accounts, backend_core, catalog
 
         backend, account = "codex", "acct-autodiscover"
         (self.tmp / "native-accounts" / backend / account).mkdir(parents=True, exist_ok=True)
@@ -808,7 +808,7 @@ class QueueAndRotationTests(unittest.TestCase):
         with (
             self._frozen_clock(),
             mock.patch.object(session_access, "denial", return_value=None),
-            mock.patch.object(backend_runtime.Backend, "availability", return_value={"available": True}),
+            mock.patch.object(backend_core.Backend, "availability", return_value={"available": True}),
             mock.patch.object(dispatch_queue, "_credential_ok", return_value=True),
         ):
             # 确认处于自动发现模式（allowedModels 和 defaultModel 均未设置）
@@ -970,6 +970,51 @@ class QueueAndRotationTests(unittest.TestCase):
             snap_ok = dispatch_queue.snapshot()
             ms_row_ok = next(r for r in snap_ok["rows"] if r["backend"] == "miaoshou")
             self.assertEqual(ms_row_ok["status"], dispatch_queue.STATUS_ACTIVE)
+
+    def test_backpressure_does_not_hit_defer_limit_and_zero_side_effect_failed_fails_over(self):
+        from butler_lib import catalog, executor_policy
+
+        run_dir = self.tmp / "run-bp"
+        run_dir.mkdir()
+        policy = {"enabled": True, "access": "accept-edits", "allowedModels": ["M1"], "defaultModel": "M1"}
+        queued = {"accepted": False, "dispatchState": contract.NOT_SENT, "error_code": "E_BACKEND_QUEUED",
+                  "isQueued": True, "retryAfterSeconds": 2}
+        failed_429 = {"accepted": False, "dispatchState": contract.FAILED, "error_code": contract.RATE_LIMITED,
+                      "httpStatus": 429, "hasSideEffect": False, "error": "rate limited"}
+        completed = {"accepted": True, "dispatchState": contract.COMPLETED, "reply": "ok"}
+        clock = mock.Mock()
+        clock.time.return_value = NOW
+        clock.monotonic.side_effect = lambda: clock.time.return_value
+        seen = []
+
+        def dispatch_impl(backend, prompt, cwd, rdir, order, entry, model, timeout_s):
+            seen.append((backend, entry["account"]))
+            if len(seen) <= 22:
+                return queued
+            if len(seen) == 23:
+                return failed_429
+            return completed
+
+        def advance(_run_dir, delay):
+            clock.time.return_value += delay
+            return True
+
+        pool = {"codex": [{"account": "c1", "enabled": True}, {"account": "c2", "enabled": True}]}
+        with self._isolated_pool(pool), \
+                mock.patch.object(dispatch_queue, "time", clock), \
+                mock.patch.object(dispatch_runner, "time", clock), \
+                mock.patch.object(catalog, "prepare_dispatch", return_value=None), \
+                mock.patch.object(catalog, "dispatch_models", return_value=["M1"]), \
+                mock.patch.object(executor_policy, "read", return_value=policy), \
+                mock.patch.object(dispatch_runner, "_pool_entry", side_effect=lambda _, a: {"account": a, "enabled": True}), \
+                mock.patch.object(dispatch_runner, "_dispatch_once", side_effect=dispatch_impl), \
+                mock.patch.object(dispatch_runner, "_poll_wait", side_effect=advance):
+            self.assertTrue(self._admit("run-bp")["accepted"])
+            res = dispatch_runner.orchestrate_order({"runId": "run-bp", "cwd": str(self.tmp)}, run_dir, "do task")
+        self.assertTrue(res["accepted"], res)
+        self.assertGreaterEqual(len(seen), 24)
+        self.assertEqual(seen[22][1], "c1")
+        self.assertEqual(seen[23][1], "c2")
 
 
 if __name__ == "__main__":

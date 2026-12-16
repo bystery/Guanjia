@@ -18,7 +18,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 from . import antigravity_network
 from .antigravity_profile import TOKEN_FILE
 from .account_login import report_failure, retry_transient_http
-from .backend_runtime import NoRedirect as _NoRedirect, redact
+from .backend_core import NoRedirect as _NoRedirect
+from .secrets import redact
 from .storage import write_json
 
 _AUTHORIZE = "https://accounts.google.com/o/oauth2/auth"

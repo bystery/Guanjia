@@ -9,7 +9,7 @@ from time import time
 
 from . import db, executor_policy
 from .backends import account_pool, get_backend
-from .backend_runtime import ModelDiscovery
+from .backend_core import ModelDiscovery
 from .runtime_config import data_dir
 from .storage import site_lock
 

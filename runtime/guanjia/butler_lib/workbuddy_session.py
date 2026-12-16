@@ -12,9 +12,10 @@ import tempfile
 import time
 from pathlib import Path
 
-from .backend_runtime import (JsonLineSession, NO_WINDOW, NativeTurnFiles, StreamReplyAccumulator,
-                              attach_facts, extract_message_text, redact, reply_fields,
-                              same_path, verify_project)
+from .session_io import JsonLineSession, NativeTurnFiles, StreamReplyAccumulator, extract_message_text
+from .driver_exec import NO_WINDOW
+from .backend_core import attach_facts, reply_fields, same_path, verify_project
+from .secrets import redact
 from .executor_contract import model_scoped_only
 from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED
 from .run_control import popen
@@ -381,7 +382,7 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
                     **reply_fields("", "none", False, stream_chars=0),
                 )
         if not accepted and not cancelled and transport and (tail := transport.stderr_preview()):
-            receipt["stderrTail"] = tail[-600:]
+            receipt["stderr_tail"] = tail[-600:]
         if not cancelled:
             business = terminal_business_fields(result, work_started=tool_used or bool(stream_text))
             if business:

@@ -15,7 +15,7 @@ import traceback
 from pathlib import Path
 
 from . import db, orders, recovery, runs_store, workflow_index
-from .backend_runtime import redact
+from .secrets import redact
 from .run_outcome import project_result
 from .runtime_config import runs_root
 from .storage import STATE_FILENAME as ORCHESTRATOR_STATE_FILENAME, write_json
@@ -339,6 +339,14 @@ class Orchestrator:
             action = d.get("action")
             if action in ("settle_done", "settle_failed"):
                 accepted = action == "settle_done"
+                if not accepted and d.get("safe_to_retry"):
+                    t["status"] = "pending"
+                    t["error"] = ""
+                    t.pop("run_id", None)
+                    self._trace(t, "resume_retry_unsent", run_id=d.get("run_id", ""))
+                    out["reset"] += 1
+                    changed = True
+                    continue
                 t["status"] = "verified" if accepted else d["status"]
                 t["error"] = "" if accepted else str(d.get("error") or "receipt accepted=False")
                 if accepted:
@@ -349,7 +357,7 @@ class Orchestrator:
                             else "resume_settle_receipt_failed",
                             run_id=d.get("run_id", ""))
                 out["settled"] += 1
-                if not accepted and not d.get("safe_to_retry"):
+                if not accepted:
                     out["settled_failed"].append(tid)
                 changed = True
             elif action == "start_queued":

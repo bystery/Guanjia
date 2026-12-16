@@ -10,12 +10,15 @@ import subprocess
 import time
 from pathlib import Path
 
-from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED,
-                              NO_WINDOW, NativeTurnFiles, redact, reply_fields, sanitize_obj, verify_project)
+from .driver_exec import LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NO_WINDOW
+from .session_io import NativeTurnFiles
+from .secrets import redact, sanitize_obj
+from .backend_core import reply_fields, verify_project
 from .child_rpc import ChildRpcSession
 from .dispatch_contract import (BACKEND_UNAVAILABLE, CANCELLED, COMPLETED, FAILED, NOT_SENT, QUOTA_EXHAUSTED,
                                 RATE_LIMITED, UNKNOWN)
 from .run_control import popen
+from .storage import write_atomic_text
 
 CLIENT_INFO = {"name": "guanjia-codex", "title": "guanjia-codex", "version": "1.1.0"}
 INITIALIZE_TIMEOUT_S = 30
@@ -181,6 +184,7 @@ class _TurnState:
         self.transient_error = None
         self.done = False
         self.cancel_requested = False
+        self.has_side_effect = False
         self.model_readback: str | None = None
         self.effort_readback: str | None = None
         self.cwd_readback: str | None = None
@@ -197,7 +201,7 @@ class _TurnState:
             return
         reply_path = self._run_dir.joinpath(NATIVE_REPLY_NAME)
         try:
-            reply_path.write_text(text, encoding="utf-8")
+            write_atomic_text(reply_path, text)
         except OSError as exc:
             detail = redact(str(exc))
             if detail != self._reply_error:
@@ -292,9 +296,12 @@ def _dispatch(state: _TurnState, frame: dict) -> None:
         if delta:
             state.delta += delta
             state.write_reply(state.delta, final=False)
-    elif method == "item/completed":
+    elif method in ("item/started", "item/completed"):
         item = params.get("item") if isinstance(params.get("item"), dict) else {}
-        if item.get("type") == "agentMessage":
+        item_type = item.get("type")
+        if item_type and item_type not in ("agentMessage", "reasoning"):
+            state.has_side_effect = True
+        if method == "item/completed" and item_type == "agentMessage":
             state.reply = str(item.get("text") or "")
             state.write_reply(state.reply, final=True)
     elif method == "turn/completed":
@@ -427,6 +434,7 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
         if kind in ("exhausted", "rate_limit"):
             quota_fields.update(_quota_retry_fields(state.turn_error))
         return _receipt(accepted=False, dispatchState=FAILED,
+                        hasSideEffect=state.has_side_effect,
                         error=("请升级 Codex CLI：" if kind == "upgrade" else "") +
                               redact(_error_message(state.turn_error) or f"turn ended with status {state.turn_status}"),
                         **quota_fields, **_turn_reply(state, False))
@@ -597,7 +605,8 @@ def drive_turn(exe, home, *, prompt: str, cwd, run_dir, model: str | None = None
             fields["dispatchState"] = NOT_SENT
         if exc.payload is not None:
             fields["upstream_error"] = sanitize_obj(exc.payload)
-        receipt = _receipt(accepted=False, **fields, **_turn_reply(state, False))
+        receipt = _receipt(accepted=False, hasSideEffect=state.has_side_effect,
+                           **fields, **_turn_reply(state, False))
     finally:
         if session is not None:
             exit_code = session.close()

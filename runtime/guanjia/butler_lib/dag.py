@@ -228,9 +228,18 @@ def normalize_plan(plan: dict) -> dict:
         plan["tasks"] = tasks
         plan.pop("stages", None)
     else:
-        tasks = [dict(t) for t in (plan.get("tasks") or []) if isinstance(t, dict)]
-        for t in tasks:
-            t.setdefault("deps", [])
-            t.setdefault("stage", 0)
+        raw_tasks = plan.get("tasks")
+        if raw_tasks is None:
+            raw_tasks = []
+        elif not isinstance(raw_tasks, list):
+            raise ValueError("E_BAD_PLAN: plan.tasks 必须是数组")
+        tasks = []
+        for idx, t in enumerate(raw_tasks):
+            if not isinstance(t, dict):
+                raise ValueError(f"E_BAD_PLAN: tasks[{idx}] 必须是对象")
+            task = dict(t)
+            task.setdefault("deps", [])
+            task.setdefault("stage", 0)
+            tasks.append(task)
         plan["tasks"] = tasks
     return plan

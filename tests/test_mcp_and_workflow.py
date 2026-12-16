@@ -89,8 +89,8 @@ class McpAndWorkflowTests(unittest.TestCase):
         self.assertEqual(bad.get("error"), "E_BAD_BACKEND")
         self.assertNotIn("runId", bad)
 
-        from butler_lib import backend_runtime
-        with patch.object(backend_runtime.Backend, "availability", return_value={"available": True, "reason": "test"}), \
+        from butler_lib import backend_core
+        with patch.object(backend_core.Backend, "availability", return_value={"available": True, "reason": "test"}), \
                 patch.object(mcp_server._context, "spawn_runner_detached", return_value=(None, True)):
             good = mcp_tools_dispatch._tool_dispatch(
                 mcp_server._context,
@@ -149,8 +149,8 @@ class McpAndWorkflowTests(unittest.TestCase):
         self.assertNotIn("backend", plan["tasks"][0])
 
     def test_dispatch_receipt_shape(self):
-        from butler_lib import backend_runtime
-        with patch.object(backend_runtime.Backend, "availability", return_value={"available": True, "reason": "test"}), \
+        from butler_lib import backend_core
+        with patch.object(backend_core.Backend, "availability", return_value={"available": True, "reason": "test"}), \
                 patch.object(mcp_server._context, "spawn_runner_detached", return_value=(None, True)):
             out = mcp_tools_dispatch._tool_dispatch(mcp_server._context, {"goal": "x", "cwd": str(self._base)})
         run_id = out.get("runId")
@@ -538,6 +538,43 @@ class McpAndWorkflowTests(unittest.TestCase):
 
         browser_err = backend_browser._safe_error("send", RuntimeError(long_err))
         self.assertIn(tail_marker, browser_err)
+
+    def test_validation_and_full_result_and_resume_retry_contracts(self):
+        from butler_lib import dag, driver_exec, orchestrator
+        from runtime.mcp import result_presenter
+
+        with self.assertRaises(ValueError):
+            dag.normalize_plan({"tasks": ["not-a-dict"]})
+
+        nul_err = driver_exec.cmdline_transport_error(["node", "bad\x00arg"])
+        self.assertEqual(nul_err["dispatchState"], "not_sent")
+        self.assertEqual(nul_err["error_code"], "E_PROMPT_TRANSPORT_LIMIT")
+
+        full_view = result_presenter.slim_result(
+            {"status": "unknown", "diagnostics": {"stage": "wait"}, "browserEvidenceDir": "C:/ev"},
+            full=True,
+        )
+        self.assertEqual(full_view["diagnostics"], {"stage": "wait"})
+        self.assertEqual(full_view["browserEvidenceDir"], "C:/ev")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "wf"
+            state_dir.mkdir()
+            plan = dag.normalize_plan({"tasks": [{"id": "t1", "goal": "run", "readOnly": True}]})
+            runner = orchestrator.Orchestrator(plan, state_dir, runs_root=state_dir)
+            state = runner.initialize()
+            state["tasks"]["t1"].update(status="dispatched", run_id="w-butler-retry1")
+            runner._save(state)
+            with patch.object(
+                runner, "_dispatched_disposition",
+                return_value={"action": "settle_failed", "run_id": "w-butler-retry1",
+                              "status": "not_sent", "error": "runner exited", "safe_to_retry": True},
+            ):
+                reconciled = runner._reset_dispatched_zombies(state)
+            self.assertEqual(reconciled["reset"], 1)
+            self.assertEqual(reconciled["settled_failed"], [])
+            self.assertEqual(state["tasks"]["t1"]["status"], "pending")
+            self.assertNotIn("run_id", state["tasks"]["t1"])
 
 
 if __name__ == "__main__":

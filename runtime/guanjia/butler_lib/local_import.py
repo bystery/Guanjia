@@ -18,12 +18,13 @@ from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import accounts, fs_safety
+from . import accounts, db, fs_safety, queue_store
 from .account_login import profile_directory
-from .backend_runtime import BRIDGES_DIR, NODE, hidden_console_kwargs, redact
+from .driver_exec import BRIDGES_DIR, NODE, hidden_console_kwargs
+from .secrets import redact
 from .codex_login import identity_fields as codex_identity_fields
 from .runtime_config import data_dir
-from .storage import write_json
+from .storage import file_lock, write_json
 from .workbuddy_credentials import claims as workbuddy_claims, identity as workbuddy_identity
 from .zcode_credentials import ZCODE_SECRET_ENV, ZCODE_SECRET_FILE, ensure_credential_secret, profile_file
 
@@ -618,26 +619,32 @@ def _update_profile(backend: str, staged: Path, profile: Path, account: str,
     """Swap in refreshed credentials and update the existing pool row, rolling back on failure."""
     from .backends import get_backend
 
-    accounts._carry_over_sessions(backend, profile, staged)
-    backup = profile.with_name(".backup-" + uuid.uuid4().hex)
-    os.replace(profile, backup)
-    try:
-        os.replace(staged, profile)
-    except OSError:
-        os.replace(backup, profile)
-        raise
-    try:
-        entry = {key: fields[key] for key in _ENTRY_FIELDS if key in fields}
-        accounts.save_account(backend, get_backend(backend).default_pool(), account,
-                              {**entry, "account": account, "nativeProfile": native_profile,
-                               "loginConfirmed": True, "identityDigest": fields["identityDigest"],
-                               "identityName": fields["identityName"],
-                               "nickname": fields["identityName"]})
-    except Exception:
-        fs_safety.rmtree_force(profile)
-        os.replace(backup, profile)
-        raise
-    fs_safety.rmtree_force(backup)
+    lock_path = data_dir() / "locks" / f"import-{backend}-{native_profile}.lock"
+    with file_lock(lock_path):
+        with db.connect() as conn:
+            if queue_store.account_in_flight(conn, backend, account) > 0:
+                raise ImportFailure("account_in_flight", "该账号当前有正在运行的任务，请稍后再更新凭证")
+        accounts._carry_over_sessions(backend, profile, staged)
+        backup = profile.with_name(".backup-" + uuid.uuid4().hex)
+        os.replace(profile, backup)
+        try:
+            os.replace(staged, profile)
+        except OSError:
+            os.replace(backup, profile)
+            raise
+        try:
+            entry = {key: fields[key] for key in _ENTRY_FIELDS if key in fields}
+            accounts.save_account(backend, get_backend(backend).default_pool(), account,
+                                  {**entry, "account": account, "nativeProfile": native_profile,
+                                   "loginConfirmed": True, "identityDigest": fields["identityDigest"],
+                                   "identityName": fields["identityName"],
+                                   "nickname": fields["identityName"]},
+                                  reset_state=True)
+        except Exception:
+            fs_safety.rmtree_force(profile)
+            os.replace(backup, profile)
+            raise
+        fs_safety.rmtree_force(backup)
 
 
 def import_backend(backend: str, *, home_dir: Path | None = None,
@@ -660,8 +667,6 @@ def import_backend(backend: str, *, home_dir: Path | None = None,
         fields = _run_importer(backend, owned, home, env)
         existing = _existing_account(backend, fields)
         if existing is not None:
-            from .backends import get_backend
-
             current = next(row for row in accounts.load_pool(
                 backend, get_backend(backend).default_pool(), include_disabled=True)
                 if row["account"] == existing)

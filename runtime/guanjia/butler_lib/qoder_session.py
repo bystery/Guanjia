@@ -7,9 +7,10 @@ import time
 from pathlib import Path
 
 from . import managed_cli, runs_store
-from .backend_runtime import (DRIVERS_DIR, NODE, NO_WINDOW, NativeTurnFiles, driver_result_receipt,
-                              hidden_console_kwargs, parse_driver_output, redact, same_path,
-                              timeout_receipt, verify_project)
+from .driver_exec import DRIVERS_DIR, NODE, NO_WINDOW, driver_result_receipt, hidden_console_kwargs, parse_driver_output, timeout_receipt
+from .session_io import NativeTurnFiles
+from .secrets import redact
+from .backend_core import same_path, verify_project
 from .storage import read_native_reply_preview, write_json
 from .process_identity import end_process
 from .run_control import popen

@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from .process_identity import end_process
+from .process_identity import ProcessJob, end_process
 
 
 class RunTimedOut(RuntimeError):
@@ -25,6 +25,7 @@ class RunControl:
         self._lock = threading.Lock()
         self._timeout: tuple[str, float] | None = None
         self._children: list[subprocess.Popen] = []
+        self._job: ProcessJob | None = None
 
     def expire(self, kind: str, elapsed_s: float) -> None:
         with self._lock:
@@ -32,7 +33,15 @@ class RunControl:
                 return
             self._timeout = (kind, elapsed_s)
             self.stop.set()
+            terminated = self._job.terminate(1) if self._job is not None else False
             for child in self._children:
+                if terminated:
+                    try:
+                        child.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if child.poll() is not None:
+                    continue
                 try:
                     end_process(child)
                 except (OSError, subprocess.TimeoutExpired):
@@ -51,6 +60,11 @@ class RunControl:
             self.stop.set()
             self._check()
 
+    def close(self) -> None:
+        with self._lock:
+            if self._job is not None:
+                self._job.close()
+
     def popen(self, *args, **kwargs) -> subprocess.Popen:
         with self._lock:
             self._check()
@@ -58,6 +72,10 @@ class RunControl:
             if os.name != "nt":
                 kwargs["start_new_session"] = True
             child = subprocess.Popen(*args, **kwargs)
+            if os.name == "nt":
+                if self._job is None:
+                    self._job = ProcessJob()
+                self._job.assign(child)
             self._children.append(child)
             return child
 

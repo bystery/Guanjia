@@ -122,10 +122,10 @@ async function probeB(target = null) {
   refreshing.add(target);
   syncRefreshButton();
   try {
-    const quotaTask = isWeb ? Promise.resolve(null) : call("quota-refresh-all", "", { backend: target });
-    const probeTask = call("probe", "guanjia_probe", { apply: true, backend: target }).then(async probeResult => {
+    const quotaTask = isWeb ? Promise.resolve(null) : call("quota-refresh-all", { backend: target });
+    const probeTask = call("probe", { apply: true, backend: target }).then(async probeResult => {
       for (const info of probeResult.paths || []) bPaths.set(info.key, info);
-      const next = await call("init", "", { backend: target });
+      const next = await call("init", { backend: target });
       adoptExecutors(next.executors || []);
       if (next.readiness?.length) {
         readinessRows = [...readinessRows.filter(row => !next.readiness.some(entry => entry.id === row.id)), ...next.readiness];
@@ -197,7 +197,7 @@ for (const target of [webCards, cliCards]) {
     renderSidebar();
     accessChain = accessChain.then(async () => {
       try {
-        const result = await call("session-access", "", { allowed: next });
+        const result = await call("session-access", { allowed: next });
         if (accessState.allowed === next) {
           accessState.allowed = result.sessionAllowed || next;
         }
@@ -254,7 +254,7 @@ async function scanExecutorFolder(id, { userTriggered = false } = {}) {
   const scan = $("#folder-scan");
   scan.disabled = true;
   try {
-    const result = await call("probe", "guanjia_probe", { apply: true, backend: id });
+    const result = await call("probe", { apply: true, backend: id });
     for (const row of result.paths || []) bPaths.set(row.key, row);
     if (id !== folderBackend) return;
     const entry = bPaths.get(key);
@@ -305,7 +305,7 @@ $("#folder-save").addEventListener("click", async () => {
   const button = $("#folder-save");
   button.disabled = true;
   try {
-    await call("manual-path", "", { overrides: { [key]: value } });
+    await call("manual-path", { overrides: { [key]: value } });
     closeFolderPanel();
     showToast("安装目录已保存");
     void probeB(folderBackend);
@@ -345,7 +345,7 @@ $("#browser-start").addEventListener("click", async () => {
   button.classList.add("is-opening");
   button.setAttribute("aria-busy", "true");
   try {
-    const result = await call("browser-start", "", { backend: webBackend });
+    const result = await call("browser-start", { backend: webBackend });
     showToast(result.connected ? "已在外部浏览器打开" : (result.hint || "已打开浏览器，调试端口尚未就绪"), result.connected ? "success" : "info");
     if (result.connected && backend.value === webBackend) await probeB(webBackend);
   } catch (err) {

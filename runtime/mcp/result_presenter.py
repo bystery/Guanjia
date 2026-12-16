@@ -15,7 +15,7 @@ from butler_lib import (
     run_outcome,
 )
 from butler_lib import runs_store
-from butler_lib.backend_runtime import tail_text
+from butler_lib.secrets import tail_text
 from butler_lib.backends import REGISTRY, backend_name
 
 from butler_lib.storage import NATIVE_REPLY_FILENAME, read_native_reply_preview
@@ -318,7 +318,7 @@ def _reply_preview_chars() -> int:
 def _resolve_reply_file(run_dir: Path, reply: str) -> str | None:
     if not run_dir.is_dir():
         return None
-    from butler_lib.backend_runtime import redact
+    from butler_lib.secrets import redact
 
     for candidate in (run_dir / "browser" / "reply.md", run_dir / NATIVE_REPLY_FILENAME):
         try:
@@ -332,9 +332,11 @@ def _resolve_reply_file(run_dir: Path, reply: str) -> str | None:
     return None
 
 
-def slim_result(payload: dict) -> dict:
+def slim_result(payload: dict, *, full: bool = False) -> dict:
     if payload.get("isError") is True:
         return payload
+    if full:
+        return dict(payload)
     status = payload.get("status")
     if not status:
         raise ValueError(f"result_presenter.slim_result: missing status in payload: {sorted(payload)}")
@@ -376,7 +378,7 @@ def slim_result(payload: dict) -> dict:
             if acceptance.get("diagnosticsFile"):
                 out["acceptance"]["diagnosticsFile"] = acceptance["diagnosticsFile"]
         for key in ("reply", "replyFile", "artifacts", "failureContext", "workspace", "attempts",
-                    "runnerLog", "partialReplyReadError", "warnings"):
+                    "runnerLog", "partialReplyReadError", "warnings", "diagnostics", "browserEvidenceDir"):
             if payload.get(key):
                 out[key] = payload[key]
         if payload.get("reason"):
@@ -395,7 +397,8 @@ def slim_result(payload: dict) -> dict:
         out["queuePosition"] = payload["queuePosition"]
     if payload.get("deliveryUncertain") is True:
         out["deliveryUncertain"] = True
-    for key in ("failureContext", "attempts", "runnerLog", "partialReplyReadError", "workspace", "warnings"):
+    for key in ("failureContext", "attempts", "runnerLog", "partialReplyReadError", "workspace", "warnings",
+                "diagnostics", "browserEvidenceDir", "observation"):
         if payload.get(key):
             out[key] = payload[key]
     if payload.get("partialReply"):

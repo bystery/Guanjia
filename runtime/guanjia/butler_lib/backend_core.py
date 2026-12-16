@@ -146,6 +146,8 @@ class ProfileSpec:
     credential_names: tuple[str, ...]
     cleanup_folders: tuple[tuple[str, str], ...] = ()
     session_layout: str | None = None
+    session_rel_paths: tuple[Path, ...] = ()
+    profile_env_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -159,7 +161,6 @@ class Backend:
     account_defaults: tuple[tuple[str, str], ...] = ()
     stall_seconds: int = 180
     install_paths: tuple[InstallPath, ...] = ()
-    managed_run: Run | None = None
     managed_account_selection: bool = False
     managed_efforts: tuple[str, ...] = ()
     quota: Callable[[dict], dict] | None = None
@@ -174,6 +175,8 @@ class Backend:
     availability_probe: Callable[[], dict] | None = None
     reply_only: bool = False
     account_unavailable_codes: tuple[str, ...] = ()
+    refusal_codes: tuple[str, ...] = ()
+    site_url: str = ""
     temp_dir_prefixes: tuple[str, ...] = ()
     temp_log_prefixes: tuple[str, ...] = ()
     profile_spec: ProfileSpec | None = None
@@ -181,6 +184,10 @@ class Backend:
 
     def panel_permissions(self) -> list[dict]:
         return [{"id": mode, "label": label} for mode, label in self.permission_options]
+
+    @property
+    def supports_managed_session(self) -> bool:
+        return not self.reply_only
 
     def classify_outcome(self, receipt: dict, *, has_side_effect: bool = False) -> executor_contract.TurnOutcome:
         """单轮回执 → 统一结局分类：结构化特例折叠成统一错误码后交统一契约裁定。"""
@@ -190,6 +197,7 @@ class Backend:
             folded,
             has_side_effect=has_side_effect,
             extra_account_codes=self.account_unavailable_codes,
+            extra_refusal_codes=self.refusal_codes,
         )
 
     def parse_model(self, model: str) -> tuple[str, str | None]:

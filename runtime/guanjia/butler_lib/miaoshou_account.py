@@ -11,7 +11,8 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener
 
-from .backend_runtime import ModelDiscovery, discover_models, redact
+from .backend_core import ModelDiscovery, discover_models
+from .secrets import redact
 from .dispatch_contract import not_sent_refusal
 from .miaoshou_login import (
     AGENT_BASE,

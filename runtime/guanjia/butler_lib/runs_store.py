@@ -148,10 +148,18 @@ def query_by_paths(
     if (limit is not None and len(rows) >= limit) or (limit is None and predicate is not None and rows):
         return rows
 
+    fallback_limit = max(limit * 10, 200) if limit is not None else 500
     fallback_where = [*(f"{col} IS NOT NULL" for col, _, _ in resolved), *where]
+    fallback_params = list(params)
+    for col, _, target in resolved:
+        drive, _ = os.path.splitdrive(target)
+        if drive:
+            fallback_where.append(f"{col} LIKE ?")
+            fallback_params.append(drive + "%")
+    fallback_params.append(fallback_limit)
     fallback = conn.execute(
-        f"{select_from} WHERE {' AND '.join(fallback_where)}{order_sql}",
-        params,
+        f"{select_from} WHERE {' AND '.join(fallback_where)}{order_sql} LIMIT ?",
+        fallback_params,
     ).fetchall()
     key_of = (lambda r: r[row_key]) if row_key is not None else tuple
     seen = {key_of(row) for row in rows}

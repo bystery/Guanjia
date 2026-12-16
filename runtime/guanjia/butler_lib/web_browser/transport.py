@@ -10,7 +10,7 @@ from functools import partial
 from http.client import HTTPConnection, HTTPException
 from urllib.parse import quote
 
-from ..backend_runtime import DRIVERS_DIR, NODE, NO_WINDOW
+from ..driver_exec import DRIVERS_DIR, NODE, NO_WINDOW
 from .cdp_stream import CdpSession, SessionClosed
 
 

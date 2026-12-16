@@ -8,7 +8,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 from . import execution, process_identity, run_control, runs_store, workcopy
-from .backend_runtime import redact
+from .secrets import redact
 from .dispatch_runner import watchdog, write_timeout_result
 from .run_outcome import RunOutcome
 from .runner_common import exception_chain, persist_chain_result
@@ -136,6 +136,7 @@ def run(run_id: str, *, on_launch=None, on_wait=None, use_watchdog=False) -> dic
             control.stop.set()
             if watcher is not None:
                 watcher.result()
+            control.close()
 
 
 def main(argv: list) -> int:

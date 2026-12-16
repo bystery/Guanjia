@@ -75,12 +75,14 @@ def settle_runs(root: Path, *, run_ids=None, now=None) -> dict:
             attempt_id = attempt["attempt_id"] if attempt is not None else None
             if runs_store.finish(conn, run_id, chain, attempt_id=attempt_id, at=now):
                 queue_store.remove_pending(conn, run_id)
-                queue_store.remove_slot(conn, run_id)
+                needs_abandon = bool(row["runner_pid"] and workcopy.uses_workspace(order))
+                if not needs_abandon:
+                    queue_store.remove_slot(conn, run_id)
                 report["reaped"] += 1
                 report["dead_runner_repaired"] += 1
                 if row["cancel_state"]:
                     report["cancel_repaired"] += 1
-                if row["runner_pid"] and workcopy.uses_workspace(order):
+                if needs_abandon:
                     abandon_target = (order, runs_store.directory(row))
         if abandon_target is not None:
             abandon_order, abandon_dir = abandon_target
@@ -95,8 +97,9 @@ def settle_runs(root: Path, *, run_ids=None, now=None) -> dict:
                         "detail": f"{type(exc).__name__}: {exc}",
                     }
                 }
-            if delivery is not None:
-                with db.transaction() as conn:
+            with db.transaction() as conn:
+                queue_store.remove_slot(conn, run_id)
+                if delivery is not None:
                     settled = runs_store.get(run_id, conn=conn)
                     if settled is not None:
                         meta = runs_store.decode(settled["result_meta_json"]) or {}

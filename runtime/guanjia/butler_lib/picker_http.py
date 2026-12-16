@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import sys
@@ -13,7 +14,8 @@ from pathlib import Path
 from threading import Thread
 
 from . import panel_assets
-from .backend_runtime import NoRedirect, redact
+from .backend_core import NoRedirect
+from .secrets import redact
 from .process_identity import create_time, is_alive
 from .runtime_config import data_dir, panel_port, panel_url
 from .storage import write_json
@@ -59,9 +61,7 @@ class _PanelServer(ThreadingHTTPServer):
 
 class _ReusedPicker:
     """端口上已有健康面板（属于其他进程/连接）时的占位句柄：只暴露 url，不持有
-    服务。key 恒为 None——guanjia_picker_action 的 key 匹配自然失效，如实回
-    “请从当前会话重新打开设置”；close() 为空操作（mcp_server 退出清理会对
-    _local_pickers 逐个 close，这里不能炸）。"""
+    服务，key 恒为 None；close() 为空操作。"""
 
     def __init__(self, url: str):
         self.url = url
@@ -156,8 +156,10 @@ class LocalPicker:
                     self._json(400, {"error": redact(str(exc))})
                     return
                 except Exception:
-                    print(redact(traceback.format_exc()), file=sys.stderr, end="")
-                    self._json(500, {"error": "管家内部错误，与用户操作无关；请重试，若持续出现请重新打开面板"})
+                    detail = redact(traceback.format_exc())
+                    logging.getLogger(__name__).error("Panel action %s crashed:\n%s", body.get("action"), detail)
+                    print(detail, file=sys.stderr, end="")
+                    self._json(500, {"error": "管家内部错误；请重试，若持续出现请重新打开面板"})
                     return
                 self._json(400 if result.get("isError") else 200, result)
 

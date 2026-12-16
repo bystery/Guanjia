@@ -20,34 +20,23 @@ if _GUANJIA_DIR.is_dir() and str(_GUANJIA_DIR) not in sys.path:
     sys.path.insert(0, str(_GUANJIA_DIR))
 
 from butler_lib import db, dispatch_queue, recovery, runs_gc, runtime_config, setup_probe
-from butler_lib.backend_runtime import redact
+from butler_lib.secrets import redact
 from butler_lib.backends import REGISTRY
 from butler_lib.jsonrpc import response as _resp, serve
-from butler_lib.panel_assets import app_version, render_panel_html
+from butler_lib.panel_assets import app_version
 from butler_lib.picker_http import LocalPicker, _panel_endpoint_path, _panel_healthy
 from butler_lib.process_identity import is_alive
 from butler_lib.tool_errors import ToolError as _ToolError
 
 from . import guides, mcp_tools_dispatch, mcp_tools_query
 from .mcp_context import McpContext, allowed_roots
-from .mcp_tools_account import (
-    PICKER_ACTION_NAMES as _PICKER_ACTION_NAMES,
-    _tool_executor_settings,
-    _tool_models,
-    _tool_panel,
-    _tool_picker,
-    _tool_picker_action,
-    _tool_probe,
-    picker_actions,
-)
+from .mcp_tools_account import _tool_panel, picker_actions
 from .mcp_tools_dispatch import _tool_dispatch, _tool_stop
 from .mcp_tools_query import _tool_result, _tool_status, _tool_wait
 from .mcp_tools_workflow import _tool_workflow, _tool_workflow_resume
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "guanjia", "version": app_version()}
-PICKER_URI = "ui://guanjia/model-picker.html"
-PICKER_MIME = "text/html;profile=mcp-app"
 PICKER_PAGE = Path(__file__).with_name("panel") / "index.html"
 BASE_DIR = Path(runtime_config.__file__).resolve().parents[1]
 
@@ -63,14 +52,17 @@ def _server_logger():
     from logging.handlers import RotatingFileHandler
 
     logger = logging.getLogger("guanjia.mcp.server")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
     try:
         log_path = runtime_config.data_dir() / "server.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(log_path, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
-        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
-        logger.addHandler(handler)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        for root_name in ("guanjia", "butler_lib"):
+            pkg_logger = logging.getLogger(root_name)
+            pkg_logger.setLevel(logging.INFO)
+            pkg_logger.propagate = False
+            if not any(isinstance(h, RotatingFileHandler) for h in pkg_logger.handlers):
+                pkg_logger.addHandler(handler)
     except OSError:
         return None
     _SERVER_LOGGER = logger
@@ -179,7 +171,8 @@ TOOLS = [
         "description": "查询单轮或 DAG 子任务结果，包含自动验收与合回结果；runId 不存在返回 E_RUN_NOT_FOUND，冲突时返回 diff 路径。",
         "inputSchema": _schema(
             {"runId": {"type": "string", "description": "派工或 DAG 子任务回执的 runId"},
-             "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC}},
+             "ownerSessionId": {"type": "string", "description": _TASK_OWNER_DESC},
+             "full": {"type": "boolean", "default": False, "description": "是否保留完整诊断字段（diagnostics/observation/browserEvidenceDir）"}},
             ["runId"],
         ),
     },
@@ -235,37 +228,6 @@ TOOLS = [
             [],
         ),
     },
-    # Embedded MCP App UI tools (not exposed in host tools/list)
-    {
-        "name": "guanjia_model_picker",
-        "description": "打开本机配置面板。",
-        "inputSchema": _schema({"ownerSessionId": {"type": "string", "description": _OWNER_DESC}}, []),
-        "_meta": {"ui": {"resourceUri": PICKER_URI}},
-    },
-    {
-        "name": "guanjia_picker_action",
-        "description": "配置面板动作分发。",
-        "inputSchema": _schema(
-            {"key": {"type": "string"}, "action": {"type": "string", "enum": list(_PICKER_ACTION_NAMES)}, "args": {"type": "object"}},
-            ["key", "action", "args"],
-        ),
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
-    {
-        "name": "guanjia_models",
-        "description": "列出指定执行者的模型与状态。",
-        "inputSchema": _schema({"backend": {"type": "string", "enum": sorted(REGISTRY)}, "refresh": {"type": "boolean"}, "cacheOnly": {"type": "boolean"}}, ["backend"]),
-    },
-    {
-        "name": "guanjia_executor_settings",
-        "description": "读取或更新执行者设置与账号状态。",
-        "inputSchema": _schema({"backend": {"type": "string", "enum": sorted(REGISTRY)}}, ["backend"]),
-    },
-    {
-        "name": "guanjia_probe",
-        "description": "检查执行者本机安装路径。",
-        "inputSchema": _schema({"apply": {"type": "boolean"}, "backend": {"type": "string", "enum": sorted(REGISTRY)}}, []),
-    },
 ]
 
 
@@ -278,11 +240,6 @@ _TOOL_HANDLERS = {
     "guanjia_stop": partial(_tool_stop, _context),
     "guanjia_workflow": partial(_tool_workflow, _context),
     "guanjia_workflow_resume": partial(_tool_workflow_resume, _context),
-    "guanjia_model_picker": partial(_tool_picker, _context),
-    "guanjia_picker_action": partial(_tool_picker_action, _context),
-    "guanjia_models": _tool_models,
-    "guanjia_executor_settings": _tool_executor_settings,
-    "guanjia_probe": _tool_probe,
 }
 
 _VISIBLE_TOOLS = frozenset({
@@ -363,10 +320,7 @@ def _tools_call(params) -> dict:
                    "detail": f"{name}: {type(exc).__name__}: {redact(str(exc))}", "isError": True}
     payload = dict(payload) if isinstance(payload, dict) else {"payload": payload}
     is_error = bool(payload.pop("isError", False))
-    result = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": is_error}
-    if name in ("guanjia_model_picker", "guanjia_picker_action"):
-        result["structuredContent"] = payload
-    return result
+    return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": is_error}
 
 
 def _handle(req: dict):
@@ -391,22 +345,11 @@ def _handle(req: dict):
     if method == "resources/list":
         if _is_worker_role():
             return _resp(rid, {"resources": []})
-        return _resp(
-            rid,
-            {
-                "resources": [
-                    {"uri": PICKER_URI, "name": "管家配置面板", "mimeType": PICKER_MIME},
-                    *guides.list_resources(worker_role=False),
-                ]
-            },
-        )
+        return _resp(rid, {"resources": list(guides.list_resources(worker_role=False))})
     if method == "resources/read":
         if _is_worker_role():
             return _resp(rid, error={"code": -32602, "message": "worker 子进程禁止读取管家资源"})
         uri = params.get("uri") if isinstance(params, dict) else None
-        if uri == PICKER_URI:
-            text = render_panel_html(PICKER_PAGE, version=SERVER_INFO["version"])
-            return _resp(rid, {"contents": [{"uri": PICKER_URI, "mimeType": PICKER_MIME, "text": text}]})
         if isinstance(uri, str) and guides.is_guide_uri(uri):
             _log(f"resources/read {uri}")
             ready = _dispatchable_backends_snapshot() if uri == guides.TOOLS_URI else None
@@ -667,6 +610,7 @@ def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
             _context.local_picker = None
         if picker is not None:
             picker.close()
+        _context.login_jobs.close()
 
 
 def cli_main() -> int:

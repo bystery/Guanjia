@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import runtime_config
-from .backend_runtime import NODE
+from .driver_exec import NODE
 from .backends import REGISTRY
 from .install_paths import (
     InstallPath,

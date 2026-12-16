@@ -18,18 +18,10 @@ import urllib.error
 import urllib.request
 import uuid
 
-from .backend_runtime import (
-    NO_WINDOW,
-    NativeTurnFiles,
-    StreamReplyAccumulator,
-    attach_facts,
-    extract_message_text,
-    redact,
-    reply_fields,
-    same_path,
-    timeout_receipt,
-    verify_project,
-)
+from .driver_exec import NO_WINDOW, timeout_receipt
+from .session_io import NativeTurnFiles, StreamReplyAccumulator, extract_message_text
+from .backend_core import attach_facts, reply_fields, same_path, verify_project
+from .secrets import redact
 from .dispatch_contract import QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN, not_sent_refusal
 from .miaoshou_account import resolve_account_token
 from .miaoshou_login import AGENT_BASE, identity_digest
@@ -620,7 +612,7 @@ def _build_receipt(
     }
     if tail := (server.stderr_preview() if server else ""):
         if not accepted and not cancelled:
-            receipt["stderrTail"] = tail[-600:]
+            receipt["stderr_tail"] = tail[-600:]
 
     execution_status = "completed" if accepted else "failed" if (
         cancelled or state.error_event or state.interrupt_event

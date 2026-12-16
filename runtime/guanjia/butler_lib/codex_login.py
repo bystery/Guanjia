@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from .account_login import report_failure
-from .backend_runtime import redact
+from .secrets import redact
 
 LOGIN_TIMEOUT_S = 540        # LoginJobs 看门狗 600s 硬超时，先于它收尾
 PROBE_TIMEOUT_S = 30

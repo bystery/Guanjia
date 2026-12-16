@@ -71,11 +71,9 @@ def account_pool(backend: str, *, include_disabled: bool = False) -> list:
 def run_order(backend: str, prompt, cwd, run_dir, profile: ExecutionProfile,
              timeout_s: int | None = None, *, attachments=None) -> DispatchReceipt:
     adapter = get_backend(backend)
-    run = adapter.managed_run if profile.get("managedSession") else adapter.run
-    if run is None:
+    if profile.get("managedSession") and not adapter.supports_managed_session:
         return not_sent_refusal("E_NATIVE_SESSION_UNSUPPORTED")
-    # 授权附件原样透传到 backend 调用层（keyword-only attachments）。无附件时
-    # 保持旧调用形态，兼容未声明该参数的适配器/测试桩。
+    run = adapter.run
     if attachments:
         return run(prompt, cwd, run_dir, profile, timeout_s, attachments=attachments)
     return run(prompt, cwd, run_dir, profile, timeout_s)

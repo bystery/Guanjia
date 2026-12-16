@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import os
-import secrets
 import subprocess
-import sys
 import time
 import webbrowser
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from butler_lib import readiness as executor_readiness
 from butler_lib import (
+    account_login,
     accounts,
     browser_profile,
     catalog,
@@ -32,23 +30,6 @@ from .mcp_context import McpContext, require
 
 _BROWSER_COLD_START_SECONDS = 15
 _BROWSER_READY_POLL_SECONDS = 0.25
-
-PICKER_ACTION_NAMES = (
-    "init",
-    "models",
-    "probe",
-    "session-access",
-    "account",
-    "quota-test",
-    "quota-refresh-all",
-    "login",
-    "settings",
-    "manual-path",
-    "browser-start",
-    "queue-snapshot",
-    "queue-set-config",
-    "queue-reset-account",
-)
 
 
 def _wait_browser_ready(
@@ -86,7 +67,7 @@ def _capability_block(backend: str) -> dict:
     adapter = get_backend(backend)
     cap = _upload_capability(backend) or {}
     return {
-        "managedSession": adapter.managed_run is not None,
+        "managedSession": adapter.supports_managed_session,
         "replyOnlyExecutor": bool(adapter.reply_only),
         "attachments": (
             {
@@ -102,16 +83,8 @@ def _capability_block(backend: str) -> dict:
     }
 
 
-def _readiness_entry(key: str, queue_snapshot: dict) -> dict:
-    denial = session_access.denial(key)
-    status = executor_readiness.backend_status(key, queue_snapshot=queue_snapshot)
-    return {"id": key, **executor_readiness.backend_readiness(key, status, session_denial=denial)}
-
-
 def _readiness_entries() -> list:
-    queue_snapshot = dispatch_queue.snapshot()
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        return list(pool.map(lambda key: _readiness_entry(key, queue_snapshot), sorted(REGISTRY)))
+    return [{"id": name, **rd} for name, _, rd in executor_readiness.all_backend_readiness()]
 
 
 def _save_session_access(args: dict) -> dict:
@@ -150,7 +123,7 @@ def _edit_account(args: dict) -> dict:
 def _account_login(ctx: McpContext, args: dict) -> dict:
     action = args.get("operation")
     if action == "active":
-        return ctx.login_jobs.request({"operation": action})
+        return {"job": ctx.login_jobs.active()}
     if action == "start":
         backend = backend_name(args.get("backend"))
         adapter = get_backend(backend) if backend else None
@@ -160,17 +133,15 @@ def _account_login(ctx: McpContext, args: dict) -> dict:
         login, provider = adapter.select_browser_login(provider) if adapter else (None, None)
         if not login or not adapter.availability()["available"]:
             raise ValueError("当前脚手架没有可用的网页登录入口")
-        return ctx.login_jobs.request(
-            {
-                "operation": action,
-                "backend": backend,
-                "nickname": _account_text(args, "nickname", 80),
-                **({"provider": provider} if provider else {}),
-            },
+        return ctx.login_jobs.start(
+            backend, login, adapter.default_pool(), _account_text(args, "nickname", 80), provider=provider
         )
     reference = args.get("id")
     if action == "copy-link" and isinstance(reference, str):
-        job = ctx.login_jobs.request({"operation": "status", "id": reference})
+        try:
+            job = ctx.login_jobs.status(reference)
+        except account_login.LoginNotFound:
+            job = {"id": reference, "state": "lost"}
         link = job.get("loginUrl")
         if job.get("state") != "pending" or not isinstance(link, str) or not link.startswith("https://"):
             raise ValueError("授权链接已失效，请重新发起登录")
@@ -178,8 +149,15 @@ def _account_login(ctx: McpContext, args: dict) -> dict:
             return {"copied": native_clipboard.copy_text(link)}
         except (OSError, UnicodeEncodeError):
             return {"copied": False}
-    if action in ("status", "cancel", "ack", "retry-save") and isinstance(reference, str):
-        return ctx.login_jobs.request({"operation": action, "id": reference})
+    if action == "ack" and isinstance(reference, str):
+        return ctx.login_jobs.acknowledge(reference)
+    if action in ("status", "cancel", "retry-save") and isinstance(reference, str):
+        try:
+            if action == "retry-save":
+                return ctx.login_jobs.retry_save(reference)
+            return ctx.login_jobs.status(reference, cancel=action == "cancel")
+        except account_login.LoginNotFound:
+            return {"id": reference, "state": "lost"}
     raise ValueError("无效的登录请求")
 
 
@@ -209,18 +187,15 @@ def _picker_state(backend: str | None = None) -> dict:
     keys = backend_scope()
     targets = keys if backend is None else backend_scope(backend)
     queue_snapshot = dispatch_queue.snapshot()
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        readiness_futures = [pool.submit(_readiness_entry, key, queue_snapshot) for key in targets]
-        executor_futures = [pool.submit(_executor_row, key) for key in targets]
-        readiness = [f.result() for f in readiness_futures]
-        executors = [f.result() for f in executor_futures]
+    readiness = [{"id": name, **rd}
+                 for name, _, rd in executor_readiness.all_backend_readiness(queue_snapshot, backends=targets)]
+    executors = [_executor_row(key) for key in targets]
     return {
         "readiness": readiness,
         "backends": keys,
         **runtime_config.host_identity(),
         "executors": executors,
         "sessionAllowed": session_access.read_allowed(),
-        "textTools": {"list": "guanjia_models", "probe": "guanjia_probe"},
         "queue": queue_snapshot,
     }
 
@@ -266,7 +241,7 @@ def _picker_start_browser(args: dict) -> dict:
         raise ValueError(mismatch)
     browser_profile.claim(profile, exe)
     port = transport.debug_port()
-    site_url = "https://gemini.google.com/app" if route == "gemini_web" else "https://chat.deepseek.com/"
+    site_url = get_backend(route).site_url
     was_ready = transport.browser_ready()
     cmd = [str(exe), f"--remote-debugging-port={port}", f"--user-data-dir={profile}", "--no-first-run", site_url]
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -363,43 +338,6 @@ def _tool_panel(ctx: McpContext, args: dict) -> dict:
     except OSError as exc:
         return {"panelUrl": picker.url, "opened": False, "openError": str(exc)}
     return {"panelUrl": picker.url, "opened": opened}
-
-
-def _tool_picker(ctx: McpContext, args: dict) -> dict:
-    picker = ensure_panel(ctx)
-    return {
-        **_picker_state(),
-        "panelUrl": picker.url,
-        **({"panelKey": picker.key} if picker.key else {}),
-        "openHint": "在本机浏览器打开面板。",
-    }
-
-
-def _tool_picker_action(ctx: McpContext, args: dict) -> dict:
-    key, name, values = args.get("key"), args.get("action"), args.get("args")
-    if not isinstance(key, str) or not isinstance(values, dict) or name not in PICKER_ACTION_NAMES:
-        raise _ToolError("E_PICKER_ACTION", "无效的面板操作")
-    if name == "init" and values.get("backend") is not None:
-        try:
-            backend_scope(values["backend"])
-        except ValueError as exc:
-            raise _ToolError("E_BAD_BACKEND", "未知执行者") from exc
-    with ctx.local_picker_lock:
-        picker = ctx.local_picker
-    if picker is not None and picker.key is None:
-        return {
-            "isError": True,
-            "error": "E_PICKER_REUSED",
-            "panelUrl": picker.url,
-            "reused": True,
-            "openHint": "已有运行中的管家面板，请直接访问 panelUrl 操作。",
-        }
-    if picker is None or not secrets.compare_digest(picker.key, key):
-        raise _ToolError("E_PICKER_SCOPE", "面板链接已失效，请重新打开设置")
-    try:
-        return picker.actions[name](values)
-    except ValueError as exc:
-        raise _ToolError("E_PANEL_INPUT_INVALID", str(exc)) from exc
 
 
 def _tool_probe(args: dict) -> dict:

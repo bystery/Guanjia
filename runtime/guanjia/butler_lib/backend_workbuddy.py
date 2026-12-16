@@ -10,8 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from . import workbuddy_account, workbuddy_login, workbuddy_session
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, not_sent_refusal
-from .backend_runtime import (Backend, CatalogPolicy, NODE, ProfileSpec,
-                              ModelDiscovery, attach_facts, node_preload_args, redact)
+from .backend_core import Backend, CatalogPolicy, ProfileSpec, ModelDiscovery, attach_facts
+from .driver_exec import NODE, node_preload_args
+from .secrets import redact
 from .install_paths import InstallPath, windows_product_path
 
 _WB_CLI_REL = "resources/app.asar.unpacked/cli/bin/codebuddy"
@@ -191,11 +192,12 @@ def _backend(name: str, region: str, account: str, config: str | None, cli: Inst
                    display_name="WorkBuddy AI" if region == "global" else "WorkBuddy 国内版",
                    default_account=account,
                    account_defaults=(("configSrc", config),) if config else (), install_paths=(NODE, cli),
-                   managed_run=run, managed_account_selection=True,
+                   managed_account_selection=True,
                    stall_seconds=120, native_accounts_only=True,
                    profile_spec=ProfileSpec(("workbuddy", "codebuddy"),
                                             ("product.json", "acc-product-config.json", "auth.json"),
-                                            session_layout="workbuddy"),
+                                            session_layout="workbuddy",
+                                            profile_env_keys=("CODEBUDDY_CONFIG_DIR",)),
                    quota=partial(workbuddy_account.quota, region),
                    browser_login=workbuddy_login.browser_login(region, cli),
                    catalog_policy=CatalogPolicy(cache_tag="cli-v7", offer_evidence="live"), can_set_context=True,

@@ -38,13 +38,12 @@ const webCards = $("#web-cards");
 const cliCards = $("#cli-cards");
 const folderPanel = $("#folder-panel");
 
-const isLocal = location.protocol === "http:" && location.hostname === "127.0.0.1";
 const reopenHint = "请从当前会话或 MCP 面板重新打开「管家设置」。";
+window.__GUANJIA_APP_VERSION__ = "__GUANJIA_APP_VERSION__";
 window.__GUANJIA_PANEL_KEY__ = "__GUANJIA_PANEL_KEY__";
-const localKey = isLocal ? window.__GUANJIA_PANEL_KEY__ : "";
-const pending = new Map();
+const localKey = window.__GUANJIA_PANEL_KEY__;
 
-let nextId = 0, generation = 0;
+let generation = 0;
 let rows = [], currentPolicy = null;
 let chosenModels = [], modelOptions = new Map();
 const pendingSaves = new Map();
@@ -63,7 +62,6 @@ let queueAccounts = new Map();
 let queueConfigSeq = 0, queueWriteBusy = false;
 let readinessRows = [], accessState = { allowed: null };
 let selectedBackend = "", probed = new Set(), bPaths = new Map();
-let embeddedKey = "";
 
 const STATUS_LABEL = {
   active: "正常",
@@ -124,82 +122,45 @@ function setPage(page) {
   renderSidebar();
 }
 
-function notify(method, params = {}) {
-  window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
-}
-
-function request(method, params, timeout = 25000) {
-  const id = ++nextId;
-  return new Promise((resolve, reject) => {
-    const timer = timeout === null ? null : setTimeout(() => {
-      pending.delete(id);
-      reject(new Error("宿主响应超时"));
-    }, timeout);
-    pending.set(id, message => {
-      clearTimeout(timer);
-      if (message.error) reject(new Error(message.error.message || "宿主请求失败"));
-      else resolve(message.result);
-    });
-    window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
-  });
-}
-
-function payload(result) {
-  if (result?.structuredContent) return result.structuredContent;
-  return JSON.parse(result?.content?.find(block => block.type === "text")?.text || "{}");
-}
-
-async function call(action, name, args = {}) {
+async function call(action, args = {}) {
   const timeout = action === "models" || (action === "init" && !args?.backend)
     ? null
     : action === "quota-refresh-all" ? 35000
     : action === "init" ? 30000
     : action === "login" ? 8000
     : 25000;
-  if (isLocal) {
-    if (!localKey) throw new Error("面板链接不完整。" + reopenHint);
-    const controller = new AbortController();
-    let timedOut = false;
-    const timer = timeout === null ? null : setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeout);
+  if (!localKey) throw new Error("面板链接不完整。" + reopenHint);
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = timeout === null ? null : setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeout);
+  try {
+    let response;
     try {
-      let response;
-      try {
-        response = await fetch("/api", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-Guanjia-Key": localKey },
-          body: JSON.stringify({ action, args }),
-          signal: controller.signal,
-        });
-      } catch (err) {
-        if (timedOut) throw new Error("请求超时，请稍后重试");
-        throw new Error("无法连接本机管家。" + reopenHint);
-      }
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || data.error || "面板请求失败");
-      return data;
-    } finally {
-      clearTimeout(timer);
+      response = await fetch("/api", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Guanjia-Key": localKey },
+        body: JSON.stringify({ action, args }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (timedOut) throw new Error("请求超时，请稍后重试");
+      throw new Error("无法连接本机管家。" + reopenHint);
     }
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || data.error || "面板请求失败");
+    return data;
+  } finally {
+    clearTimeout(timer);
   }
-  const result = await request(
-    "tools/call",
-    name && !(embeddedKey && action === "settings")
-      ? { name, arguments: args }
-      : { name: "guanjia_picker_action", arguments: { key: embeddedKey, action, args } },
-    args.operation === "copy-link" ? 8000 : timeout,
-  );
-  const data = payload(result);
-  if (result.isError) throw new Error(data.detail || data.error || "面板请求失败");
-  return data;
 }
 
 async function refreshReadiness(target = backend.value) {
   if (!target) return;
   try {
-    const next = await call("init", "", { backend: target });
+    const next = await call("init", { backend: target });
     adoptExecutors(next.executors || []);
     if (next.readiness?.length) {
       readinessRows = [

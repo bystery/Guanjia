@@ -6,17 +6,16 @@ function showLoginControls(job) {
   loginLinkActions.hidden = !link;
   loginLinkText.hidden = !link;
   loginNickname.closest(".field").hidden = Boolean(job);
-  const canConnect = Boolean(isLocal || embeddedKey);
   const form = executors.get(job?.backend || backend.value);
   const providers = form?.loginProviders || [];
-  connectAccount.hidden = !canConnect || (!form?.browserLogin && !job);
+  connectAccount.hidden = !form?.browserLogin && !job;
   loginControls.hidden = !form?.browserLogin && !job;
   const previousProvider = loginProvider.value;
   loginProvider.replaceChildren(...providers.map(provider => new Option(provider.label, provider.id)));
   if (providers.some(provider => provider.id === previousProvider)) loginProvider.value = previousProvider;
   $("#login-provider-wrap").hidden = Boolean(job) || providers.length < 2;
   addAccount.hidden = Boolean(job);
-  addAccount.disabled = Boolean(job) || !canConnect || !form?.browserLogin;
+  addAccount.disabled = Boolean(job) || !form?.browserLogin;
   checkLogin.hidden = !job || job.state === "save_failed";
   retryLoginSave.hidden = job?.state !== "save_failed";
   cancelLogin.hidden = !(pending || job?.state === "save_failed");
@@ -53,7 +52,7 @@ async function checkLoginProgress(operation = "status") {
   clearTimeout(loginTimer);
   loginChecking = true;
   try {
-    await showLogin(await call("login", "", { operation, id }));
+    await showLogin(await call("login", { operation, id }));
   } catch (error) {
     if (loginJob?.id !== id) return;
     loginStatus.textContent = operation === "retry-save"
@@ -94,7 +93,7 @@ async function showLogin(job) {
     loginStatus.textContent = "正在确认入池…";
     let account;
     try {
-      const policy = await call("settings", "guanjia_executor_settings", { backend: job.backend });
+      const policy = await call("settings", { backend: job.backend });
       account = policy.accounts?.find(row => row.account === job.account);
       if (!account) throw new Error("账号未出现在列表");
       if (job.backend === backend.value) {
@@ -102,7 +101,7 @@ async function showLogin(job) {
         const hasDraft = currentPolicy?.backend === job.backend;
         showSettings(policy, { preserveModelDraft: hasDraft });
       }
-      await call("login", "", { operation: "ack", id: job.id });
+      await call("login", { operation: "ack", id: job.id });
       loginJob = null;
       showLoginControls(null);
       loginStatus.textContent = "";
@@ -119,7 +118,7 @@ async function showLogin(job) {
   const message = ({ failed: job.error || "授权核验失败", expired: job.error || "授权链接已过期", duplicate: "账号已在列表中", cancelled: "登录已取消" })[job.state] || "登录已结束";
   loginStatus.textContent = message;
   try {
-    await call("login", "", { operation: "ack", id: job.id });
+    await call("login", { operation: "ack", id: job.id });
   } catch {
     scheduleLoginCheck(4000);
     return;
@@ -166,7 +165,7 @@ copyLoginUrl.addEventListener("click", async () => {
   copyLoginUrl.disabled = true;
   let copied = false;
   try {
-    copied = (await call("login", "", { operation: "copy-link", id: job.id })).copied === true;
+    copied = (await call("login", { operation: "copy-link", id: job.id })).copied === true;
   } catch {
     copied = false;
   } finally {
@@ -188,7 +187,7 @@ addAccount.addEventListener("click", async () => {
   addAccount.disabled = true;
   addAccount.classList.add("is-busy");
   try {
-    const job = await call("login", "", {
+    const job = await call("login", {
       operation: "start",
       backend: backend.value,
       nickname: loginNickname.value,

@@ -9,9 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED,
-                              NativeTurnFiles, hidden_console_kwargs, native_path, redact,
-                              reply_fields, same_path, verify_project)
+from .driver_exec import LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, hidden_console_kwargs
+from .session_io import NativeTurnFiles
+from .backend_core import native_path, reply_fields, same_path, verify_project
+from .secrets import redact
 from .child_rpc import ChildRpcSession
 from .executor_contract import model_scoped_only
 from .dispatch_contract import (COMPLETED, NOT_SENT, QUOTA_EXHAUSTED, RATE_LIMITED, UNKNOWN,
@@ -485,7 +486,7 @@ def run(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path,
     except (AcpError, OSError, ValueError) as exc:
         receipt.update(error=redact(str(exc)), reply=redact("".join(chunks)))
         if client and (tail := client.stderr_tail()):
-            receipt["stderrTail"] = tail[-600:]
+            receipt["stderr_tail"] = tail[-600:]
         if isinstance(exc, AcpWaitTimeout):
             phase = getattr(exc, "method", None)
             if phase:

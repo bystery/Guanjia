@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 
 from . import executor_policy, parent_chain, runs_store
-from .backend_runtime import NODE
+from .driver_exec import NODE
 from .backends import REGISTRY, backend_name
 from .path_security import anchor_path, canonical_display, within
 from .runtime_config import runs_root
@@ -149,7 +149,7 @@ def validate_input_fields(fields: dict) -> None:
 
 
 def managed_session(fields: dict, backend: str | None) -> bool:
-    default = backend is None or REGISTRY[backend].managed_run is not None
+    default = backend is None or REGISTRY[backend].supports_managed_session
     managed = fields.get("managedSession", default)
     if type(managed) is not bool:
         raise ToolError("E_BAD_MANAGED_MODE", "managedSession 必须为布尔值")

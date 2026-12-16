@@ -14,7 +14,7 @@ from functools import partial
 
 from . import db, dispatch_queue, recovery, runs_store, workflow_index
 
-from butler_lib.backend_runtime import NO_WINDOW
+from butler_lib.driver_exec import NO_WINDOW
 from butler_lib.runtime_config import data_dir, runs_root
 from butler_lib.storage import STATE_FILENAME, site_lock, write_json
 from butler_lib.tool_errors import ToolError

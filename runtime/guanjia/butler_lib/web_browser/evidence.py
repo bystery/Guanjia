@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
-from ..backend_runtime import redact, sanitize_obj
+from ..secrets import redact, sanitize_obj
 from .journal import atomic_write_json, atomic_write_text
 
 SCHEMA_EVIDENCE = "guanjia-web-evidence/1"

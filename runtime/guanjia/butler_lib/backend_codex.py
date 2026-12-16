@@ -10,7 +10,7 @@ from pathlib import Path
 from . import codex_app_server, codex_login
 from .account_login import BrowserLogin, profile_directory, reported_failure
 from .dispatch_contract import DispatchReceipt, ExecutionProfile, not_sent_refusal
-from .backend_runtime import Backend, CatalogPolicy, ModelDiscovery, ProfileSpec, attach_facts, discover_models
+from .backend_core import Backend, CatalogPolicy, ModelDiscovery, ProfileSpec, attach_facts, discover_models
 from .install_paths import InstallPath
 
 _DEFAULT = Path.home() / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe"
@@ -68,16 +68,6 @@ def _finalize(result: dict, profile: ExecutionProfile, *, fingerprint: str | Non
 
 def _run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
          timeout_s: int | None) -> DispatchReceipt:
-    return _dispatch(prompt, cwd, run_dir, profile, timeout_s, managed=False)
-
-
-def _managed_run(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
-                 timeout_s: int | None) -> DispatchReceipt:
-    return _dispatch(prompt, cwd, run_dir, profile, timeout_s, managed=True)
-
-
-def _dispatch(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
-              timeout_s: int | None, *, managed: bool) -> DispatchReceipt:
     entry = profile["accountEntry"]
     home = _home(entry)
     if home is None or not codex_login.has_credentials(home):
@@ -85,7 +75,7 @@ def _dispatch(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
     effort = profile.get("effort", "product_default")
     if error := _effort_allowed(effort):
         return error
-    resume = profile.get("nativeSessionId") if managed else None
+    resume = profile.get("nativeSessionId")
     try:
         executable = _executable()
     except FileNotFoundError as exc:
@@ -99,10 +89,9 @@ def _dispatch(prompt: str, cwd: Path, run_dir: Path, profile: ExecutionProfile,
         expected = entry.get("identityDigest")
         if expected and observed != expected:
             return not_sent_refusal("E_MANAGED_ACCOUNT_CHANGED", error="Codex 登录身份与隔离账号绑定不一致")
-        if managed:
-            binding = observed or _credential_fingerprint(home)
-            if resume and profile.get("managedCredentialFingerprint") != binding:
-                return not_sent_refusal("E_MANAGED_ACCOUNT_CHANGED", error="Codex 续聊身份发生变化")
+        binding = observed or _credential_fingerprint(home)
+        if resume and profile.get("managedCredentialFingerprint") != binding:
+            return not_sent_refusal("E_MANAGED_ACCOUNT_CHANGED", error="Codex 续聊身份发生变化")
         return None
 
     result = codex_app_server.drive_turn(
@@ -211,7 +200,6 @@ BACKENDS = {
         display_name="Codex",
         install_paths=(CODEX_EXE,),
         stall_seconds=180,
-        managed_run=_managed_run,
         managed_account_selection=True,
         managed_efforts=_EFFORTS,
         native_accounts_only=True,
@@ -219,6 +207,8 @@ BACKENDS = {
             ("codex",),
             ("auth.json",),
             cleanup_folders=(("logs", "log"), ("cache", "cache"), ("plugins/cache", "plugin-cache"), ("tmp", "tmp")),
+            session_rel_paths=(Path("sessions"),),
+            profile_env_keys=("CODEX_HOME",),
         ),
         catalog_policy=CatalogPolicy(offer_evidence="native_app_server"),
         quota=_quota,

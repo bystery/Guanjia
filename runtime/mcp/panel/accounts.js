@@ -131,7 +131,7 @@ function rowHtml(account) {
       ? " is-ok"
       : "";
   const cardClass = `acct${isTesting ? " is-testing" : ""}${flashAccountKey === key ? " flash-updated" : ""}`;
-  const canLogin = Boolean(isLocal || embeddedKey) && Boolean(executors.get(backend.value)?.browserLogin);
+  const canLogin = Boolean(executors.get(backend.value)?.browserLogin);
   const reloginBtn = canLogin && state === "invalid"
     ? `<button type="button" class="btn btn-small btn-primary" data-action="relogin" title="重新登录并覆盖更新该账号凭据">重新登录</button>`
     : "";
@@ -195,7 +195,7 @@ function chosenAccount() {
 
 function showAccountEditor() {
   const account = chosenAccount();
-  $("#account-editor").hidden = !(isLocal || embeddedKey) || !account;
+  $("#account-editor").hidden = !account;
   saveAccount.hidden = $("#account-editor").hidden;
   removeAccount.hidden = $("#account-editor").hidden || account?.enabled !== false;
   removeAccount.textContent = "移出账号池";
@@ -253,8 +253,8 @@ async function editAccount(changes) {
   saveAccount.classList.add("is-busy");
   renderAccounts();
   try {
-    await call("account", "", { backend: product, account: account.account, ...changes });
-    const latest = await call("settings", "guanjia_executor_settings", { backend: product });
+    await call("account", { backend: product, account: account.account, ...changes });
+    const latest = await call("settings", { backend: product });
     if (backend.value === product) {
       showSettings(latest, { preserveModelDraft: true });
     }
@@ -290,7 +290,7 @@ async function testAccount(account) {
   account.quotaErrorMessage = "";
   renderAccounts();
   try {
-    const result = await call("quota-test", "", { backend: product, account: account.account });
+    const result = await call("quota-test", { backend: product, account: account.account });
     const shown = backend.value === product
       ? accountRows.find(item => item.account === account.account)
       : null;
@@ -336,7 +336,7 @@ async function resetSkip(account, product = backend.value) {
   busyAccounts.add(key);
   renderAccounts();
   try {
-    const result = await call("queue-reset-account", "", { backend: product, account: account.account });
+    const result = await call("queue-reset-account", { backend: product, account: account.account });
     showToast(result?.ok === false ? (result.reason || "解除跳过未成功") : "已解除跳过并清零失败计数", result?.ok === false ? "error" : "success");
     await refreshQueue();
     await loadModels(true, true);

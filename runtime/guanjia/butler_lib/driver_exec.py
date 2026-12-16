@@ -50,8 +50,11 @@ def node_preload_args() -> tuple[str, ...]:
 
 
 def cmdline_transport_error(args) -> dict | None:
-    """命令行长度预检：超限返回 not_sent + E_PROMPT_TRANSPORT_LIMIT（未发送、未裁剪）；
-    非 Windows 或长度安全返回 None。优先改用支持 stdin/文件输入的执行者。"""
+    """命令行预检：拦截 NUL 字节及 Windows 命令行超限，返回 not_sent + E_PROMPT_TRANSPORT_LIMIT。"""
+    if any(isinstance(arg, str) and "\x00" in arg for arg in args):
+        return {"accepted": False, "dispatchState": NOT_SENT,
+                "error_code": "E_PROMPT_TRANSPORT_LIMIT",
+                "error": "命令参数包含非法 NUL 字节，未发送。"}
     if os.name != "nt":
         return None
     command_line = subprocess.list2cmdline(args)

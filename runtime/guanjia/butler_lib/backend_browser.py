@@ -18,9 +18,9 @@ from urllib.parse import urlsplit
 
 from . import run_control, runs_store
 from .runtime_config import data_dir as _data_dir
-from .backend_runtime import (LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NODE,
-                              Backend, CatalogPolicy, ModelDiscovery, redact,
-                              tail_text)
+from .driver_exec import LOCAL_WAIT_MESSAGE, LOCAL_WAIT_UNCONFIRMED, NODE
+from .backend_core import Backend, CatalogPolicy, ModelDiscovery
+from .secrets import redact, tail_text
 from .dispatch_contract import (BACKEND_UNAVAILABLE, CANCELLED, COMPLETED, NOT_SENT, UNKNOWN,
                                 DispatchReceipt, ExecutionProfile, dispatch_state)
 from .web_browser import deepseek, gemini, transport
@@ -819,7 +819,7 @@ def _executor(adapter_class, url: str, name: str) -> Backend:
                    required_paths=(), install_paths=(NODE,),
                    default_model=_MODEL, permission_mode="网页文本咨询", display_name=name,
                    catalog_policy=CatalogPolicy(cache_tag="web-default-v1"),
-                   availability_probe=_availability, reply_only=True, stall_seconds=180)
+                   availability_probe=_availability, reply_only=True, stall_seconds=180, site_url=url)
 
 
 BACKENDS = {

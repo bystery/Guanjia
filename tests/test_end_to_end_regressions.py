@@ -62,7 +62,7 @@ class ResultAndPanelContractTests(unittest.TestCase):
             mcp_server._ensure_fixed_panel()
         self.assertEqual(start_mock.call_count, 1)
 
-    def test_embedded_picker_reuses_same_process_panel_key(self):
+    def test_panel_tool_reuses_same_process_local_picker(self):
         from runtime.mcp import mcp_tools_account
 
         class _Panel:
@@ -70,12 +70,11 @@ class ResultAndPanelContractTests(unittest.TestCase):
             url = "http://127.0.0.1:18765/"
 
         with mock.patch.object(mcp_server._context, "local_picker", _Panel()), \
-                mock.patch.object(mcp_tools_account, "_picker_state", lambda backend=None: {}), \
                 mock.patch.object(mcp_tools_account.LocalPicker, "attach_or_create",
                                   side_effect=AssertionError("同进程面板存在时不应重新探测端口")):
-            out = mcp_tools_account._tool_picker(mcp_server._context, {"ownerSessionId": "another-session"})
+            out = mcp_tools_account._tool_panel(mcp_server._context, {"openBrowser": False})
         self.assertEqual(out["panelUrl"], "http://127.0.0.1:18765/")
-        self.assertEqual(out["panelKey"], "panel-key-1")
+        self.assertFalse(out["opened"])
 
 
 if __name__ == "__main__":

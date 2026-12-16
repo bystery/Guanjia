@@ -13,7 +13,9 @@ from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 from . import antigravity_acp, antigravity_login, antigravity_network, process_usage
 from . import antigravity_profile as profiles
-from .backend_runtime import NoRedirect as _NoRedirect, redact, same_path
+from .backend_core import NoRedirect as _NoRedirect, same_path
+from .secrets import redact
+from .storage import file_lock
 
 E_ACCOUNT_AUTH_REQUIRED = "E_ACCOUNT_AUTH_REQUIRED"
 REFRESH_SKEW_SECONDS = 120
@@ -56,46 +58,52 @@ def refresh_credential(credential: dict, home: Path) -> dict:
     """用 refresh_token 换取新 access_token 并写回隔离档案；失败即抛错，不回退旧 token。"""
     if message := antigravity_network.proxy_error():
         raise ValueError(message)
-    token = credential.get("token") or {}
-    refresh = token.get("refresh_token")
-    if not isinstance(refresh, str) or not refresh:
-        raise ValueError("Antigravity 凭据缺少 refresh_token")
-    client, pairing = antigravity_login.client_material(Path(antigravity_network.AGY_EXE.require()))
-    handlers = [_NoRedirect()]
-    if proxy := antigravity_network.proxy():
-        handlers.append(ProxyHandler({"https": proxy}))
-    opener = build_opener(*handlers)
-    for attempt in range(2):
-        request = Request(_TOKEN_URL, data=urlencode({
-            "grant_type": "refresh_token", "refresh_token": refresh,
-            "client_id": client, "client_secret": pairing,
-        }).encode("ascii"), headers={"Content-Type": "application/x-www-form-urlencoded"})
-        try:
-            with opener.open(request, timeout=10) as response:
-                issued = json.loads(response.read(65_537))
-            break
-        except HTTPError as exc:
-            with exc:
-                body = exc.read().decode("utf-8", "replace")
-            if exc.code != 400 or not re.search(r'"error"\s*:\s*"invalid_grant"', body):
-                raise
-            if attempt == 1:
-                raise InvalidRefreshGrant("Antigravity 刷新令牌经两次确认无效（invalid_grant）") from exc
-            time.sleep(0.5)
-            latest = profiles.credentials(home)
-            if profiles.identity(latest) == profiles.identity(credential):
-                latest_token = latest["token"]
-                if not needs_refresh(latest_token):
-                    return latest
-                credential, token, refresh = latest, latest_token, latest_token["refresh_token"]
-    access, seconds = issued.get("access_token"), issued.get("expires_in")
-    if not isinstance(access, str) or not access or type(seconds) is not int or seconds <= 0:
-        raise ValueError("Antigravity 刷新响应缺少可用 access_token")
-    expiry = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
-    updated = {**credential, "token": {**token, "access_token": access, "expiry": expiry,
-                                        "refresh_token": issued.get("refresh_token") or refresh}}
-    profiles.save_credentials(home, updated)
-    return updated
+    with file_lock(home / ".refresh.lock"):
+        latest = profiles.credentials(home)
+        if profiles.identity(latest) == profiles.identity(credential):
+            if not needs_refresh(latest.get("token") or {}):
+                return latest
+            credential = latest
+        token = credential.get("token") or {}
+        refresh = token.get("refresh_token")
+        if not isinstance(refresh, str) or not refresh:
+            raise ValueError("Antigravity 凭据缺少 refresh_token")
+        client, pairing = antigravity_login.client_material(Path(antigravity_network.AGY_EXE.require()))
+        handlers = [_NoRedirect()]
+        if proxy := antigravity_network.proxy():
+            handlers.append(ProxyHandler({"https": proxy}))
+        opener = build_opener(*handlers)
+        for attempt in range(2):
+            request = Request(_TOKEN_URL, data=urlencode({
+                "grant_type": "refresh_token", "refresh_token": refresh,
+                "client_id": client, "client_secret": pairing,
+            }).encode("ascii"), headers={"Content-Type": "application/x-www-form-urlencoded"})
+            try:
+                with opener.open(request, timeout=10) as response:
+                    issued = json.loads(response.read(65_537))
+                break
+            except HTTPError as exc:
+                with exc:
+                    body = exc.read().decode("utf-8", "replace")
+                if exc.code != 400 or not re.search(r'"error"\s*:\s*"invalid_grant"', body):
+                    raise
+                if attempt == 1:
+                    raise InvalidRefreshGrant("Antigravity 刷新令牌经两次确认无效（invalid_grant）") from exc
+                time.sleep(0.5)
+                latest = profiles.credentials(home)
+                if profiles.identity(latest) == profiles.identity(credential):
+                    latest_token = latest["token"]
+                    if not needs_refresh(latest_token):
+                        return latest
+                    credential, token, refresh = latest, latest_token, latest_token["refresh_token"]
+        access, seconds = issued.get("access_token"), issued.get("expires_in")
+        if not isinstance(access, str) or not access or type(seconds) is not int or seconds <= 0:
+            raise ValueError("Antigravity 刷新响应缺少可用 access_token")
+        expiry = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+        updated = {**credential, "token": {**token, "access_token": access, "expiry": expiry,
+                                            "refresh_token": issued.get("refresh_token") or refresh}}
+        profiles.save_credentials(home, updated)
+        return updated
 
 
 def _payload(url: str, token: str, proxy: str | None, limit: int) -> dict:

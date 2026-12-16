@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
-from .backend_runtime import redact
+from .secrets import redact
 from .workbuddy_credentials import (NoRedirect as _NoRedirect, claims as _claims,
                                    authentication_required, ensure, identity, token_from_config)
 

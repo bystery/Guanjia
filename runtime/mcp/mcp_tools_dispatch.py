@@ -267,6 +267,7 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
     if not isinstance(goal, str):
         raise _ToolError("E_BAD_GOAL", "任务目标必须是文字")
     cwd_raw = require_cwd(args)
+    orders.validate_input_fields(args)
 
     roots, source = ctx.allowed_roots()
     adapter = None
@@ -277,7 +278,7 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             args = {key: value for key, value in args.items() if key != "access"}
     managed = orders.managed_session(args, backend)
     if web_direct and managed:
-        if adapter.managed_run is None:
+        if not adapter.supports_managed_session:
             raise _ToolError("E_NATIVE_SESSION_UNSUPPORTED", "当前执行者未接入原生会话管理")
         if args.get("access") not in (None, *executor_policy.ACCESS_MODES):
             raise _ToolError("E_MANAGED_OPTIONS", "管理型会话必须保留执行者，并使用支持的权限档")

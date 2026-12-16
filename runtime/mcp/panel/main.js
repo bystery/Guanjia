@@ -6,15 +6,12 @@ async function show(result) {
   accessState.allowed = Array.isArray(result.sessionAllowed) ? result.sessionAllowed : null;
   host.textContent = executorLabel(result.host) || "本机";
   host.title = "当前宿主";
-  if (!isLocal) embeddedKey = result.panelKey || "";
   backend.replaceChildren();
   for (const value of result.backends) backend.add(new Option(executorLabel(value), value));
-  if (isLocal || embeddedKey) {
-    try {
-      loginJob = (await call("login", "", { operation: "active" })).job;
-    } catch (error) {
-      setBanner(error.message, true);
-    }
+  try {
+    loginJob = (await call("login", { operation: "active" })).job;
+  } catch (error) {
+    setBanner(error.message, true);
   }
   backend.disabled = false;
   backend.value = loginJob?.backend || (result.backends.includes(result.host) ? result.host : "")
@@ -74,36 +71,5 @@ document.addEventListener("keydown", event => {
 });
 window.addEventListener("beforeunload", () => { void flushModelSave(); });
 
-if (isLocal) {
-  window.addEventListener("hashchange", () => location.reload());
-  call("init").then(show).catch(error => setBanner(error.message, true));
-} else if (window.parent === window) {
-  setBanner(reopenHint, true);
-} else {
-  const bootTimer = setTimeout(() => {
-    if (!initialized) setBanner("未连接管家。" + reopenHint, true);
-  }, 7000);
-  window.addEventListener("message", event => {
-    if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
-    const message = event.data;
-    const handler = pending.get(message.id);
-    if (handler) {
-      pending.delete(message.id);
-      handler(message);
-    } else if (message.method === "ui/notifications/tool-result") {
-      clearTimeout(bootTimer);
-      Promise.resolve().then(() => show(payload(message.params))).catch(error => setBanner(error.message, true));
-    }
-  });
-  request("ui/initialize", {
-    protocolVersion: "2026-01-26",
-    appInfo: { name: "guanjia-model-picker", version: "__GUANJIA_APP_VERSION__" },
-    appCapabilities: {},
-  }, 7000).then(() => {
-    notify("ui/notifications/initialized");
-    const observer = new ResizeObserver(() => notify("ui/notifications/size-changed", { height: document.documentElement.scrollHeight }));
-    observer.observe(document.querySelector("main"));
-  }).catch(() => {
-    if (!initialized) setBanner("未连接管家。" + reopenHint, true);
-  });
-}
+window.addEventListener("hashchange", () => location.reload());
+call("init").then(show).catch(error => setBanner(error.message, true));
