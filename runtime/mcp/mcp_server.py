@@ -472,82 +472,83 @@ def create_desktop_shortcut(launcher: Path | None = None, *, desktop_dir: Path |
     icon_file = PICKER_PAGE.with_name("guanjia.ico")
     icon_location = f"{icon_file.resolve()},0" if icon_file.is_file() else f"{target},0"
 
-    pwsh = shutil.which("pwsh")
-    if pwsh:
-        def _ps_sq(value: str) -> str:
-            return "'" + value.replace("'", "''") + "'"
-
-        desktop_expr = _ps_sq(str(Path(desktop_dir))) if desktop_dir is not None else "[Environment]::GetFolderPath('Desktop')"
-        script = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            f"$desktop = {desktop_expr}; "
-            "if (-not (Test-Path $desktop)) { New-Item -ItemType Directory -Force -Path $desktop | Out-Null }; "
-            "$lnk = Join-Path $desktop '管家面板.lnk'; "
-            "$ws = New-Object -ComObject WScript.Shell; "
-            "$sc = $ws.CreateShortcut($lnk); "
-            f"$sc.TargetPath = {_ps_sq(str(target))}; "
-            f"$sc.Arguments = {_ps_sq(args)}; "
-            f"$sc.WorkingDirectory = {_ps_sq(workdir)}; "
-            "$sc.Description = 'Guanjia Panel'; "
-            f"$sc.IconLocation = {_ps_sq(icon_location)}; "
-            "$sc.Save(); "
-            "Write-Output $lnk"
-        )
-        res = subprocess.run(
-            [pwsh, "-NoProfile", "-Command", script],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        created_path = (res.stdout or "").strip().splitlines()[-1].strip() if (res.stdout or "").strip() else ""
-        if res.returncode != 0 or not created_path or not Path(created_path).is_file():
-            raise RuntimeError(f"创建桌面快捷方式失败：{res.stderr.strip() or res.stdout.strip()}")
-        return {"created": True, "path": created_path, "target": str(target)}
-
-    # Zero-dependency fallback for fresh Windows PCs without PowerShell 7: built-in Windows Script Host (cscript JScript).
-    cscript = shutil.which("cscript")
-    if not cscript:
-        raise RuntimeError("未找到 pwsh 或 cscript，无法创建桌面快捷方式")
-
-    desktop_js = json.dumps(str(Path(desktop_dir)), ensure_ascii=True) if desktop_dir is not None else 'ws.SpecialFolders("Desktop")'
-    tmp_js: Path | None = None
-    tmp_out: Path | None = None
+    # WScript.Shell.CreateShortcut uses the ANSI codepage for the .lnk filename on some Windows locales
+    # (turning Chinese names into '????.lnk' on en-US). Always save to an ASCII temp .lnk, then move via Python UTF-16 API.
+    tmp_lnk_dir = Path(tempfile.mkdtemp(prefix="guanjia_lnk_"))
+    tmp_lnk = tmp_lnk_dir / "guanjia_panel.lnk"
+    resolved_desktop: Path | None = Path(desktop_dir) if desktop_dir is not None else None
     try:
-        with tempfile.NamedTemporaryFile("wb", suffix=".txt", delete=False) as out_fh:
-            tmp_out = Path(out_fh.name)
-        js_lines = [
-            'var ws = new ActiveXObject("WScript.Shell");',
-            'var fso = new ActiveXObject("Scripting.FileSystemObject");',
-            f"var desktop = {desktop_js};",
-            "if (!fso.FolderExists(desktop)) { fso.CreateFolder(desktop); }",
-            'var lnk = fso.BuildPath(desktop, ' + json.dumps("管家面板.lnk", ensure_ascii=True) + ");",
-            "var sc = ws.CreateShortcut(lnk);",
-            f"sc.TargetPath = {json.dumps(str(target), ensure_ascii=True)};",
-            f"sc.Arguments = {json.dumps(args, ensure_ascii=True)};",
-            f"sc.WorkingDirectory = {json.dumps(workdir, ensure_ascii=True)};",
-            'sc.Description = "Guanjia Panel";',
-            f"sc.IconLocation = {json.dumps(icon_location, ensure_ascii=True)};",
-            "sc.Save();",
-            f"var out = fso.CreateTextFile({json.dumps(str(tmp_out), ensure_ascii=True)}, true, true);",
-            "out.Write(lnk);",
-            "out.Close();",
-        ]
-        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="ascii", delete=False) as fh:
-            tmp_js = Path(fh.name)
-            fh.write("\r\n".join(js_lines) + "\r\n")
-        res = subprocess.run(
-            [cscript, "//Nologo", "//E:JScript", str(tmp_js)],
-            capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        created_path = tmp_out.read_text(encoding="utf-16", errors="replace").strip() if tmp_out.is_file() else ""
-        if res.returncode != 0 or not created_path or not Path(created_path).is_file():
-            err_msg = (res.stderr or res.stdout).decode("mbcs", errors="replace").strip()
-            raise RuntimeError(f"创建桌面快捷方式失败：{err_msg}")
-        return {"created": True, "path": created_path, "target": str(target)}
+        pwsh = shutil.which("pwsh")
+        if pwsh:
+            def _ps_sq(value: str) -> str:
+                return "'" + value.replace("'", "''") + "'"
+
+            desktop_expr = _ps_sq(str(resolved_desktop)) if resolved_desktop is not None else "[Environment]::GetFolderPath('Desktop')"
+            script = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                f"$desktop = {desktop_expr}; "
+                "$ws = New-Object -ComObject WScript.Shell; "
+                f"$sc = $ws.CreateShortcut({_ps_sq(str(tmp_lnk))}); "
+                f"$sc.TargetPath = {_ps_sq(str(target))}; "
+                f"$sc.Arguments = {_ps_sq(args)}; "
+                f"$sc.WorkingDirectory = {_ps_sq(workdir)}; "
+                "$sc.Description = 'Guanjia Panel'; "
+                f"$sc.IconLocation = {_ps_sq(icon_location)}; "
+                "$sc.Save(); "
+                "Write-Output $desktop"
+            )
+            res = subprocess.run(
+                [pwsh, "-NoProfile", "-Command", script],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            desktop_out = (res.stdout or "").strip().splitlines()[-1].strip() if (res.stdout or "").strip() else ""
+            if res.returncode != 0 or not desktop_out or not tmp_lnk.is_file():
+                raise RuntimeError(f"创建桌面快捷方式失败：{res.stderr.strip() or res.stdout.strip()}")
+            resolved_desktop = Path(desktop_out)
+        else:
+            # Zero-dependency fallback for fresh Windows PCs without PowerShell 7: built-in Windows Script Host (cscript JScript).
+            cscript = shutil.which("cscript")
+            if not cscript:
+                raise RuntimeError("未找到 pwsh 或 cscript，无法创建桌面快捷方式")
+
+            desktop_js = json.dumps(str(resolved_desktop), ensure_ascii=True) if resolved_desktop is not None else 'ws.SpecialFolders("Desktop")'
+            tmp_js = tmp_lnk_dir / "mk_shortcut.js"
+            tmp_out = tmp_lnk_dir / "desktop.txt"
+            js_lines = [
+                'var ws = new ActiveXObject("WScript.Shell");',
+                'var fso = new ActiveXObject("Scripting.FileSystemObject");',
+                f"var desktop = {desktop_js};",
+                f"var sc = ws.CreateShortcut({json.dumps(str(tmp_lnk), ensure_ascii=True)});",
+                f"sc.TargetPath = {json.dumps(str(target), ensure_ascii=True)};",
+                f"sc.Arguments = {json.dumps(args, ensure_ascii=True)};",
+                f"sc.WorkingDirectory = {json.dumps(workdir, ensure_ascii=True)};",
+                'sc.Description = "Guanjia Panel";',
+                f"sc.IconLocation = {json.dumps(icon_location, ensure_ascii=True)};",
+                "sc.Save();",
+                f"var out = fso.CreateTextFile({json.dumps(str(tmp_out), ensure_ascii=True)}, true, true);",
+                "out.Write(desktop);",
+                "out.Close();",
+            ]
+            tmp_js.write_text("\r\n".join(js_lines) + "\r\n", encoding="ascii")
+            res = subprocess.run(
+                [cscript, "//Nologo", "//E:JScript", str(tmp_js)],
+                capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            desktop_out = tmp_out.read_text(encoding="utf-16", errors="replace").strip() if tmp_out.is_file() else ""
+            if res.returncode != 0 or not desktop_out or not tmp_lnk.is_file():
+                err_msg = (res.stderr or res.stdout).decode("mbcs", errors="replace").strip()
+                raise RuntimeError(f"创建桌面快捷方式失败：{err_msg}")
+            resolved_desktop = Path(desktop_out)
+
+        resolved_desktop.mkdir(parents=True, exist_ok=True)
+        final_lnk = resolved_desktop / "管家面板.lnk"
+        shutil.move(str(tmp_lnk), str(final_lnk))
+        if not final_lnk.is_file():
+            raise RuntimeError(f"创建桌面快捷方式失败：{final_lnk}")
+        return {"created": True, "path": str(final_lnk), "target": str(target)}
     finally:
-        if tmp_js is not None:
-            tmp_js.unlink(missing_ok=True)
-        if tmp_out is not None:
-            tmp_out.unlink(missing_ok=True)
+        shutil.rmtree(tmp_lnk_dir, ignore_errors=True)
 
 
 def _gui_python_executable() -> Path:
