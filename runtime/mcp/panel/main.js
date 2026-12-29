@@ -29,6 +29,9 @@ async function show(result) {
     await showLogin(loginJob);
   }
   if (backend.value && !currentPolicy) await loadModels();
+  if (typeof startHealthMonitor === "function") startHealthMonitor();
+  if (typeof refreshLiveRuns === "function") void refreshLiveRuns(true);
+  if (typeof refreshHosts === "function") void refreshHosts(true);
 }
 
 const themeToggle = $("#theme-toggle"), themeLabel = $("#theme-label");

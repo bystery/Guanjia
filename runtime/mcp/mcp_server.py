@@ -19,12 +19,12 @@ _GUANJIA_DIR = Path(__file__).resolve().parents[1] / "guanjia"
 if _GUANJIA_DIR.is_dir() and str(_GUANJIA_DIR) not in sys.path:
     sys.path.insert(0, str(_GUANJIA_DIR))
 
-from butler_lib import db, dispatch_queue, recovery, runs_gc, runtime_config, setup_probe
+from butler_lib import db, dispatch_queue, host_links, recovery, runs_gc, runtime_config, setup_probe
 from butler_lib.secrets import redact
 from butler_lib.backends import REGISTRY
 from butler_lib.jsonrpc import response as _resp, serve
 from butler_lib.panel_assets import app_version
-from butler_lib.picker_http import LocalPicker, _panel_endpoint_path, _panel_healthy
+from butler_lib.picker_http import LocalPicker, _panel_endpoint_path, _panel_healthy, open_panel_app
 from butler_lib.process_identity import is_alive
 from butler_lib.tool_errors import ToolError as _ToolError
 
@@ -255,10 +255,35 @@ _VISIBLE_TOOLS = frozenset({
 _context.visible_tools = tuple(tool for tool in TOOLS if tool["name"] in _VISIBLE_TOOLS)
 
 _is_worker_role = guides.is_worker_role
+_registered_live_host: str | None = None
+
+
+def _is_host_disconnected() -> bool:
+    host = runtime_config.host_id()
+    return bool(host and host != "standalone" and host_links.is_disabled(host))
+
+
+def _sync_live_host() -> None:
+    global _registered_live_host
+    if _is_worker_role():
+        return
+    host = runtime_config.host_id()
+    if not host or host == "standalone" or host == _registered_live_host:
+        return
+    if _registered_live_host:
+        try:
+            host_links.unregister_live(_registered_live_host)
+        except Exception:
+            pass
+    try:
+        host_links.register_live(host)
+        _registered_live_host = host
+    except Exception:
+        pass
 
 
 def _tools_for_host() -> list[dict]:
-    if _is_worker_role():
+    if _is_worker_role() or _is_host_disconnected():
         return []
     return list(_context.visible_tools)
 
@@ -299,6 +324,9 @@ def _tools_call(params) -> dict:
     if _is_worker_role():
         payload = {"error": "E_WORKER_RECURSION_BLOCKED", "detail": "worker 子进程禁止调用管家工具，防止递归派工"}
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": True}
+    if _is_host_disconnected():
+        payload = {"error": "E_HOST_DISCONNECTED", "detail": "当前宿主已在管家面板断开连接，请在管家面板重新开启开关后使用"}
+        return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": True}
     params = params if isinstance(params, dict) else {}
     name = str(params.get("name") or "")
     args = params.get("arguments")
@@ -331,6 +359,7 @@ def _handle(req: dict):
     params = req.get("params")
     if method == "initialize":
         runtime_config.observe_client(params.get("clientInfo") if isinstance(params, dict) else None)
+        _sync_live_host()
         client_v = params.get("protocolVersion") if isinstance(params, dict) else None
         payload = {
             "protocolVersion": client_v if isinstance(client_v, str) and client_v else PROTOCOL_VERSION,
@@ -343,12 +372,14 @@ def _handle(req: dict):
     if method == "ping":
         return _resp(rid, {})
     if method == "resources/list":
-        if _is_worker_role():
+        if _is_worker_role() or _is_host_disconnected():
             return _resp(rid, {"resources": []})
         return _resp(rid, {"resources": list(guides.list_resources(worker_role=False))})
     if method == "resources/read":
         if _is_worker_role():
             return _resp(rid, error={"code": -32602, "message": "worker 子进程禁止读取管家资源"})
+        if _is_host_disconnected():
+            return _resp(rid, error={"code": -32602, "message": "当前宿主已在管家面板断开连接"})
         uri = params.get("uri") if isinstance(params, dict) else None
         if isinstance(uri, str) and guides.is_guide_uri(uri):
             _log(f"resources/read {uri}")
@@ -363,6 +394,8 @@ def _handle(req: dict):
             return _resp(rid, {"contents": [content]})
         return _resp(rid, error={"code": -32602, "message": "Unknown resource"})
     if method == "prompts/list":
+        if _is_host_disconnected():
+            return _resp(rid, {"prompts": []})
         return _resp(rid, {"prompts": guides.list_prompts(worker_role=_is_worker_role())})
     if method == "prompts/get":
         name = str(params.get("name") or "") if isinstance(params, dict) else ""
@@ -412,11 +445,109 @@ def _ensure_stdio_streams() -> None:
         sys.stderr.reconfigure(encoding="utf-8")
 
 
-def _open_panel_url(url: str) -> None:
-    if os.name == "nt":
-        os.startfile(url)
+def _open_panel_url(url: str) -> dict:
+    return open_panel_app(url)
+
+
+def create_desktop_shortcut(launcher: Path | None = None, *, desktop_dir: Path | None = None) -> dict:
+    """Create a zero-console desktop .lnk shortcut that opens the Guanjia App panel."""
+    if os.name != "nt":
+        raise RuntimeError("桌面快捷方式目前仅支持 Windows")
+    import shutil
+    import tempfile
+
+    target = _gui_python_executable()
+    if launcher is None:
+        candidate = BASE_DIR.parent / "bin" / "launch_mcp.py"
+        if candidate.is_file():
+            launcher = candidate
+    if launcher is not None and Path(launcher).is_file():
+        resolved = Path(launcher).resolve()
+        args = f'-X utf8 "{resolved}" --panel-start'
+        workdir = str(resolved.parents[1])
     else:
-        webbrowser.open(url)
+        args = "-X utf8 -m runtime.mcp.mcp_server --panel-start"
+        workdir = str(BASE_DIR.parent)
+
+    icon_file = PICKER_PAGE.with_name("guanjia.ico")
+    icon_location = f"{icon_file.resolve()},0" if icon_file.is_file() else f"{target},0"
+
+    pwsh = shutil.which("pwsh")
+    if pwsh:
+        def _ps_sq(value: str) -> str:
+            return "'" + value.replace("'", "''") + "'"
+
+        desktop_expr = _ps_sq(str(Path(desktop_dir))) if desktop_dir is not None else "[Environment]::GetFolderPath('Desktop')"
+        script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"$desktop = {desktop_expr}; "
+            "if (-not (Test-Path $desktop)) { New-Item -ItemType Directory -Force -Path $desktop | Out-Null }; "
+            "$lnk = Join-Path $desktop '管家面板.lnk'; "
+            "$ws = New-Object -ComObject WScript.Shell; "
+            "$sc = $ws.CreateShortcut($lnk); "
+            f"$sc.TargetPath = {_ps_sq(str(target))}; "
+            f"$sc.Arguments = {_ps_sq(args)}; "
+            f"$sc.WorkingDirectory = {_ps_sq(workdir)}; "
+            "$sc.Description = 'Guanjia Panel'; "
+            f"$sc.IconLocation = {_ps_sq(icon_location)}; "
+            "$sc.Save(); "
+            "Write-Output $lnk"
+        )
+        res = subprocess.run(
+            [pwsh, "-NoProfile", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        created_path = (res.stdout or "").strip().splitlines()[-1].strip() if (res.stdout or "").strip() else ""
+        if res.returncode != 0 or not created_path or not Path(created_path).is_file():
+            raise RuntimeError(f"创建桌面快捷方式失败：{res.stderr.strip() or res.stdout.strip()}")
+        return {"created": True, "path": created_path, "target": str(target)}
+
+    # Zero-dependency fallback for fresh Windows PCs without PowerShell 7: built-in Windows Script Host (cscript JScript).
+    cscript = shutil.which("cscript")
+    if not cscript:
+        raise RuntimeError("未找到 pwsh 或 cscript，无法创建桌面快捷方式")
+
+    desktop_js = json.dumps(str(Path(desktop_dir)), ensure_ascii=True) if desktop_dir is not None else 'ws.SpecialFolders("Desktop")'
+    tmp_js: Path | None = None
+    tmp_out: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("wb", suffix=".txt", delete=False) as out_fh:
+            tmp_out = Path(out_fh.name)
+        js_lines = [
+            'var ws = new ActiveXObject("WScript.Shell");',
+            'var fso = new ActiveXObject("Scripting.FileSystemObject");',
+            f"var desktop = {desktop_js};",
+            "if (!fso.FolderExists(desktop)) { fso.CreateFolder(desktop); }",
+            'var lnk = fso.BuildPath(desktop, ' + json.dumps("管家面板.lnk", ensure_ascii=True) + ");",
+            "var sc = ws.CreateShortcut(lnk);",
+            f"sc.TargetPath = {json.dumps(str(target), ensure_ascii=True)};",
+            f"sc.Arguments = {json.dumps(args, ensure_ascii=True)};",
+            f"sc.WorkingDirectory = {json.dumps(workdir, ensure_ascii=True)};",
+            'sc.Description = "Guanjia Panel";',
+            f"sc.IconLocation = {json.dumps(icon_location, ensure_ascii=True)};",
+            "sc.Save();",
+            f"var out = fso.CreateTextFile({json.dumps(str(tmp_out), ensure_ascii=True)}, true, true);",
+            "out.Write(lnk);",
+            "out.Close();",
+        ]
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="ascii", delete=False) as fh:
+            tmp_js = Path(fh.name)
+            fh.write("\r\n".join(js_lines) + "\r\n")
+        res = subprocess.run(
+            [cscript, "//Nologo", "//E:JScript", str(tmp_js)],
+            capture_output=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        created_path = tmp_out.read_text(encoding="utf-16", errors="replace").strip() if tmp_out.is_file() else ""
+        if res.returncode != 0 or not created_path or not Path(created_path).is_file():
+            err_msg = (res.stderr or res.stdout).decode("mbcs", errors="replace").strip()
+            raise RuntimeError(f"创建桌面快捷方式失败：{err_msg}")
+        return {"created": True, "path": created_path, "target": str(target)}
+    finally:
+        if tmp_js is not None:
+            tmp_js.unlink(missing_ok=True)
+        if tmp_out is not None:
+            tmp_out.unlink(missing_ok=True)
 
 
 def _gui_python_executable() -> Path:
@@ -440,7 +571,7 @@ def first_run_main() -> int:
 def panel_main(*, open_browser: bool = True) -> int:
     _ensure_stdio_streams()
     setup_probe.run(apply=True)
-    picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context))
+    picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context), standalone=True)
     print(f"管家面板已启动：{picker.url}" if not reused else f"复用管家面板：{picker.url}", flush=True)
     if open_browser and os.environ.get("GUANJIA_PANEL_NO_OPEN") != "1":
         _open_panel_url(picker.url)
@@ -486,7 +617,7 @@ def panel_start(launcher: Path | None = None, *, open_browser: bool = True) -> i
 
 
 def panel_stop() -> int:
-    """停止正在后台运行的管家面板进程。"""
+    """停止正在后台运行的独立管家面板进程（绝不误杀内嵌了面板的 MCP 宿主进程）。"""
     _ensure_stdio_streams()
     port = runtime_config.panel_port()
     endpoint = _panel_endpoint_path(port)
@@ -501,13 +632,23 @@ def panel_stop() -> int:
         endpoint.unlink(missing_ok=True)
         print("管家面板未在运行（已清理过期端点记录）", flush=True)
         return 0
+    if meta.get("standalone") is not True:
+        print(
+            f"当前面板内嵌于 MCP 进程 (PID {pid}) 中，为避免中断在飞任务，不会强制终止该进程；"
+            "请退出对应宿主客户端后再试。",
+            flush=True,
+        )
+        return 1
     if os.name == "nt":
-        subprocess.run(
+        kill = subprocess.run(
             ["taskkill.exe", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW,
             timeout=10,
         )
+        if kill.returncode != 0 and is_alive(pid, created):
+            print(f"停止管家面板失败 (PID {pid})：{(kill.stderr or kill.stdout).strip()}", flush=True)
+            return 1
     else:
         os.kill(pid, signal.SIGTERM)
     endpoint.unlink(missing_ok=True)
@@ -590,6 +731,7 @@ def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
     try:
         with db.connect():
             pass
+        _sync_live_host()
         try:
             setup_probe.run(apply=True)
         except OSError as exc:
@@ -605,6 +747,11 @@ def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
         stop_maintenance.set()
         if maintenance is not None:
             maintenance.join()
+        if _registered_live_host:
+            try:
+                host_links.unregister_live(_registered_live_host)
+            except Exception:
+                pass
         with _context.local_picker_lock:
             picker = _context.local_picker
             _context.local_picker = None
@@ -617,9 +764,19 @@ def cli_main() -> int:
     parser = argparse.ArgumentParser(description="Start the Guanjia MCP server over stdio.")
     parser.add_argument("--no-panel", action="store_true", help="skip starting the loopback panel")
     parser.add_argument("--panel-daemon", action="store_true", help="run the loopback panel without opening a browser")
+    parser.add_argument("--panel-start", action="store_true", help="ensure background panel daemon is running and open App window")
+    parser.add_argument("--panel-stop", action="store_true", help="stop standalone background panel daemon")
+    parser.add_argument("--create-shortcut", action="store_true", help="create desktop .lnk shortcut for the panel")
     args = parser.parse_args()
     if args.panel_daemon:
         return panel_main(open_browser=False)
+    if args.panel_start:
+        return panel_start(open_browser=True)
+    if args.panel_stop:
+        return panel_stop()
+    if args.create_shortcut:
+        print(json.dumps(create_desktop_shortcut(), ensure_ascii=False), flush=True)
+        return 0
     return main(start_panel=not args.no_panel)
 
 

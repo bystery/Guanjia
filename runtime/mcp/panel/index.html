@@ -7,7 +7,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="oklch(0.985 0.002 285)">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="oklch(0.16 0.006 285)">
-  <title>管家 · 执行者与会话设置</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <title>管家</title>
   <script>
     (function () {
       var t = localStorage.getItem('guanjia_theme');
@@ -23,9 +24,20 @@
 <body>
   <header class="app-header">
     <div class="app-header-inner">
-      <div class="brand"><span class="brand-mark">管</span><span>家</span><span class="tick">/</span><span class="dim">执行者与会话</span></div>
+      <div class="header-left">
+        <div class="brand"><span class="brand-mark">管</span><span>家</span><span id="conn-dot" class="dot conn-dot" role="status" aria-label="面板服务检测中" title="面板服务检测中"></span></div>
+        <span class="header-sep" aria-hidden="true"></span>
+        <nav class="header-nav" role="tablist" aria-label="面板视图">
+          <button type="button" class="nav-tab active" role="tab" aria-selected="true" data-tab="accounts">执行者</button>
+          <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="live">任务<span id="tab-live-count" class="nav-count" hidden></span></button>
+          <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="hosts">宿主</button>
+        </nav>
+      </div>
       <div class="header-right">
         <span id="host" class="version-pill"></span>
+        <button id="create-shortcut" type="button" class="icon-btn header-icon-btn" aria-label="发送到桌面快捷方式" title="发送到桌面快捷方式">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0-3.5-3.5M12 14l3.5-3.5"/><path d="M5 17v1.5A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V17"/></svg>
+        </button>
         <button id="theme-toggle" type="button" class="theme-toggle" aria-label="切换亮/暗主题" aria-pressed="false">
           <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.6A8.6 8.6 0 0 1 9.4 3.5 8.6 8.6 0 1 0 20.5 14.6z"/></svg>
           <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
@@ -36,8 +48,8 @@
   </header>
   <main class="app-main">
     <div class="pagehead">
-      <h1>连接与账号</h1>
-      <div class="pagehead-meta">
+      <h1 id="page-title">连接与账号</h1>
+      <div id="accounts-head-meta" class="pagehead-meta">
         <span id="pool-stats" class="pool-stats" hidden></span>
         <div id="global-max-wrap" class="pool-controls" hidden>
           <span class="stepper-label">全局并发 MAX</span>
@@ -48,10 +60,15 @@
           </div>
         </div>
       </div>
+      <div id="hosts-head-meta" class="pagehead-meta" hidden>
+        <button id="hosts-refresh" type="button" class="icon-btn" aria-label="刷新宿主状态" title="刷新宿主状态">
+          <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.6M4 4v5h5M4 13a8 8 0 0 0 14.6 4.6M20 20v-5h-5"/></svg>
+        </button>
+      </div>
     </div>
     <div id="page-heading" hidden><select id="backend" class="input" aria-label="当前执行者" style="width:180px"><option value="">请选择</option></select></div>
     <p id="status" class="status-banner" role="status"></p>
-    <div class="layout">
+    <div id="view-accounts" class="layout">
       <aside class="sidebar" aria-label="执行者">
         <h2>网页</h2><div id="web-cards" class="exec-list"></div>
         <h2>本机</h2><div id="cli-cards" class="exec-list"></div>
@@ -127,6 +144,29 @@
         </dialog>
       </section>
     </div>
+    <div id="view-live" class="layout" aria-label="实时任务" hidden>
+      <aside class="sidebar live-sidebar" aria-label="任务列表">
+        <div class="live-sidebar-head">
+          <div class="filter-bar">
+            <button type="button" class="filter-chip active" data-live-filter="all">全部</button>
+            <button type="button" class="filter-chip" data-live-filter="live">进行中</button>
+            <button type="button" class="filter-chip" data-live-filter="done">已结束</button>
+          </div>
+          <button id="live-refresh" type="button" class="icon-btn" aria-label="刷新任务列表" title="刷新任务列表">
+            <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.6M4 4v5h5M4 13a8 8 0 0 0 14.6 4.6M20 20v-5h-5"/></svg>
+          </button>
+        </div>
+        <div id="live-list" class="exec-list"></div>
+      </aside>
+      <section class="detail" aria-label="任务详情">
+        <div id="live-detail" class="pane live-detail-pane">
+          <div class="empty">选择左侧任务查看输出与改动</div>
+        </div>
+      </section>
+    </div>
+    <section id="view-hosts" class="hosts-shell" aria-label="宿主连接" hidden>
+      <div id="hosts-list"></div>
+    </section>
   </main>
   <dialog id="account-dialog" class="modal" aria-labelledby="account-title">
     <h2 id="account-title">编辑账号</h2>

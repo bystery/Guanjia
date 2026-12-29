@@ -5,9 +5,11 @@ import json
 import logging
 import os
 import secrets
+import subprocess
 import sys
 import traceback
 import urllib.request
+import webbrowser
 from http import client as http_client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -73,7 +75,7 @@ class _ReusedPicker:
 
 
 class LocalPicker:
-    def __init__(self, page: Path | None, actions: dict, port: int | None = None):
+    def __init__(self, page: Path | None, actions: dict, port: int | None = None, *, standalone: bool = False):
         key = secrets.token_urlsafe(32)
         probe = secrets.token_urlsafe(24)
         self.key = key
@@ -81,8 +83,12 @@ class LocalPicker:
         self_actions = self.actions  # 供嵌套 Handler 闭包读取合并后的动作表（含队列 API）
         key_bytes = key.encode("ascii")
         document = None
+        favicon = None
         if page is not None:
             document = panel_assets.render_panel_bytes(page, key=key)
+            ico_path = page.with_name("guanjia.ico")
+            if ico_path.is_file():
+                favicon = ico_path.read_bytes()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -97,7 +103,7 @@ class LocalPicker:
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Security-Policy",
                                  "default-src 'none'; script-src 'unsafe-inline'; "
-                                 "style-src 'unsafe-inline'; connect-src 'self'; "
+                                 "style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
                                  "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
                 self.end_headers()
                 try:
@@ -123,6 +129,9 @@ class LocalPicker:
                 fetch_site = self.headers.get("Sec-Fetch-Site")
                 if fetch_site and fetch_site not in ("none", "same-origin"):
                     self._json(403, {"error": "禁止跨站读取面板页面"})
+                    return
+                if self.path == "/favicon.ico" and favicon is not None:
+                    self._send(200, favicon, "image/x-icon")
                     return
                 if document is None or self.path != "/":
                     self._json(404, {"error": "找不到页面"})
@@ -174,7 +183,13 @@ class LocalPicker:
             created = create_time(pid)
             if created is not None:
                 self._endpoint_path = _panel_endpoint_path(self._server.server_port)
-                self._endpoint_doc = {"pid": pid, "created": created, "port": self._server.server_port, "probe": probe}
+                self._endpoint_doc = {
+                    "pid": pid,
+                    "created": created,
+                    "port": self._server.server_port,
+                    "probe": probe,
+                    "standalone": bool(standalone),
+                }
                 try:
                     write_json(self._endpoint_path, self._endpoint_doc)
                 except OSError:
@@ -185,13 +200,13 @@ class LocalPicker:
 
     @classmethod
     def attach_or_create(cls, page: Path | None, actions: dict,
-                         port: int | None = None) -> tuple["_ReusedPicker | LocalPicker", bool]:
+                         port: int | None = None, *, standalone: bool = False) -> tuple["_ReusedPicker | LocalPicker", bool]:
         """固定端口接入：绑定成功返回 (LocalPicker, False)；端口被占且其上是健康
         面板返回 (_ReusedPicker, True)；否则抛 RuntimeError（MCP 层如实上报，
         不静默崩）。"""
         resolved = panel_port(port)
         try:
-            return cls(page, actions, resolved), False
+            return cls(page, actions, resolved, standalone=standalone), False
         except OSError as exc:
             url = panel_url(resolved)
             if _panel_healthy(resolved):
@@ -214,3 +229,64 @@ class LocalPicker:
                 recorded = None
             if recorded == self._endpoint_doc:
                 self._endpoint_path.unlink(missing_ok=True)
+
+
+def _find_app_browser() -> Path | None:
+    if os.name != "nt":
+        return None
+    from .install_paths import saved_paths
+    from . import setup_probe
+
+    candidates: list[Path] = []
+    pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+    pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+    for base in (pf86, pf, local_app):
+        if str(base):
+            candidates.append(base / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+    for base in (pf, pf86, local_app):
+        if str(base):
+            candidates.append(base / "Google" / "Chrome" / "Application" / "chrome.exe")
+    info = setup_probe.BROWSER_EXE.inspect(saved_paths())
+    if info.get("verified") and info.get("value"):
+        candidates.append(Path(info["value"]))
+    for exe in candidates:
+        if exe.is_file():
+            return exe
+    return None
+
+
+def open_panel_app(url: str) -> dict:
+    """Open the panel as a frameless desktop App window (Edge/Chrome --app), falling back to default browser."""
+    if os.name == "nt":
+        exe = _find_app_browser()
+        if exe is not None:
+            profile_dir = data_dir() / "panel-app-profile"
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                str(exe),
+                f"--app={url}",
+                f"--user-data-dir={profile_dir}",
+                "--window-size=1180,780",
+                "--no-first-run",
+            ]
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=flags,
+                )
+                return {"opened": True, "mode": "app", "browser": exe.name}
+            except OSError:
+                pass
+        try:
+            os.startfile(url)
+            return {"opened": True, "mode": "browser"}
+        except OSError as exc:
+            return {"opened": False, "mode": "browser", "openError": str(exc)}
+    opened = bool(webbrowser.open(url))
+    return {"opened": opened, "mode": "browser"}

@@ -92,6 +92,7 @@ def repick_slot(
     pinned_backend: str | None = None,
     pinned_account: str | None = None,
     preferred_account: tuple[str, str] | None = None,
+    model_override: str | None = None,
     poll: AdmissionPoll | None = None,
     prepared_backends: set[str] | None = None,
 ) -> dict:
@@ -103,6 +104,7 @@ def repick_slot(
         pinned_backend=pinned_backend,
         pinned_account=pinned_account,
         preferred_account=preferred_account,
+        model_override=model_override,
         poll=poll,
         prepared_backends=prepared_backends,
         capture_fn=capture_admission,
@@ -160,9 +162,9 @@ def snapshot() -> dict:
 
 
 def admit_in_transaction(conn, admission: AdmissionSnapshot, run_id: str, *,
-                         pinned_backend=None, pinned_account=None) -> dict:
+                         pinned_backend=None, pinned_account=None, model_override=None) -> dict:
     return _qs.admit_in_transaction(
         conn, admission, run_id,
-        pinned_backend=pinned_backend, pinned_account=pinned_account,
+        pinned_backend=pinned_backend, pinned_account=pinned_account, model_override=model_override,
         now=time.time(), get_backends=_cli_backends,
     )

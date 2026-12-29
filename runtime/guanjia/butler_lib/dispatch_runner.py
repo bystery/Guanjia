@@ -377,14 +377,19 @@ def _dispatch_once(
             )
             resolved_model = executor_policy.canonical_model(policy, resolved_model)
             preferences = executor_policy.model_options(policy, resolved_model)
-            effort = options.get("effort") if options.get("nativeSessionId") else None
-            if effort is None:
-                effort = ("product_default" if options.get("nativeSessionId")
-                          else preferences.get("effort") or legacy_effort)
+            explicit_effort = options.get("effort")
+            effort = explicit_effort if explicit_effort is not None else (
+                "product_default" if options.get("nativeSessionId")
+                else preferences.get("effort") or legacy_effort
+            )
             context = options.get("contextWindow")
             if context is None:
                 context = preferences.get("contextWindow")
-            policy_error = executor_policy.denies(policy, resolved_model)
+            policy_error = (
+                ("E_EXECUTOR_DISABLED" if policy.get("enabled") is False else None)
+                if options.get("explicitModel") is True and options.get("model") is not None
+                else executor_policy.denies(policy, resolved_model)
+            )
         if not policy_error and effort not in (None, "product_default", *adapter.managed_efforts):
             policy_error = "E_EFFORT_UNSUPPORTED"
         if not policy_error and context is not None and (
@@ -562,12 +567,17 @@ class _OrderRunner:
         rejected = self.exhausted_models.setdefault((self.backend, account), set())
         inherited = (self.order.get("model")
                      if self.order.get("managedSession") and self.order.get("nativeSessionId") else None)
-        policy = None if inherited else executor_policy.read(self.backend)
-        models = ([inherited] if inherited else
-                  catalog.dispatch_models(self.backend, policy, account=account, cache_only=True))
+        explicit_model = (self.order.get("model")
+                          if not inherited and self.order.get("explicitModel") is True else None)
+        policy = None if (inherited or explicit_model) else executor_policy.read(self.backend)
+        models = (
+            [inherited] if inherited else
+            [explicit_model] if explicit_model else
+            catalog.dispatch_models(self.backend, policy, account=account, cache_only=True)
+        )
         if not models:
             self.missing_models.add(self.backend)
-            if not inherited and not catalog.dispatch_models(self.backend, policy, cache_only=True):
+            if not inherited and not explicit_model and not catalog.dispatch_models(self.backend, policy, cache_only=True):
                 return ("transfer", CATEGORY_EXECUTOR_UNAVAILABLE)
         non_hard = [model for model in models
                     if not _model_skipped(hard_skipped, model)
@@ -684,10 +694,11 @@ class _OrderRunner:
         try:
             while not runs_store.cancel_requested(run_id):
                 run_control.check()
+                override_model = self.order.get("model") if self.order.get("explicitModel") is True else None
                 decision = dispatch_queue.repick_slot(
                     run_id, excluded_accounts=excluded, excluded_backends=excluded_backends, acquire_if_absent=True,
                     pinned_backend=pinned_backend, pinned_account=bound, preferred_account=next_model_account,
-                    poll=poll, prepared_backends=prepared_backends,
+                    poll=poll, prepared_backends=prepared_backends, model_override=override_model,
                 )
                 state = decision["state"]
                 if state == "prepare":

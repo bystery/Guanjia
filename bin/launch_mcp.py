@@ -36,9 +36,9 @@ def main(argv: list[str] | None = None) -> int:
     is_autostart = argv == ["--autostart"] or (
         len(argv) == 2 and argv[0] == "--autostart" and argv[1] in ("on", "off", "status")
     )
-    if not is_autostart and argv not in ([], ["--probe"], ["--first-run"], ["--panel"], ["--panel-daemon"], ["--panel-start"], ["--panel-stop"], ["--no-panel"]):
+    if not is_autostart and argv not in ([], ["--probe"], ["--first-run"], ["--panel"], ["--panel-daemon"], ["--panel-start"], ["--panel-stop"], ["--create-shortcut"], ["--no-panel"]):
         print(
-            "usage: python launch_mcp.py [--probe | --first-run | --panel | --panel-daemon | --panel-start | --panel-stop | --autostart {on,off,status} | --no-panel]",
+            "usage: python launch_mcp.py [--probe | --first-run | --panel | --panel-daemon | --panel-start | --panel-stop | --create-shortcut | --autostart {on,off,status} | --no-panel]",
             file=sys.stderr,
         )
         return 2
@@ -53,6 +53,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if argv == ["--first-run"]:
         return mcp_server.first_run_main()
+
+    if argv == ["--create-shortcut"]:
+        res = mcp_server.create_desktop_shortcut(Path(__file__).resolve())
+        print(json.dumps(res, ensure_ascii=False), flush=True)
+        return 0
 
     if is_autostart:
         action = argv[1] if len(argv) == 2 else "status"

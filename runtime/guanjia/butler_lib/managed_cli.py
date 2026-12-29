@@ -112,11 +112,14 @@ def reserve(conn, root: Path, order: dict, previous: dict | None = None) -> None
                  managedAccount=account, pinnedAccount=account, round=current["round"] + 1)
     model = (receipt.get("requestedModel") or receipt.get("effectiveModel")
              or (receipt.get("effectiveConfig") or {}).get("modelId") or previous.get("model"))
-    if model:
+    if order.get("explicitModel") and order.get("model"):
+        if model and dispatch_contract.normalize_model_id(order["model"]) != dispatch_contract.normalize_model_id(model):
+            raise ValueError("E_MANAGED_MODEL_CHANGE_REQUIRES_HANDOFF")
+    elif model:
         order["model"] = model
     _, native_effort = dispatch_contract.effective_model_and_effort(receipt)
     effort = receipt.get("requestedEffort") or previous.get("effort") or native_effort
-    if effort:
+    if not order.get("explicitEffort") and effort:
         order["effort"] = effort
     if receipt.get("managedCredentialFingerprint"):
         order["managedCredentialFingerprint"] = receipt["managedCredentialFingerprint"]

@@ -35,6 +35,7 @@ _SCRIPT_FORMS = (
     "python|python3|py -m <module> [args]（仅限白名单测试/检查模块："
     "pytest/unittest/py_compile/compileall/doctest/mypy/ruff/flake8）；"
     "python|python3|py <.py 脚本> [args]；"
+    "node --test [相对 .js/.mjs/.cjs 脚本...]；"
     "node --check <.js/.mjs/.cjs 脚本>；node <.js/.mjs/.cjs 脚本>"
 )
 
@@ -168,11 +169,13 @@ def build_and_validate_order(fields: dict, cwd: Path, *, backend: str | None,
     if pinned_backend is not None:
         order["pinnedBackend"] = pinned_backend
     for key in ("taskId", "allowedPaths", "attachments", "expectedArtifacts", "expectedReply",
-                "acceptance", "projectContext", "contextWindow", "access", "account", "conversationId",
-                "targetId", "parentRunId", "reportChildren", "managedSession", "sessionScope", "ownerSessionId",
-                "continueFrom", "originalGoal", "sessionHandoff", "managedPreviousRunId"):
+                "acceptance", "projectContext", "model", "effort", "explicitModel", "explicitEffort",
+                "contextWindow", "access", "account", "conversationId", "targetId", "parentRunId",
+                "reportChildren", "managedSession", "sessionScope", "ownerSessionId", "continueFrom",
+                "originalGoal", "sessionHandoff", "managedPreviousRunId"):
         if fields.get(key) is not None:
-            order[key] = fields[key]
+            val = fields[key]
+            order[key] = val.strip() if key in ("model", "effort") and isinstance(val, str) else val
     valid, errors = validate_order_contract(order)
     if not valid:
         first = errors[0]
@@ -281,19 +284,27 @@ def script_argv(cmd, cwd=None, allowed_paths=None) -> tuple[list[str] | None, st
             arg_tokens = tokens[2:]
             argv = [sys.executable, script_tok, *arg_tokens]
     elif head == "node":
-        if len(tokens) >= 2 and tokens[1] == "--check":
-            if len(tokens) != 3:
-                return None, "node --check 须恰好跟一个相对脚本"
-            script_tok = tokens[2]
+        if len(tokens) >= 2 and tokens[1] == "--test":
+            for script_tok in tokens[2:]:
+                if not script_tok.endswith(_NODE_SCRIPT_SUFFIXES):
+                    return None, f"node --test 脚本须为 .js/.mjs/.cjs: {script_tok}"
+                if reason := _script_token_error(script_tok, cwd, allowed_paths):
+                    return None, reason
+            argv = [_node_exe(), *tokens[1:]]
         else:
-            if len(tokens) != 2:
-                return None, "node 仅支持 --check <脚本> 或 <脚本>（不接受额外参数）"
-            script_tok = tokens[1]
-        if not script_tok.endswith(_NODE_SCRIPT_SUFFIXES):
-            return None, f"node 脚本须为 .js/.mjs/.cjs: {script_tok}"
-        if reason := _script_token_error(script_tok, cwd, allowed_paths):
-            return None, reason
-        argv = [_node_exe(), *tokens[1:]]
+            if len(tokens) >= 2 and tokens[1] == "--check":
+                if len(tokens) != 3:
+                    return None, "node --check 须恰好跟一个相对脚本"
+                script_tok = tokens[2]
+            else:
+                if len(tokens) != 2:
+                    return None, "node 仅支持 --test [脚本...]、--check <脚本> 或 <脚本>"
+                script_tok = tokens[1]
+            if not script_tok.endswith(_NODE_SCRIPT_SUFFIXES):
+                return None, f"node 脚本须为 .js/.mjs/.cjs: {script_tok}"
+            if reason := _script_token_error(script_tok, cwd, allowed_paths):
+                return None, reason
+            argv = [_node_exe(), *tokens[1:]]
     else:
         if not tokens[0].endswith(".py"):
             return None, "首位须为 python/python3/py、node 或 cwd 内 .py 脚本"
@@ -389,12 +400,38 @@ def validate_order_contract(order: dict) -> tuple[bool, list[dict]]:
     return (not errors), errors
 
 
+MODEL_OVERRIDE_REQUIRES_BACKEND_CODE = "E_MODEL_OVERRIDE_REQUIRES_BACKEND"
+MODEL_OVERRIDE_REQUIRES_BACKEND_DETAIL = (
+    "显式指定 model 或 effort 时必须同时指定 backend；平时请省略以由管家面板统一管理。"
+)
 PANEL_MODEL_SETTINGS_CODE = "E_QUEUE_MODEL_EFFORT_FORBIDDEN"
 PANEL_MODEL_SETTINGS_DETAIL = "模型与思考档由管家面板统一配置，派工入口禁止指定 model 或 effort。"
 
 
 def has_model_settings(options: dict) -> bool:
     return any(options.get(key) is not None for key in ("model", "effort"))
+
+
+def validate_model_override(fields: dict, backend: str | None) -> tuple[str, str] | None:
+    """Validate rare explicit model/effort overrides; requires an explicit CLI backend."""
+    if not has_model_settings(fields):
+        return None
+    for key in ("model", "effort"):
+        if key in fields and fields[key] is not None:
+            if not isinstance(fields[key], str) or not fields[key].strip():
+                return f"E_BAD_{key.upper()}", f"{key} 必须为非空字符串"
+    if backend is None:
+        return MODEL_OVERRIDE_REQUIRES_BACKEND_CODE, MODEL_OVERRIDE_REQUIRES_BACKEND_DETAIL
+    adapter = REGISTRY[backend]
+    if adapter.reply_only:
+        return "E_WEB_DEFAULT_ONLY", "网页执行者不支持自定义 model 或 effort"
+    effort = fields.get("effort")
+    if effort is not None:
+        cleaned = effort.strip()
+        if cleaned not in ("product_default", *adapter.managed_efforts):
+            supported = ", ".join(adapter.managed_efforts) or "product_default"
+            return "E_EFFORT_UNSUPPORTED", f"{backend} 不支持思考档 {cleaned!r}（支持：{supported}）"
+    return None
 
 
 def validate_options(options: dict, backend: str) -> str | None:
@@ -417,7 +454,11 @@ def validate_options(options: dict, backend: str) -> str | None:
             if options.get("model") not in (None, adapter.default_model) or options.get("effort") not in (None, "product_default"):
                 return "E_WEB_DEFAULT_ONLY"
             return "E_EXECUTOR_DISABLED" if policy.get("enabled") is False else None
-        requested = options.get("model") or policy.get("defaultModel")
+        if (effort := options.get("effort")) is not None and effort.strip() not in ("product_default", *adapter.managed_efforts):
+            return "E_EFFORT_UNSUPPORTED"
+        if options.get("explicitModel") is True and options.get("model") is not None:
+            return "E_EXECUTOR_DISABLED" if policy.get("enabled") is False else None
+        requested = (options.get("model") if options.get("nativeSessionId") else None) or policy.get("defaultModel")
         return executor_policy.denies(policy, adapter.parse_model(requested)[0] if requested else None)
     except (OSError, ValueError):
         return "E_EXECUTOR_POLICY_INVALID"

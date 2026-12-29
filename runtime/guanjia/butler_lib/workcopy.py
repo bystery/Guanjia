@@ -247,7 +247,17 @@ def _release(directory: Path, run_id: str, repository: Path | None = None, *, co
     return None
 
 
-_GIT_PATHS = (".", ":(exclude,glob)**/.butler-workflow*", ":(exclude,glob)**/.butler-workflow*/**")
+_GIT_PATHS = (
+    ".",
+    ":(exclude,glob)**/.butler-workflow*",
+    ":(exclude,glob)**/.butler-workflow*/**",
+    ":(exclude,glob)**/__pycache__",
+    ":(exclude,glob)**/__pycache__/**",
+    ":(exclude,glob)**/*.pyc",
+    ":(exclude,glob)**/*.pyo",
+    ":(exclude,glob)**/.pytest_cache",
+    ":(exclude,glob)**/.pytest_cache/**",
+)
 
 
 class Workspace:
@@ -280,7 +290,7 @@ class Workspace:
         options = self._options(cwd)
         _git(cwd, *options, "read-tree", "--empty", index=index)
         if self.git_root is not None:
-            entries = _git(cwd, "ls-files", "--stage", "-z").stdout
+            entries = _git(cwd, "ls-files", "--stage", "-z", "--", *_GIT_PATHS).stdout
             if entries:
                 _git(cwd, "update-index", "-z", "--index-info", input=entries, index=index)
             _git(cwd, "add", "-A", "--", *_GIT_PATHS, index=index)
@@ -343,16 +353,17 @@ class Workspace:
         self._create_directory()
         try:
             if self.git_root is not None:
-                head = _git(self.git_root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
-                if head.returncode not in (0, 1):
-                    raise RuntimeError(f"E_WORKCOPY_GIT_HEAD: {head.stderr!r}")
-                parent = head.stdout.decode("ascii").strip() or None
-                base = self._tree(self.git_root, self.directory / "base.index")
-                parents = ("-p", parent) if parent else ()
-                commit = _git_text(self.git_root, "commit-tree", base, *parents,
-                                   "-m", f"Guanjia baseline {self.order['runId']}")
-                _git(self.git_root, "-c", "core.sparseCheckout=false",
-                     "worktree", "add", "--detach", self.task, commit)
+                with _project_write_lock(self.project_root):
+                    head = _git(self.git_root, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+                    if head.returncode not in (0, 1):
+                        raise RuntimeError(f"E_WORKCOPY_GIT_HEAD: {head.stderr!r}")
+                    parent = head.stdout.decode("ascii").strip() or None
+                    base = self._tree(self.git_root, self.directory / "base.index")
+                    parents = ("-p", parent) if parent else ()
+                    commit = _git_text(self.git_root, "commit-tree", base, *parents,
+                                       "-m", f"Guanjia baseline {self.order['runId']}")
+                    _git(self.git_root, "-c", "core.sparseCheckout=false",
+                         "worktree", "add", "--detach", self.task, commit)
             else:
                 _git(self.directory, "init", "--quiet", "--bare", self.directory / "objects.git")
                 _copytree(self.source, self.task)
@@ -404,8 +415,11 @@ class Workspace:
         return _decode_paths(self._diff(before, after, "--name-only", "-z").stdout)
 
     def settle(self, base: str, run_dir: Path, *, accepted: bool) -> dict:
-        task = self._tree(self.task, self.directory / "task.index",
-                          include_output_dirs=(self.git_root is None))
+        if self.git_root is not None:
+            with _project_write_lock(self.project_root):
+                task = self._tree(self.task, self.directory / "task.index")
+        else:
+            task = self._tree(self.task, self.directory / "task.index", include_output_dirs=True)
         patch = run_dir / "task.diff"
         patch.write_bytes(self._diff(base, task, "--binary", "--full-index").stdout)
         changed_files = self._changed_files(base, task)

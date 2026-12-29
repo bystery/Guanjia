@@ -76,6 +76,165 @@ class ResultAndPanelContractTests(unittest.TestCase):
         self.assertEqual(out["panelUrl"], "http://127.0.0.1:18765/")
         self.assertFalse(out["opened"])
 
+    def test_workcopy_git_excludes_pycache_and_serializes_concurrent_prepare(self):
+        import concurrent.futures
+        import subprocess
+        import tempfile
+        from butler_lib import workcopy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            repo = Path(tmp) / "repo"
+            runs = Path(tmp) / "runs"
+            data.mkdir()
+            repo.mkdir()
+            runs.mkdir()
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+            # Create untracked __pycache__/*.pyc on both sides (no .gitignore in repo).
+            (repo / "__pycache__").mkdir()
+            (repo / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"old-pyc")
+
+            def prepare_one(idx: int):
+                order = {"runId": f"w-butler-{idx:032x}", "cwd": str(repo), "goal": "g"}
+                ws = workcopy.Workspace(order)
+                local, base = ws.prepare()
+                return ws, local, base
+
+            with mock.patch.dict(os.environ, {"GUANJIA_DATA_DIR": str(data), "GUANJIA_RUNS_ROOT": str(runs)}):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                    prepared = list(pool.map(prepare_one, [1, 2, 3]))
+                ws0, local0, base0 = prepared[0]
+                try:
+                    task_dir = Path(local0["cwd"])
+                    (task_dir / "app.py").write_text("x = 2\n", encoding="utf-8")
+                    (task_dir / "__pycache__").mkdir(exist_ok=True)
+                    (task_dir / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"worker-pyc")
+                    (repo / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"main-pyc")
+                    rdir = runs / f"w-butler-{1:032x}"
+                    rdir.mkdir()
+                    delivery = ws0.settle(base0, rdir, accepted=True)
+                    self.assertEqual(delivery["state"], "merged", delivery)
+                    self.assertEqual(delivery["changedFiles"], ["app.py"])
+                finally:
+                    for ws, _, _ in prepared:
+                        ws.release()
+
+    def test_dispatch_once_applies_explicit_model_and_effort(self):
+        import tempfile
+        from butler_lib import accounts, catalog, dispatch_runner, executor_policy, runs_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            runs = Path(tmp) / "runs"
+            data.mkdir()
+            runs.mkdir()
+            with mock.patch.dict(os.environ, {"GUANJIA_DATA_DIR": str(data), "GUANJIA_RUNS_ROOT": str(runs)}):
+                executor_policy.update("codex", {"allowedModels": ["panel-default"]})
+                (data / "native-accounts" / "codex" / "acc1").mkdir(parents=True)
+                accounts.save_account("codex", [], "acc1", {"enabled": True, "nativeProfile": "acc1"}, add=True)
+                rid = "w-butler-" + "b" * 32
+                order = {
+                    "runId": rid, "requestId": "req-exp-1", "cwd": tmp,
+                    "backend": "codex", "account": "acc1",
+                    "model": "explicit-codex-model", "effort": "high",
+                    "explicitModel": True, "explicitEffort": True, "goal": "test",
+                }
+                from butler_lib import db
+                with db.transaction() as conn:
+                    runs_store.insert_run(conn, runs, order)
+                rdir = runs / rid
+                rdir.mkdir()
+                captured = {}
+
+                def fake_run_order(backend, prompt, cwd, run_dir, profile, timeout_s):
+                    captured.update(profile)
+                    return {"accepted": True, "dispatchState": "completed", "reply": "ok"}
+
+                from butler_lib import backend_core
+                with mock.patch.object(dispatch_runner, "run_order", side_effect=fake_run_order), \
+                        mock.patch.object(backend_core.Backend, "availability", return_value={"available": True}), \
+                        mock.patch.object(accounts, "native_pool_gate", return_value=False), \
+                        mock.patch.object(catalog, "account_model_offers", return_value={}):
+                    receipt = dispatch_runner._dispatch_once(
+                        "codex", "hello", Path(tmp), rdir, order, {"account": "acc1"}, "explicit-codex-model", 30
+                    )
+                self.assertTrue(receipt["accepted"], receipt)
+                self.assertEqual(captured.get("model"), "explicit-codex-model")
+                self.assertEqual(captured.get("effort"), "high")
+                self.assertEqual(receipt.get("requestedEffort"), "high")
+
+    def test_queue_admission_uses_explicit_model_override_cooldown(self):
+        import tempfile
+        import time
+        from butler_lib import db, queue_admission, queue_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            with mock.patch.dict(os.environ, {"GUANJIA_DATA_DIR": str(data)}):
+                now = time.time()
+                admission = queue_admission.AdmissionSnapshot(
+                    accounts={"codex": {"acc1": (True, None)}},
+                    models={"codex": ("model-a",)},
+                    disabled_backends=frozenset(),
+                    stale_waiters=(),
+                )
+                with db.transaction() as conn:
+                    queue_store.save_account_state(conn, "codex", "acc1", {
+                        **queue_store.fresh_account_row(),
+                        "modelSkippedUntil": {"model-a": now + 3600},
+                    })
+                    blocked = queue_admission.pool_availability(conn, admission, now=now, backend_filter="codex")
+                    allowed = queue_admission.pool_availability(
+                        conn, admission, now=now, backend_filter="codex", model_override="model-b"
+                    )
+                self.assertEqual(blocked["serviceable"], 0)
+                self.assertEqual(allowed["serviceable"], 1)
+
+    def test_workcopy_git_excludes_staged_pyc(self):
+        import subprocess
+        import tempfile
+        from butler_lib import workcopy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            repo = Path(tmp) / "repo"
+            runs = Path(tmp) / "runs"
+            data.mkdir()
+            repo.mkdir()
+            runs.mkdir()
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "__pycache__").mkdir()
+            (repo / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"v1")
+            subprocess.run(["git", "-C", str(repo), "add", "app.py", "__pycache__/app.cpython-312.pyc"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            with mock.patch.dict(os.environ, {"GUANJIA_DATA_DIR": str(data), "GUANJIA_RUNS_ROOT": str(runs)}):
+                ws = workcopy.Workspace({"runId": f"w-butler-{9:032x}", "cwd": str(repo), "goal": "g"})
+                local, base = ws.prepare()
+                try:
+                    task_dir = Path(local["cwd"])
+                    (task_dir / "app.py").write_text("x = 2\n", encoding="utf-8")
+                    (task_dir / "__pycache__").mkdir(exist_ok=True)
+                    (task_dir / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"worker-v2")
+                    subprocess.run(["git", "-C", str(task_dir), "add", "-f", "__pycache__/app.cpython-312.pyc"], check=True)
+                    (repo / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"main-v2")
+                    rdir = runs / f"w-butler-{9:032x}"
+                    rdir.mkdir()
+                    delivery = ws.settle(base, rdir, accepted=True)
+                    self.assertEqual(delivery["state"], "merged", delivery)
+                    self.assertEqual(delivery["changedFiles"], ["app.py"])
+                finally:
+                    ws.release()
+
 
 if __name__ == "__main__":
     unittest.main()

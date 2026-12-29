@@ -123,8 +123,8 @@ def build_task_order(
     pinned_backend = backend_name(task.get("pinnedBackend"))
     if pinned_backend is None and task.get("pinnedBackend"):
         raise ValueError(f"E_UNKNOWN_BACKEND: {task['pinnedBackend']}")
-    if orders.has_model_settings(task):
-        raise ValueError(f"{orders.PANEL_MODEL_SETTINGS_CODE}: task[{task.get('id')}] {orders.PANEL_MODEL_SETTINGS_DETAIL}")
+    if override_err := orders.validate_model_override(task, backend or pinned_backend):
+        raise ValueError(f"{override_err[0]}: task[{task.get('id')}] {override_err[1]}")
     if backend is None and task.get("account") is not None:
         raise ValueError(f"E_QUEUE_ACCOUNT_FORBIDDEN: task[{task.get('id')}] 队列任务不支持指定 account")
     goal = task.get("goal")
@@ -136,9 +136,13 @@ def build_task_order(
         goal = f"{goal}\n\n{extra_context}"
 
     input_fields = ("readOnly", "allowedPaths", "acceptance", "expectedReply", "projectContext",
-                    "contextWindow", "access", "account", "attachments", "reportChildren", "managedSession",
-                    "expectedArtifacts")
+                    "model", "effort", "contextWindow", "access", "account", "attachments", "reportChildren",
+                    "managedSession", "expectedArtifacts")
     raw = {key: task[key] for key in input_fields if key in task}
+    if raw.get("model") is not None:
+        raw["explicitModel"] = True
+    if raw.get("effort") is not None:
+        raw["explicitEffort"] = True
     raw.update(goal=goal, taskId=task.get("id"), sessionScope=plan.get("sessionScope"),
                ownerSessionId=plan.get("ownerSessionId"))
     for key in ("attachments", "projectContext"):
@@ -197,9 +201,11 @@ def _prepare_task(task: dict, ctx: dict, plan: dict, ledger: dict) -> None:
             managed_cli.reserve(conn, root, order)
         runs_store.insert_run(conn, root, order)
         if admission is not None:
+            override_model = order.get("model") if order.get("explicitModel") else None
             verdict = dispatch_queue.admit_in_transaction(
                 conn, admission, run_id, pinned_backend=order.get("pinnedBackend"),
                 pinned_account=order.get("pinnedAccount"),
+                model_override=override_model,
             )
             if not verdict["accepted"]:
                 runs_store.finish(conn, run_id, refused_chain(order, verdict["error_code"], verdict["error"]))

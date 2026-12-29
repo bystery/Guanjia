@@ -107,24 +107,88 @@ class McpAndWorkflowTests(unittest.TestCase):
             if run_id:
                 dispatch_queue.cancel(run_id)
 
-    def test_dispatch_and_workflow_reject_model_settings_before_launch(self):
+    def test_dispatch_and_workflow_model_override_contract(self):
         from runtime.mcp import mcp_tools_workflow
 
         for field in ("model", "effort"):
-            for selection in ({}, {"backend": "codex"}, {"backend": "deepseek_web"},
-                              {"continueFrom": "missing-run"}):
+            # Omitting backend must reject model/effort overrides.
+            result = mcp_tools_dispatch._tool_dispatch(
+                mcp_server._context, {"goal": "x", "cwd": str(self._base), field: "high"})
+            self.assertEqual(result["error"], "E_MODEL_OVERRIDE_REQUIRES_BACKEND")
+            self.assertNotIn("runId", result)
+
+            # Empty value must reject cleanly.
+            for selection in ({}, {"backend": "codex"}, {"backend": "deepseek_web"}):
                 result = mcp_tools_dispatch._tool_dispatch(
                     mcp_server._context, {"goal": "x", "cwd": str(self._base), field: "", **selection})
-                self.assertEqual(result["error"], "E_QUEUE_MODEL_EFFORT_FORBIDDEN")
+                self.assertEqual(result["error"], f"E_BAD_{field.upper()}")
                 self.assertNotIn("runId", result)
-            for selection in ({}, {"backend": "codex"}, {"backend": "deepseek_web"},
-                              {"pinnedBackend": "codex"}):
-                task = {"id": "test", "goal": "x", field: "product_default", **selection}
-                result = mcp_tools_workflow._prepare_workflow_plan(
-                    {"tasks": [task]}, str(self._base), [self._base])
-                self.assertEqual(result["error"], "E_QUEUE_MODEL_EFFORT_FORBIDDEN")
-                with self.assertRaisesRegex(ValueError, "E_QUEUE_MODEL_EFFORT_FORBIDDEN"):
-                    workflow_runner.build_task_order(task, {"cwd": str(self._base)})
+
+            # Web executor must reject model/effort overrides.
+            result = mcp_tools_dispatch._tool_dispatch(
+                mcp_server._context, {"goal": "x", "cwd": str(self._base), "backend": "deepseek_web", field: "high"})
+            self.assertEqual(result["error"], "E_WEB_DEFAULT_ONLY")
+
+            # Workflow without backend must reject.
+            task = {"id": "test", "goal": "x", field: "high"}
+            prep = mcp_tools_workflow._prepare_workflow_plan(
+                {"tasks": [task]}, str(self._base), [self._base])
+            self.assertEqual(prep["error"], "E_MODEL_OVERRIDE_REQUIRES_BACKEND")
+            with self.assertRaisesRegex(ValueError, "E_MODEL_OVERRIDE_REQUIRES_BACKEND"):
+                workflow_runner.build_task_order(task, {"cwd": str(self._base)})
+
+        # Explicit CLI backend + valid model/effort is allowed in dispatch and workflow.
+        bad_effort = mcp_tools_dispatch._tool_dispatch(
+            mcp_server._context,
+            {"goal": "x", "cwd": str(self._base), "backend": "codex", "effort": "bogus-level"},
+        )
+        self.assertEqual(bad_effort["error"], "E_EFFORT_UNSUPPORTED")
+
+        from butler_lib import accounts, backend_core
+        acc_dir = Path(os.environ["GUANJIA_DATA_DIR"]) / "native-accounts" / "codex" / "c1"
+        acc_dir.mkdir(parents=True, exist_ok=True)
+        (acc_dir / "auth.json").write_text('{"tokens":{"access_token":"t"}}', encoding="utf-8")
+        accounts.save_account("codex", [], "c1", {"enabled": True, "nativeProfile": "c1"}, add=True)
+        with patch.object(backend_core.Backend, "availability", return_value={"available": True, "reason": "test"}), \
+                patch.object(mcp_server._context, "spawn_runner_detached", return_value=(None, True)):
+            good = mcp_tools_dispatch._tool_dispatch(
+                mcp_server._context,
+                {"goal": "x", "cwd": str(self._base), "backend": "codex", "model": "gpt-6-test", "effort": "high"},
+            )
+        self.assertEqual(good.get("status"), "submitted", good)
+        run_id = good["runId"]
+        try:
+            from butler_lib import runs_store
+            order = runs_store.order_of(runs_store.get(run_id))
+            self.assertEqual(order.get("pinnedBackend"), "codex")
+            self.assertEqual(order.get("model"), "gpt-6-test")
+            self.assertEqual(order.get("effort"), "high")
+        finally:
+            dispatch_queue.cancel(run_id)
+
+        wf_task = {"id": "t1", "goal": "x", "backend": "codex", "model": "gpt-6-test", "effort": "high"}
+        wf_prep = mcp_tools_workflow._prepare_workflow_plan(
+            {"tasks": [wf_task]}, str(self._base), [self._base])
+        self.assertTrue(wf_prep["ok"], wf_prep)
+        wf_order = workflow_runner.build_task_order(wf_prep["plan"]["tasks"][0], {"cwd": str(self._base)})
+        self.assertEqual(wf_order.get("model"), "gpt-6-test")
+        self.assertEqual(wf_order.get("effort"), "high")
+
+    def test_node_test_script_argv_allowed_and_escaped_rejected(self):
+        from butler_lib import orders
+
+        argv, err = orders.script_argv(["node", "--test"], cwd=self._base)
+        self.assertEqual(err, "")
+        self.assertEqual(argv[1:], ["--test"])
+        argv, err = orders.script_argv(["node", "--test", "tests/sample.test.mjs"], cwd=self._base)
+        self.assertEqual(err, "")
+        self.assertEqual(argv[1:], ["--test", "tests/sample.test.mjs"])
+        argv, err = orders.script_argv(["node", "--test", "../escape.mjs"], cwd=self._base)
+        self.assertIsNone(argv)
+        self.assertTrue(err)
+        argv, err = orders.script_argv(["node", "--test", "--watch"], cwd=self._base)
+        self.assertIsNone(argv)
+        self.assertTrue(err)
 
     def test_workflow_allows_reply_only_cli_task_and_pinned_backend(self):
         from runtime.mcp import mcp_tools_workflow

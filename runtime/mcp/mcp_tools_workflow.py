@@ -56,9 +56,6 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
             orders.validate_input_fields(t)
         except _ToolError as exc:
             return {"ok": False, "error": exc.code, "detail": f"task[{t['id']}] {exc.detail}"}
-        if orders.has_model_settings(t):
-            return {"ok": False, "error": orders.PANEL_MODEL_SETTINGS_CODE,
-                    "detail": f"task[{t['id']}]：{orders.PANEL_MODEL_SETTINGS_DETAIL}"}
         try:
             explicit_b = orders.resolve_requested_backend(
                 t.get("backend"),
@@ -74,6 +71,9 @@ def _prepare_workflow_plan(plan: dict, cwd_raw: str, roots: list) -> dict:
         if explicit_b is not None and pinned_b is not None and explicit_b != pinned_b:
             return {"ok": False, "error": "E_BAD_BACKEND", "detail": t.get("id")}
         backend = explicit_b or pinned_b
+        if override_err := orders.validate_model_override(t, backend):
+            return {"ok": False, "error": override_err[0],
+                    "detail": f"task[{t['id']}]：{override_err[1]}"}
         try:
             managed = orders.managed_session(t, backend)
         except _ToolError as exc:

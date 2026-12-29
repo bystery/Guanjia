@@ -8,7 +8,9 @@
 
 <br/>
 
-### 一句话让便宜模型干粗活，让强模型做验收。
+### 对话只管说目标，选模型、调思考档与看进度彻底解耦到独立面板。
+
+<sub>全封装一句话派工 · 桌面面板随时自由挑选模型与思考强度、实时围观输出与 Diff、一键开关各 AI 宿主，不污染对话、不搞黑盒。</sub>
 
 <p>
   <a href="#install">一句话配置</a> &nbsp;·&nbsp;
@@ -50,29 +52,46 @@ cd guanjia
 python -m pip install .
 ```
 
-### 2. 注册到任意 stdio MCP 宿主
+### 2. 打开独立桌面面板并一键开启宿主（推荐 · 零黑框）
 
-将以下配置加入 **Claude Code / Cursor / Codex / Antigravity / Qoder / WorkBuddy / ZCode** 等客户端：
+控制台已随项目打包并监听 **`http://127.0.0.1:18765/`**，优先以 Windows 自带 Edge / Chrome 独立无框窗口（`--app=`）打开：
 
-```json
-{
-  "mcpServers": {
-    "guanjia": {
-      "command": "guanjia-mcp"
+```bash
+# 生成桌面零黑框快捷方式「管家面板.lnk」（以后双击桌面图标即可打开）
+guanjia-mcp --create-shortcut
+
+# 后台常驻并立即弹出独立面板窗口
+guanjia-mcp --panel-start
+```
+
+打开面板后切到 **「宿主」**，直接拨动本机 AI 客户端（Qoder / Codex / Antigravity / Claude Code / Cursor / ZCode / WorkBuddy / Trae / VS Code 等）对应开关即可自动写入正确格式的配置（写前自动备份），**重载对应宿主后即可开始派工**。
+
+- 源码直启未安装到 `PATH` 时，将上述 `guanjia-mcp` 替换为 `python -X utf8 bin/launch_mcp.py` 即可；
+- 也可在主对话中让 AI 调用 **`guanjia_panel`**，或点面板右上角桌面图标补建快捷方式。
+
+### 3. 手动写入宿主配置（可选）
+
+仅在不通过面板开关接入时需要手动编辑：
+
+- **Claude Code / Cursor / Qoder / Antigravity / WorkBuddy / Trae**（JSON `mcpServers`）：
+  ```json
+  {
+    "mcpServers": {
+      "guanjia": {
+        "command": "guanjia-mcp"
+      }
     }
   }
-}
-```
+  ```
+- **Codex**（`~/.codex/config.toml`）：
+  ```toml
+  [mcp_servers.guanjia]
+  command = "guanjia-mcp"
+  ```
+- **VS Code** 使用 `"servers"` 键、**ZCode** 使用 `"mcp": { "servers": { ... } }` 嵌套结构。
 
 > [!TIP]
 > 若找不到 `guanjia-mcp`（通常因 Python `Scripts` 目录未加入 `PATH` 或使用了虚拟环境），可填写 `guanjia-mcp.exe` 的完整路径，或使用 [进阶配置、运维与排查](docs/configuration.md) 中的「源码直启」配置。
-
-### 3. 打开控制面板
-
-宿主连上 `guanjia-mcp` 后，控制面板监听 **`http://127.0.0.1:18765/`**：
-
-- 在主对话中让 AI 调用 **`guanjia_panel`**（自动用默认浏览器打开）；
-- 或在终端独立运行 `guanjia-panel`（后台常驻与开机自启见 [进阶配置、运维与排查](docs/configuration.md)）。
 
 </details>
 
@@ -139,10 +158,13 @@ python -m pip install .
 
 ## 核心特性与文档
 
-- **一句话自动配置**：复制一句话发给主力 AI 自动装好并接入，省去手写配置。
-- **自动开工作树，全自动省心**：改代码全程在独立工作树里完成并自动跑测，通过且无冲突才合回；有冲突只留 diff，不覆盖你的本地文件，不用自己盯着看。
+- **全封装、一句话派工**：按上方一句话自动部署后，桌面即生成零黑框快捷方式 **`管家面板.lnk`**。日常只需用自然语言提目标，模型优先级、思考强度与账号池完全解耦到面板，随时点一下即可切换。
+- **可视化围观，告别黑盒**：打开独立面板即可实时看到连接状态，切到 **「任务」** 即可围观在飞任务的输出流、耗时心跳与工作副本文件改动 / Diff，验收与冲突一目了然。
+- **宿主连接一键开关**：切到 **「宿主」** 自动扫描本机 AI 客户端（Qoder CN / 国际版 / QoderWork CN / Codex / Antigravity / Claude Code / Cursor / ZCode / WorkBuddy / Trae CN / VS Code），一键开启接入或立即断开（软切断秒级生效 + 自动备份移除配置）。
+- **自动开工作树，全自动省心**：改代码全程在独立工作树里完成并自动跑测（支持 `node --test` 与 `pytest/unittest`），并发建基线加锁且自动排除 Python 缓存；通过且无冲突才合回，有冲突只留 diff，绝不覆盖本地文件。
 - **多账号池自动选号**：把多个账号放进池子，按并发与剩余额度自动分配，限流自动切下一个号顶上。
 - **复杂任务自动编排 DAG**：多步骤依赖任务自动拆解并行执行，支持断点续跑与随时取消。
+- **按需显式指定模型 / 思考档**：极少数场景下若你明确要求“让 Codex 用 high 思考程度”，也支持在派工时显式指定 `backend` + `model` / `effort` 覆盖面板默认。
 
 ### 更多文档
 

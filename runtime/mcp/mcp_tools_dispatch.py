@@ -38,6 +38,8 @@ DISPATCH_INPUT_SCHEMA = {
         "readOnly": {"type": "boolean", "default": False, "description": "只读任务在原 cwd 执行；默认在隔离副本执行后自动合回"},
         "attachments": {"type": "array", "items": {"type": "string"}, "description": "已授权材料绝对路径"},
         "backend": {"type": "string", "description": "指定执行者；留空由队列自动分配"},
+        "model": {"type": "string", "description": "仅当用户明确要求指定模型时传入，须同时指定 backend；平时一律省略由管家面板管理"},
+        "effort": {"type": "string", "description": "仅当用户明确要求指定思考程度时传入，须同时指定 backend；平时一律省略由管家面板管理"},
         "access": {"type": "string", "enum": ["full", "accept-edits"], "description": "执行权限档"},
         "continueFrom": {"type": "string", "description": "续接的上一轮 runId"},
         "sessionHandoff": {"type": "boolean", "default": False, "description": "原会话失效/限流时基于 continueFrom 新开会话接力"},
@@ -96,7 +98,7 @@ DISPATCH_INPUT_SCHEMA = {
                             "cmd": {
                                 "type": "array",
                                 "items": {"type": "string"},
-                                "description": "命令与参数数组（仅允许 python/python3/py、node 或 cwd 内相对 .py 脚本）",
+                                "description": "命令与参数数组（允许 python|python3|py -m <白名单模块> [args]、python <相对 .py>、node --test [相对 .js/.mjs/.cjs...]、node --check <相对脚本>、node <相对脚本>）",
                             },
                             "path": {"type": "string", "description": "可选：限制在允许目录内的相关路径"},
                         },
@@ -152,6 +154,8 @@ def _scope_mismatch_detail(args: dict, previous: dict) -> str:
 def _continue_error(code: str, *, args: dict | None = None, previous: dict | None = None) -> _ToolError:
     if code == "E_MANAGED_SCOPE_MISMATCH" and isinstance(args, dict) and isinstance(previous, dict):
         return _ToolError(code, _scope_mismatch_detail(args, previous))
+    if code == "E_MANAGED_MODEL_CHANGE_REQUIRES_HANDOFF":
+        return _ToolError(code, "原原生会话不支持直接切换模型；请传 sessionHandoff=true 开启新会话接力，或省略 model 沿用原模型。")
     detail = _CONTINUE_UNAVAILABLE_DETAIL if code in _CONTINUE_CODES else _CONTINUE_IDENTITY_DETAIL
     return _ToolError(code, detail)
 
@@ -248,12 +252,6 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
             "detail": f"账号由统一队列自动分配，请在配置面板 {runtime_config.panel_url()} 配置账号。",
         }
 
-    if orders.has_model_settings(args):
-        return {
-            "accepted": False, "error": orders.PANEL_MODEL_SETTINGS_CODE,
-            "detail": orders.PANEL_MODEL_SETTINGS_DETAIL, "isError": True,
-        }
-
     orders.validate_input_fields(args)
     args, previous = _inherit_continue_from(ctx, args)
     scope = ctx.session_scope(args)
@@ -261,6 +259,12 @@ def _tool_dispatch(ctx: McpContext, args: dict) -> dict:
         backend = orders.resolve_requested_backend(args.get("backend"), hint="留空即由统一队列自动分配")
     except _ToolError as exc:
         return {"accepted": False, "error": exc.code, "detail": exc.detail, "isError": True}
+    if override_err := orders.validate_model_override(args, backend):
+        return {"accepted": False, "error": override_err[0], "detail": override_err[1], "isError": True}
+    if args.get("model") is not None:
+        args = {**args, "explicitModel": True}
+    if args.get("effort") is not None:
+        args = {**args, "explicitEffort": True}
     web_direct = backend in _WEB_DIRECT_BACKENDS if backend is not None else False
     pinned_cli_backend = backend if (backend is not None and not web_direct) else None
     goal = require(args, "goal")
@@ -375,9 +379,11 @@ def _record_submission(root: Path, order: dict, previous: dict | None, *, manage
             except ValueError as exc:
                 raise _ToolError(str(exc), "parentRunId 归属校验未通过") from exc
         if admission is not None:
+            override_model = order.get("model") if order.get("explicitModel") else None
             verdict = dispatch_queue.admit_in_transaction(conn, admission, order["runId"],
                                                           pinned_backend=pinned_backend,
-                                                          pinned_account=pinned_account)
+                                                          pinned_account=pinned_account,
+                                                          model_override=override_model)
             if not verdict.get("accepted"):
                 return verdict
         if managed:

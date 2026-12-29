@@ -204,8 +204,10 @@ def format_epoch(moment: float) -> str | None:
 
 
 def pool_availability(conn, admission: AdmissionSnapshot, *, now: float | None = None,
-                      backend_filter: str | None = None) -> dict:
+                      backend_filter: str | None = None,
+                      model_override: str | None = None) -> dict:
     now = time.time() if now is None else now
+    norm_override = contract.normalize_model_id(model_override) if model_override else None
     enabled = serviceable = busy = denied = 0
     refusals = set()
     diagnostics = []
@@ -231,7 +233,7 @@ def pool_availability(conn, admission: AdmissionSnapshot, *, now: float | None =
                 continue
             enabled += 1
             astate = store.normalize_state(store.account_state(conn, backend, account), now)
-            acct_models = models_for_account(admission, backend, account)
+            acct_models = (norm_override,) if norm_override else models_for_account(admission, backend, account)
             if refusal := refusal or cooldown_refusal(astate, acct_models, now):
                 refusals.add(refusal)
                 diagnostics.append({"backend": backend, "account": account, "reason": refusal})

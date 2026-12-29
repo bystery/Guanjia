@@ -1,6 +1,6 @@
 # Guanjia AI 自动部署指引
 
-> 本文件面向代表用户执行部署的本地 AI 代理。请按顺序完整执行，**不要跳过第 4 步，也不要向用户堆砌原始 JSON**。
+> 本文件面向代表用户执行部署的本地 AI 代理。请按顺序完整执行，**不要跳过第 4、5 步，也不要向用户堆砌原始 JSON**。
 
 ## 1. 检查运行环境
 
@@ -24,9 +24,9 @@ python -m pip install .
 
 ## 3. 注册到当前宿主的 stdio MCP 配置
 
-在**你当前所在宿主**的 stdio MCP 配置中新增 `guanjia` 服务：
+按**你当前所在宿主**的实际配置格式新增 `guanjia` 服务（Claude Code / Cursor / Qoder / Antigravity / WorkBuddy / Trae 为 JSON `mcpServers`；VS Code 为 JSON `servers`；ZCode 为 JSON `mcp.servers`；Codex 为 `~/.codex/config.toml` 的 `[mcp_servers.guanjia]` 表）：
 
-- **优先方案（已安装 `guanjia-mcp`）**：定位 `guanjia-mcp.exe` 的绝对路径并写入 `command`：
+- **优先方案（已安装 `guanjia-mcp`）**：定位 `guanjia-mcp.exe` 的绝对路径写入 `command`（以常见 JSON 宿主为例）：
   ```json
   {
     "mcpServers": {
@@ -35,6 +35,11 @@ python -m pip install .
       }
     }
   }
+  ```
+  若当前宿主为 **Codex（TOML）**：
+  ```toml
+  [mcp_servers.guanjia]
+  command = 'C:\path\to\Scripts\guanjia-mcp.exe'
   ```
 - **备选方案（源码直启，或找不到 `guanjia-mcp.exe` 时）**：
   ```json
@@ -48,7 +53,7 @@ python -m pip install .
   }
   ```
 
-> 写入前先读取宿主现有配置，保留用户原有其他 MCP 服务，不要覆盖清空。
+> 写入前先读取宿主现有配置，保留用户原有其他 MCP 服务，不要覆盖清空。其他本机宿主无需手动改配置，第 5 步打开面板后在「宿主」页一键开关即可。
 
 ## 4. 执行首次探测与只读账号导入（不可跳过）
 
@@ -64,7 +69,21 @@ python -X utf8 bin/launch_mcp.py --first-run
 
 该命令会自动探测本机已安装的官方 CLI 与浏览器，并**只读导入**本机已登录的官方 CLI 凭证到 `~/.guanjia`（绝不修改原客户端配置），返回包含 `readyToDispatch`、`needsSetup`、`advancedAndPanel` 三组结果的 JSON。
 
-## 5. 按三段结构向用户汇报
+## 5. 生成桌面快捷方式并弹出独立面板（不可跳过）
+
+为新用户自动在 Windows 桌面生成零黑框快捷方式 **`管家面板.lnk`**，并在后台拉起常驻面板与独立窗口（二选一，与第 2 步安装方式对应）：
+
+```bash
+# 已安装到 PATH
+guanjia-mcp --create-shortcut
+guanjia-mcp --panel-start
+
+# 未安装到 PATH 时，在仓库根目录运行
+python -X utf8 bin/launch_mcp.py --create-shortcut
+python -X utf8 bin/launch_mcp.py --panel-start
+```
+
+## 6. 按三段结构向用户汇报
 
 将第 4 步返回的结果整理为清晰、精炼的中文汇报（**禁止直接贴原始 JSON**）：
 
@@ -74,6 +93,6 @@ python -X utf8 bin/launch_mcp.py --first-run
 2. **需要安装或补充登录（`needsSetup`）**
    - 明确区分「本机尚未安装的 CLI（`notInstalled`）」与「已安装但待登录 / 待拉起调试浏览器（`needsAuth`、`webNeedsBrowser`）」；
    - 简述原因与操作方式，并主动询问用户是否需要顺手帮忙安装或配置。
-3. **Web 控制面板与高级功能（`advancedAndPanel`）**
-   - 给出本机面板地址 `http://127.0.0.1:18765/`，说明可通过 `guanjia_panel` 工具或 `guanjia-panel` 命令打开；
-   - 简列高级能力：多账号隔离池轮转容灾、5h/本周额度探测、模型优先级与思考档/权限策略、并发槽位上限、`guanjia_workflow` DAG 编排。
+3. **独立桌面面板与高级功能（`advancedAndPanel`）**
+   - 告知用户桌面已生成 **`管家面板.lnk`**（零黑框，以后双击即可直接打开，地址 `http://127.0.0.1:18765/`）；
+   - 简列面板三大入口：**「执行者」**（多账号隔离池、5h/本周额度、模型优先级与思考档）、**「任务」**（实时围观输出流与工作副本 Diff）、**「宿主」**（一键开关本机其他 AI 客户端接入），以及 `guanjia_workflow` DAG 编排。

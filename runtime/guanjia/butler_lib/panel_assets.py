@@ -15,6 +15,7 @@ PANEL_JS_PARTS = (
     "accounts.js",
     "login.js",
     "sidebar.js",
+    "live.js",
     "main.js",
 )
 

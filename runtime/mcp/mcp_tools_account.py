@@ -14,16 +14,21 @@ from butler_lib import (
     accounts,
     browser_profile,
     catalog,
+    db,
     dispatch_queue,
     executor_settings,
+    host_links,
     native_clipboard,
+    runs_store,
     runtime_config,
     session_access,
     setup_probe,
+    workcopy,
 )
 from butler_lib.backend_browser import SITE_ADAPTERS
 from butler_lib.backends import REGISTRY, backend_name, backend_scope, display_name, get_backend
-from butler_lib.picker_http import LocalPicker
+from butler_lib.picker_http import LocalPicker, open_panel_app
+from butler_lib.storage import read_native_reply_preview
 from butler_lib.tool_errors import ToolError as _ToolError
 
 from .mcp_context import McpContext, require
@@ -289,6 +294,313 @@ def _reset_queue_account(values: dict) -> dict:
     return dispatch_queue.reset_account(backend, account)
 
 
+_LIVE_TEXT_LIMIT = 16_000
+_LIVE_DIFF_LIMIT = 24_000
+
+
+def _launcher_path() -> Path | None:
+    candidate = Path(__file__).resolve().parents[2] / "bin" / "launch_mcp.py"
+    return candidate if candidate.is_file() else None
+
+
+def _tail_chars(text: str, limit: int) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    return text[-limit:], True
+
+
+def _read_text_tail(path: Path, limit: int) -> tuple[str, bool]:
+    try:
+        size = path.stat().st_size
+        read_window = max(limit * 4, 65_536)
+        with path.open("rb") as fh:
+            if size > read_window:
+                fh.seek(size - read_window)
+                raw = fh.read().decode("utf-8", errors="replace")
+                return raw[-limit:], True
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return "", False
+    return _tail_chars(raw, limit)
+
+
+def _is_ignored_nongit_rel(rel_posix: str) -> bool:
+    parts = Path(rel_posix).parts
+    if any(p in workcopy._INTERNAL_IGNORE_DIRS or p.startswith(".butler-workflow") for p in parts):
+        return True
+    low = rel_posix.lower()
+    return low.endswith((".pyc", ".pyo"))
+
+
+def _live_workcopy_git(order: dict, run_id: str, *, include_diff: bool = True) -> dict | None:
+    task_id = order.get("managedSessionId") or run_id
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    ws_dir = runtime_config.data_dir() / "workcopies" / task_id
+    task_dir = ws_dir / "task"
+    if not task_dir.is_dir():
+        return None
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    is_git_wt = (task_dir / ".git").exists()
+    objects_dir = ws_dir / "objects.git"
+    baseline_file = ws_dir / "baseline"
+    base_index = ws_dir / "base.index"
+    baseline = ""
+    if baseline_file.is_file():
+        baseline = baseline_file.read_text(encoding="ascii", errors="ignore").strip()
+
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    path_tail: list[str] = []
+    if is_git_wt:
+        ref = baseline or "HEAD"
+        base_cmd = ["git", "--no-optional-locks", "-C", str(task_dir)]
+        path_tail = ["--", *workcopy._GIT_PATHS]
+        untracked_args = ["ls-files", "--others", "--exclude-standard", *path_tail]
+        kind = "git"
+    elif objects_dir.is_dir() and baseline and base_index.is_file():
+        ref = baseline
+        env["GIT_INDEX_FILE"] = str(base_index)
+        base_cmd = [
+            "git", "--no-optional-locks",
+            f"--git-dir={objects_dir}",
+            f"--work-tree={task_dir}",
+            "-c", "core.autocrlf=false",
+        ]
+        untracked_args = ["ls-files", "--others"]
+        kind = "non_git"
+    else:
+        return None
+
+    out = {
+        "kind": kind,
+        "dir": str(task_dir),
+        "status": "",
+        "files": [],
+        "changedCount": 0,
+        "diffStat": "",
+        "diff": "",
+        "diffTruncated": False,
+        "diffLoaded": bool(include_diff),
+        "error": None,
+    }
+    errors: list[str] = []
+
+    def _run(git_args: list[str]) -> str | None:
+        try:
+            proc = subprocess.run(
+                [*base_cmd, *git_args],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=3, creationflags=flags, env=env,
+            )
+            if proc.returncode == 0:
+                return proc.stdout
+            if proc.stderr.strip():
+                errors.append(f"{git_args[0]}: {proc.stderr.strip()[:120]}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"{git_args[0]}: {type(exc).__name__}")
+        return None
+
+    status_lines: list[str] = []
+    files: list[str] = []
+    seen_files: set[str] = set()
+    ns_out = _run(["diff", "--name-status", "--no-ext-diff", "--no-textconv", ref, *path_tail])
+    if ns_out:
+        for raw_line in ns_out.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split("\t")
+            code = parts[0]
+            rel = parts[-1]
+            if kind == "non_git" and _is_ignored_nongit_rel(rel):
+                continue
+            status_lines.append(f"{code} {rel}")
+            if rel not in seen_files:
+                seen_files.add(rel)
+                files.append(rel)
+
+    untracked_out = _run(untracked_args)
+    if untracked_out:
+        for raw_line in untracked_out.splitlines():
+            rel = raw_line.strip()
+            if not rel or rel in seen_files:
+                continue
+            if kind == "non_git" and _is_ignored_nongit_rel(rel):
+                continue
+            seen_files.add(rel)
+            files.append(rel)
+            status_lines.append(f"A {rel}")
+
+    out["files"] = files[:200]
+    out["changedCount"] = len(files)
+    out["status"], _ = _tail_chars("\n".join(status_lines), 4000)
+
+    if include_diff:
+        stat_out = _run(["diff", "--stat", "--no-ext-diff", "--no-textconv", ref, *path_tail])
+        if stat_out is not None:
+            out["diffStat"], _ = _tail_chars(stat_out.strip(), 4000)
+        diff_out = _run(["diff", "--no-ext-diff", "--no-textconv", "--no-color", ref, *path_tail])
+        if diff_out is not None:
+            out["diff"], out["diffTruncated"] = _tail_chars(diff_out.strip(), _LIVE_DIFF_LIMIT)
+
+    if errors:
+        out["error"] = "；".join(errors)
+    return out
+
+
+def _panel_runs_live(_values: dict) -> dict:
+    now = time.time()
+    live_rows = runs_store.list_runs(states=runs_store.LIVE_STATES, limit=50)
+    done_rows = runs_store.list_runs(states=runs_store.TERMINAL_STATES, limit=20)
+    items = []
+    for row in (*live_rows, *done_rows):
+        obs = runs_store.observation(row, now=now)
+        meta = runs_store.decode(row["result_meta_json"]) or {}
+        ws = meta.get("workspace") if isinstance(meta.get("workspace"), dict) else {}
+        start = row["started_at"] or row["created_at"]
+        end = row["finished_at"] or now
+        goal_text = " ".join(str(row["goal"] or "").split())
+        items.append({
+            "runId": row["run_id"],
+            "state": row["state"],
+            "backend": row["backend"] or "",
+            "account": row["account"] or "",
+            "model": row["model"] or "",
+            "cwd": row["cwd"] or "",
+            "goal": (goal_text[:159] + "…") if len(goal_text) > 160 else goal_text,
+            "createdAt": row["created_at"],
+            "startedAt": row["started_at"],
+            "finishedAt": row["finished_at"],
+            "elapsedSeconds": max(0, int(end - start)) if start else 0,
+            "quietSeconds": obs["quietSeconds"],
+            "stalled": obs["stalled"],
+            "accepted": None if row["finished_at"] is None else bool(row["accepted"]),
+            "errorCode": row["error_code"],
+            "deliveryState": ws.get("state"),
+            "changedCount": len(ws.get("changedFiles") or []) if ws else 0,
+        })
+    return {
+        "items": items,
+        "liveCount": len(live_rows),
+        "updatedAt": now,
+    }
+
+
+def _panel_run_detail(values: dict) -> dict:
+    run_id = values.get("runId")
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise ValueError("缺少有效的 runId")
+    run_id = run_id.strip()
+    row = runs_store.get(run_id)
+    if row is None:
+        raise ValueError(f"未找到任务：{run_id}")
+    now = time.time()
+    obs = runs_store.observation(row, now=now)
+    order = runs_store.order_of(row)
+    run_dir = runs_store.directory(row)
+    start = row["started_at"] or row["created_at"]
+    end = row["finished_at"] or now
+    is_live = row["finished_at"] is None
+    include_diff = values.get("includeDiff", True) is not False
+    if is_live:
+        preview, read_err = read_native_reply_preview(run_dir)
+        reply_total = len(preview)
+        reply_tail, reply_truncated = _tail_chars(preview, _LIVE_TEXT_LIMIT)
+        live_git = _live_workcopy_git(order, run_id, include_diff=include_diff)
+        workspace = None
+        diff_text, diff_truncated = "", False
+        conflict_text, conflict_truncated = "", False
+        checks = []
+    else:
+        read_err = None
+        raw_reply = str(row["reply"] or "")
+        reply_total = len(raw_reply)
+        reply_tail, reply_truncated = _tail_chars(raw_reply, _LIVE_TEXT_LIMIT)
+        live_git = None
+        meta = runs_store.decode(row["result_meta_json"]) or {}
+        ws = meta.get("workspace") if isinstance(meta.get("workspace"), dict) else None
+        workspace = (
+            {
+                "state": ws.get("state"),
+                "taskSummary": ws.get("taskSummary") or "",
+                "changedFiles": list(ws.get("changedFiles") or []),
+                "conflictFiles": list(ws.get("conflictFiles") or []),
+                "hasConflictDiff": bool(ws.get("conflictDiffFile")),
+            }
+            if ws
+            else None
+        )
+        if include_diff:
+            diff_text, diff_truncated = (
+                _read_text_tail(Path(ws["taskDiffFile"]), _LIVE_DIFF_LIMIT)
+                if ws and ws.get("taskDiffFile")
+                else ("", False)
+            )
+            conflict_text, conflict_truncated = (
+                _read_text_tail(Path(ws["conflictDiffFile"]), _LIVE_DIFF_LIMIT)
+                if ws and ws.get("conflictDiffFile")
+                else ("", False)
+            )
+        else:
+            diff_text, diff_truncated = "", False
+            conflict_text, conflict_truncated = "", False
+        acc = runs_store.decode(row["acceptance_json"]) or {}
+        checks = [
+            {"name": c.get("name"), "pass": bool(c.get("pass")), "detail": str(c.get("detail") or "")}
+            for c in (acc.get("checks") or [])
+            if isinstance(c, dict)
+        ]
+    return {
+        "runId": row["run_id"],
+        "state": row["state"],
+        "backend": row["backend"] or "",
+        "account": row["account"] or "",
+        "model": row["model"] or "",
+        "cwd": row["cwd"] or "",
+        "goal": str(row["goal"] or ""),
+        "elapsedSeconds": max(0, int(end - start)) if start else 0,
+        "quietSeconds": obs["quietSeconds"],
+        "stalled": obs["stalled"],
+        "progress": obs["detail"] if is_live else None,
+        "accepted": None if is_live else bool(row["accepted"]),
+        "errorCode": row["error_code"],
+        "reply": reply_tail,
+        "replyChars": reply_total,
+        "replyTruncated": reply_truncated,
+        "replyReadError": read_err,
+        "isLive": is_live,
+        "liveGit": live_git,
+        "workspace": workspace,
+        "diff": diff_text,
+        "diffTruncated": diff_truncated,
+        "conflictDiff": conflict_text,
+        "conflictDiffTruncated": conflict_truncated,
+        "diffLoaded": bool(include_diff),
+        "checks": checks,
+    }
+
+
+def _panel_hosts(_values: dict) -> dict:
+    return {"hosts": host_links.list_hosts()}
+
+
+def _panel_host_toggle(values: dict) -> dict:
+    host_id = values.get("hostId")
+    enabled = values.get("enabled")
+    if not isinstance(host_id, str) or not host_id.strip():
+        raise ValueError("缺少有效的 hostId")
+    if type(enabled) is not bool:
+        raise ValueError("enabled 必须是布尔值")
+    return host_links.set_host_enabled(host_id.strip(), enabled, launcher=_launcher_path())
+
+
+def _panel_create_shortcut(_values: dict) -> dict:
+    from . import mcp_server
+
+    return mcp_server.create_desktop_shortcut(_launcher_path())
+
+
 def picker_actions(ctx: McpContext) -> dict:
     return {
         "init": lambda values: _picker_state(values.get("backend")),
@@ -305,6 +617,11 @@ def picker_actions(ctx: McpContext) -> dict:
         "queue-snapshot": lambda _values: dispatch_queue.snapshot(),
         "queue-set-config": _set_queue_config,
         "queue-reset-account": _reset_queue_account,
+        "hosts": _panel_hosts,
+        "host-toggle": _panel_host_toggle,
+        "runs-live": _panel_runs_live,
+        "run-detail": _panel_run_detail,
+        "create-shortcut": _panel_create_shortcut,
     }
 
 
@@ -329,15 +646,8 @@ def _tool_panel(ctx: McpContext, args: dict) -> dict:
         raise _ToolError("E_BAD_PANEL_ARGS", "openBrowser 必须是布尔值")
     if not open_browser or os.environ.get("GUANJIA_PANEL_NO_OPEN") == "1":
         return {"panelUrl": picker.url, "opened": False}
-    try:
-        if os.name == "nt":
-            os.startfile(picker.url)
-            opened = True
-        else:
-            opened = bool(webbrowser.open(picker.url))
-    except OSError as exc:
-        return {"panelUrl": picker.url, "opened": False, "openError": str(exc)}
-    return {"panelUrl": picker.url, "opened": opened}
+    result = open_panel_app(picker.url)
+    return {"panelUrl": picker.url, **result}
 
 
 def _tool_probe(args: dict) -> dict:

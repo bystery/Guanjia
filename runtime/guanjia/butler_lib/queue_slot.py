@@ -32,9 +32,11 @@ def collect_candidates(conn, admission: admission_mod.AdmissionSnapshot, now: fl
                        backend_filter: str | None = None,
                        account_filter: str | None = None,
                        excluded_backends: frozenset[str] = frozenset(),
-                       preferred_account: tuple[str, str] | None = None):
+                       preferred_account: tuple[str, str] | None = None,
+                       model_override: str | None = None):
     cfg = store.read_config(conn)
     global_full = sum(counts.values()) >= store.max_concurrency(cfg)
+    norm_override = admission_mod.contract.normalize_model_id(model_override) if model_override else None
 
     candidates = []
     in_flight = {}
@@ -57,7 +59,7 @@ def collect_candidates(conn, admission: admission_mod.AdmissionSnapshot, now: fl
             if key in excluded:
                 continue
             state = store.normalize_state(store.account_state(conn, backend, account), now)
-            acct_models = admission_mod.models_for_account(admission, backend, account)
+            acct_models = (norm_override,) if norm_override else admission_mod.models_for_account(admission, backend, account)
             if not enabled or denial or admission_mod.cooldown_refusal(state, acct_models, now):
                 continue
             busy_until = max(admission_mod.effective_busy_until(state, acct_models, now), exec_until)
@@ -85,13 +87,15 @@ def candidates_only(conn, admission: admission_mod.AdmissionSnapshot, now: float
                     backend_filter: str | None = None,
                     account_filter: str | None = None,
                     excluded_backends: frozenset[str] = frozenset(),
-                    preferred_account: tuple[str, str] | None = None) -> tuple[list, float | None, bool]:
+                    preferred_account: tuple[str, str] | None = None,
+                    model_override: str | None = None) -> tuple[list, float | None, bool]:
     candidates, wait_until, capacity_blocked, _, _ = collect_candidates(
         conn, admission, now, counts, excluded,
         backend_filter=backend_filter,
         account_filter=account_filter,
         excluded_backends=excluded_backends,
         preferred_account=preferred_account,
+        model_override=model_override,
     )
     return candidates, wait_until, capacity_blocked
 
@@ -242,7 +246,8 @@ def compute_wait_decision(candidates: list, wait_until: float | None, capacity_b
 
 def pending_decision(conn, admission: admission_mod.AdmissionSnapshot, entry, now: float, excluded: set,
                      excluded_backends: frozenset[str], *,
-                     preferred_account: tuple[str, str] | None = None) -> dict:
+                     preferred_account: tuple[str, str] | None = None,
+                     model_override: str | None = None) -> dict:
     if evicted := check_pinned_eviction(conn, admission, entry, now):
         return evicted
     backend, account = entry["pinned_backend"], entry["pinned_account"]
@@ -250,7 +255,7 @@ def pending_decision(conn, admission: admission_mod.AdmissionSnapshot, entry, no
     counts = store.slot_counts(conn)
     candidates, wait_until, capacity_blocked, in_flight, capacity = collect_candidates(
         conn, admission, now, counts, excluded, excluded_backends=excluded_backends,
-        preferred_account=preferred_account,
+        preferred_account=preferred_account, model_override=model_override,
     )
     if earlier and (excluded or excluded_backends or preferred_account is not None):
         earlier_candidates, _, _, sim_in_flight, sim_capacity = collect_candidates(
@@ -270,7 +275,7 @@ def pending_decision(conn, admission: admission_mod.AdmissionSnapshot, entry, no
     if backend is not None:
         candidates, wait_until, capacity_blocked = candidates_only(
             conn, admission, now, counts, excluded, backend_filter=backend, account_filter=account,
-            excluded_backends=excluded_backends,
+            excluded_backends=excluded_backends, model_override=model_override,
         )
     if queued := compute_wait_decision(candidates, wait_until, capacity_blocked, ready_at, now, len(earlier)):
         return queued
@@ -297,6 +302,7 @@ def has_dead_active_slot(conn) -> bool:
 def poll_slot(run_id: str, snapshot: admission_mod.AdmissionSnapshot, excluded: set,
               excluded_backends: frozenset[str], *,
               preferred_account: tuple[str, str] | None = None,
+              model_override: str | None = None,
               now: float | None = None) -> dict | None:
     """Return a blocked pending decision using SQLite and the last external observation."""
     now = time.time() if now is None else now
@@ -311,7 +317,7 @@ def poll_slot(run_id: str, snapshot: admission_mod.AdmissionSnapshot, excluded: 
             return None
         decision = pending_decision(
             conn, snapshot, entry, now, excluded, excluded_backends,
-            preferred_account=preferred_account,
+            preferred_account=preferred_account, model_override=model_override,
         )
     return decision if decision["state"] == "queued" else None
 
@@ -343,6 +349,7 @@ def repick_slot(
     pinned_backend: str | None = None,
     pinned_account: str | None = None,
     preferred_account: tuple[str, str] | None = None,
+    model_override: str | None = None,
     poll: admission_mod.AdmissionPoll | None = None,
     prepared_backends: set[str] | None = None,
     capture_fn=admission_mod.capture_admission,
@@ -359,7 +366,7 @@ def repick_slot(
         if preferred_account else None
     if poll is not None and poll.snapshot is not None and monotonic_fn() < poll.refresh_at:
         if decision := poll_slot(run_id, poll.snapshot, excluded, blocked_backends,
-                                 preferred_account=preferred, now=now_fn()):
+                                 preferred_account=preferred, model_override=model_override, now=now_fn()):
             return decision
     created = create_time(pid)
     admission = capture_fn()
@@ -380,7 +387,7 @@ def repick_slot(
             counts = store.slot_counts(conn, excluding=run_id)
             candidates, wait_until, capacity_blocked = candidates_only(
                 conn, admission, now, counts, excluded, backend_filter=backend_only, account_filter=pinned_account,
-                excluded_backends=blocked_backends, preferred_account=preferred,
+                excluded_backends=blocked_backends, preferred_account=preferred, model_override=model_override,
             )
             if candidates:
                 hit = (next((c for c in candidates if c[0] == preferred), candidates[0])
@@ -417,7 +424,8 @@ def repick_slot(
             store.set_excluded(conn, run_id, excluded, blocked_backends)
         store.register_waiter(conn, run_id, pid, created)
         decision = pending_decision(
-            conn, admission, entry, now, excluded, blocked_backends, preferred_account=preferred,
+            conn, admission, entry, now, excluded, blocked_backends,
+            preferred_account=preferred, model_override=model_override,
         )
         if decision["state"] == "launch" and prepared_backends is not None:
             backend = decision["backend"]
@@ -434,7 +442,7 @@ def repick_slot(
 
 
 def admit_in_transaction(conn, admission: admission_mod.AdmissionSnapshot, run_id: str, *,
-                         pinned_backend=None, pinned_account=None,
+                         pinned_backend=None, pinned_account=None, model_override=None,
                          now: float | None = None, get_backends=admission_mod.cli_backends) -> dict:
     now = time.time() if now is None else now
     store.reap_dead(conn, admission.stale_waiters)
@@ -471,7 +479,9 @@ def admit_in_transaction(conn, admission: admission_mod.AdmissionSnapshot, run_i
                 "error_code": "E_UNKNOWN_BACKEND",
                 "error": f"未知或不支持队列调度的执行者: {pinned_b}",
             }
-    avail = admission_mod.pool_availability(conn, admission, now=now, backend_filter=pinned_b)
+    avail = admission_mod.pool_availability(
+        conn, admission, now=now, backend_filter=pinned_b, model_override=model_override
+    )
     if avail["serviceable"] == 0 and avail["busyEarliest"] is None:
         _, detail = admission_mod.availability_reason(avail)
         return {
