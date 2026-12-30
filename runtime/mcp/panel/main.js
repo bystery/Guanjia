@@ -22,7 +22,6 @@ async function show(result) {
   renderSidebar();
   adoptQueueSnapshot(result.queue, true);
   paintQueue();
-  if (typeof startHealthMonitor === "function") startHealthMonitor();
   if (loginJob) {
     loginControls.hidden = false;
     loginTitle.textContent = executorLabel(loginJob.backend);
@@ -142,4 +141,8 @@ if (document.documentElement.classList.contains("is-frameless")) {
   }
 }
 
-call("init").then(show).catch(error => setBanner(error.message, true));
+if (typeof startHealthMonitor === "function") startHealthMonitor();
+call("init").then(show).catch(error => {
+  setBanner(error.message, true);
+  if (typeof pingPanelHealth === "function") void pingPanelHealth();
+});

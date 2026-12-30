@@ -174,7 +174,7 @@ def run_frameless_window(url: str, *, title: str = "Helm", icon_path: Path | Non
             storage_dir.mkdir(parents=True, exist_ok=True)
             profile = QWebEngineProfile("helm-panel", self)
             profile.setPersistentStoragePath(str(storage_dir))
-            profile.setCachePath(str(storage_dir / "cache"))
+            profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
 
             self._view = QWebEngineView(self)
             self._page = _HelmPage(profile, self)

@@ -66,11 +66,48 @@ function setConnDot(ok, title) {
   dot.setAttribute("aria-label", label);
 }
 
+let panelProbeToken = "";
+let panelWasOffline = false;
+let panelPendingReload = false;
+
+function scheduleSafeReload() {
+  if (!document.querySelector("dialog[open]")) {
+    location.reload();
+    return;
+  }
+  if (!panelPendingReload) {
+    panelPendingReload = true;
+    showToast("后台面板服务已重启，关闭当前弹窗后将自动刷新", "info");
+    document.querySelectorAll("dialog").forEach(d => {
+      d.addEventListener("close", () => {
+        if (panelPendingReload && !document.querySelector("dialog[open]")) {
+          location.reload();
+        }
+      }, { once: true });
+    });
+  }
+}
+
 async function pingPanelHealth() {
   try {
     const res = await fetch("/health", { cache: "no-store" });
-    setConnDot(res.status === 204, res.status === 204 ? "面板服务在线" : "面板服务异常");
+    const ok = res.status === 204;
+    if (ok) {
+      const probe = res.headers.get("X-Guanjia-Panel-Probe") || "";
+      const instanceChanged = Boolean(panelProbeToken && probe && probe !== panelProbeToken);
+      const needsInitReload = !initialized && panelWasOffline;
+      if (instanceChanged || needsInitReload) {
+        scheduleSafeReload();
+        return;
+      }
+      if (probe) panelProbeToken = probe;
+      panelWasOffline = false;
+    } else {
+      panelWasOffline = true;
+    }
+    setConnDot(ok, ok ? "面板服务在线" : "面板服务异常");
   } catch {
+    panelWasOffline = true;
     setConnDot(false, "面板服务离线");
   }
 }
