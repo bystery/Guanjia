@@ -1,98 +1,192 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 310" width="1040" height="310" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 400" width="1080" height="400" fill="none">
   <defs>
-    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#4F46E5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="1080" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </linearGradient>
+    <radialGradient id="centerGlow" cx="50%" cy="50%" r="34%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.14"/>
+      <stop offset="65%" stop-color="#10B981" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ringStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="50%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#0F172A" fill-opacity="0.045"/>
+    </pattern>
+    <filter id="hubShadow" x="-14%" y="-14%" width="128%" height="132%">
+      <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#312E81" flood-opacity="0.13"/>
+    </filter>
+    <filter id="nodeShadow" x="-8%" y="-14%" width="116%" height="136%">
+      <feDropShadow dx="0" dy="4" stdDeviation="7" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.2 5 L 1.5 8.2" fill="none" stroke="#10B981" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#059669" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.2 5 L 1.5 8.2" fill="none" stroke="#0D9488" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#D97706" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.2 5 L 1.5 8.2" fill="none" stroke="#F59E0B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.2 5 L 1.5 8.2" fill="none" stroke="#6366F1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-sky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1.5 1.8 L 8.2 5 L 1.5 8.2" fill="none" stroke="#0284C7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
   </defs>
 
-  <rect x="0.5" y="0.5" width="1039" height="309" rx="14" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="1079" height="399" rx="18" fill="url(#bg)" stroke="#E2E8F0"/>
+  <rect x="1" y="1" width="1078" height="398" rx="17" fill="url(#dots)"/>
+  <rect x="1" y="1" width="1078" height="398" rx="17" fill="url(#centerGlow)"/>
 
-  <!-- Left: Antigravity (Main AI) -->
-  <g transform="translate(24, 84)">
-    <rect width="196" height="124" rx="10" fill="#FFFFFF" stroke="#6366F1"/>
-    <rect x="14" y="14" width="60" height="21" rx="10.5" fill="#EEF2FF"/>
-    <text x="44" y="28.5" text-anchor="middle" fill="#4338CA" font-size="11" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">主力 AI</text>
-    <text x="14" y="60" fill="#0F172A" font-size="15.5" font-weight="700" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">Antigravity</text>
-    <text x="14" y="84" fill="#475569" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">讨论敲定改造方案</text>
-    <text x="9" y="104" fill="#4338CA" font-size="11" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">“让 qoder 实现，codex 验收”</text>
+  <!-- Outer Faint Constellation Orbit -->
+  <ellipse cx="540" cy="200" rx="390" ry="158" stroke="#CBD5E1" stroke-opacity="0.5" stroke-width="1.2" stroke-dasharray="5 6"/>
+
+  <!-- Inner MCP Hub Ring (cleanly clears all 4 corners of center card) -->
+  <circle cx="540" cy="200" r="160" fill="#EEF2FF" fill-opacity="0.42" stroke="url(#ringStroke)" stroke-width="1.8" stroke-dasharray="7 5"/>
+
+  <!-- ================= RADIAL BIDIRECTIONAL SPOKES ================= -->
+  <path d="M 393 122 C 354 100, 340 75, 304 75" stroke="#10B981" stroke-width="2" fill="none" marker-start="url(#arr-emerald)" marker-end="url(#arr-emerald)"/>
+  <line x1="373" y1="200" x2="264" y2="200" stroke="#10B981" stroke-width="2" marker-start="url(#arr-emerald)" marker-end="url(#arr-emerald)"/>
+  <path d="M 393 278 C 354 300, 340 325, 304 325" stroke="#0D9488" stroke-width="2" fill="none" marker-start="url(#arr-teal)" marker-end="url(#arr-teal)"/>
+
+  <path d="M 687 122 C 726 100, 740 75, 776 75" stroke="#F59E0B" stroke-width="2" fill="none" marker-start="url(#arr-amber)" marker-end="url(#arr-amber)"/>
+  <line x1="707" y1="200" x2="816" y2="200" stroke="#6366F1" stroke-width="2" marker-start="url(#arr-indigo)" marker-end="url(#arr-indigo)"/>
+  <path d="M 687 278 C 726 300, 740 325, 776 325" stroke="#0284C7" stroke-width="2" fill="none" marker-start="url(#arr-sky)" marker-end="url(#arr-sky)"/>
+
+  <!-- ================= CENTER: MAIN AI + HELM MCP ================= -->
+  <rect x="491" y="27" width="98" height="26" rx="13" fill="#4F46E5"/>
+  <text x="540" y="44" text-anchor="middle" fill="#FFFFFF" font-size="11.5" font-weight="700" letter-spacing="0.4" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">Helm MCP</text>
+
+  <g filter="url(#hubShadow)">
+    <rect x="428" y="102" width="224" height="196" rx="24" fill="#FFFFFF" stroke="#4F46E5" stroke-width="2"/>
+
+    <!-- Helm Wheel Brand Emblem -->
+    <rect x="518" y="118" width="44" height="44" rx="12" fill="#0F172A"/>
+    <g transform="translate(540, 140)" stroke="#F8FAFC" stroke-width="2.1" stroke-linecap="round">
+      <circle cx="0" cy="0" r="8.5" fill="none"/>
+      <line x1="0" y1="-14.5" x2="0" y2="-6"/>
+      <line x1="0" y1="6" x2="0" y2="14.5"/>
+      <line x1="-12.6" y1="-7.3" x2="-5.2" y2="-3"/>
+      <line x1="5.2" y1="3" x2="12.6" y2="7.3"/>
+      <line x1="12.6" y1="-7.3" x2="5.2" y2="-3"/>
+      <line x1="-5.2" y1="3" x2="-12.6" y2="7.3"/>
+      <circle cx="0" cy="0" r="3.2" fill="#0F172A" stroke="#F8FAFC" stroke-width="1.8"/>
+      <circle cx="0" cy="0" r="1.8" fill="#60AFFF" stroke="none"/>
+    </g>
+
+    <!-- Main AI Title -->
+    <text x="540" y="188" text-anchor="middle" fill="#0F172A" font-size="20" font-weight="800" font-family="'PingFang SC','Microsoft YaHei',-apple-system,sans-serif">主力 AI</text>
+
+    <!-- Visual State 1: Idle Wait (Zero Token) -->
+    <rect x="453" y="204" width="174" height="34" rx="17" fill="#ECFDF5" stroke="#A7F3D0"/>
+    <g transform="translate(469, 213)" stroke="#059669" stroke-width="1.8" stroke-linecap="round">
+      <circle cx="8" cy="8" r="7" fill="none"/>
+      <line x1="6" y1="5.2" x2="6" y2="10.8"/>
+      <line x1="10" y1="5.2" x2="10" y2="10.8"/>
+    </g>
+    <text x="494" y="225.5" fill="#065F46" font-size="12.5" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">等待 · 省 Token</text>
+
+    <!-- Visual State 2: Multitask -->
+    <rect x="453" y="246" width="174" height="34" rx="17" fill="#EEF2FF" stroke="#C7D2FE"/>
+    <g transform="translate(469, 255)" stroke="#4F46E5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <circle cx="4" cy="4" r="2"/>
+      <circle cx="12" cy="4" r="2"/>
+      <circle cx="12" cy="12" r="2"/>
+      <path d="M 4 6 L 4 10 C 4 11.5, 5.5 12, 10 12"/>
+      <line x1="6" y1="4" x2="10" y2="4"/>
+    </g>
+    <text x="494" y="267.5" fill="#3730A3" font-size="12.5" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">或继续做别的事</text>
   </g>
 
-  <!-- Helm Orchestration Boundary -->
-  <rect x="266" y="20" width="564" height="270" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-dasharray="4 4"/>
-  <text x="286" y="44" fill="#475569" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif">Helm 全自动托管 · 自动开多会话并行 · 多账号池自动切号</text>
+  <!-- ================= LEFT ORBITING WORKERS ================= -->
 
-  <!-- Fan-out arrows: Antigravity -> Qoder x N via MCP -->
-  <line x1="220" y1="146" x2="274" y2="146" stroke="#4F46E5" stroke-width="1.6"/>
-  <text x="243" y="135" text-anchor="middle" fill="#4F46E5" font-size="11" font-weight="600" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">MCP</text>
-  <path d="M 274 146 C 294 146, 294 115, 314 115" stroke="#4F46E5" stroke-width="1.5" fill="none" marker-end="url(#arrow-indigo)"/>
-  <path d="M 274 146 C 294 146, 294 147, 314 147" stroke="#4F46E5" stroke-width="1.5" fill="none" marker-end="url(#arrow-indigo)"/>
-  <path d="M 274 146 C 294 146, 294 179, 314 179" stroke="#4F46E5" stroke-width="1.5" fill="none" marker-end="url(#arrow-indigo)"/>
-
-  <!-- Stage 1: Qoder (Multi-Session Parallel Implementation) -->
-  <g transform="translate(318, 62)">
-    <rect width="234" height="164" rx="10" fill="#FFFFFF" stroke="#10B981"/>
-    <rect x="14" y="13" width="76" height="21" rx="10.5" fill="#ECFDF5"/>
-    <text x="52" y="27.5" text-anchor="middle" fill="#047857" font-size="11" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">01 并行实现</text>
-    <text x="102" y="28.5" fill="#0F172A" font-size="14.5" font-weight="700" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">Qoder × N</text>
-
-    <!-- Parallel Session 1 -->
-    <rect x="14" y="43" width="206" height="26" rx="6" fill="#F0FDF4" stroke="#A7F3D0"/>
-    <circle cx="27" cy="56" r="3.2" fill="#10B981"/>
-    <text x="38" y="60" fill="#0F172A" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">会话 1</text>
-    <text x="208" y="60" text-anchor="end" fill="#475569" font-size="10.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">工作树 A · 写代码</text>
-
-    <!-- Parallel Session 2 -->
-    <rect x="14" y="75" width="206" height="26" rx="6" fill="#F0FDF4" stroke="#A7F3D0"/>
-    <circle cx="27" cy="88" r="3.2" fill="#10B981"/>
-    <text x="38" y="92" fill="#0F172A" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">会话 2</text>
-    <text x="208" y="92" text-anchor="end" fill="#475569" font-size="10.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">工作树 B · 写代码</text>
-
-    <!-- Parallel Session 3 -->
-    <rect x="14" y="107" width="206" height="26" rx="6" fill="#F0FDF4" stroke="#A7F3D0"/>
-    <circle cx="27" cy="120" r="3.2" fill="#10B981"/>
-    <text x="38" y="124" fill="#0F172A" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">会话 3</text>
-    <text x="208" y="124" text-anchor="end" fill="#475569" font-size="10.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">工作树 C · 跑测试</text>
-
-    <text x="117" y="151" text-anchor="middle" fill="#047857" font-size="10.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">自动开多个会话同时执行 · 互不干扰</text>
+  <!-- Left 1: Qoder (stacked cards peek bottom-left, keeping right edge clean for arrow) -->
+  <g transform="translate(76, 42)">
+    <rect x="-10" y="10" width="220" height="66" rx="16" fill="#ECFDF5" stroke="#A7F3D0" stroke-opacity="0.7"/>
+    <rect x="-5" y="5" width="220" height="66" rx="16" fill="#F0FDF4" stroke="#6EE7B7" stroke-opacity="0.85"/>
+    <g filter="url(#nodeShadow)">
+      <rect width="220" height="66" rx="16" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.4"/>
+      <rect x="13" y="13" width="40" height="40" rx="11" fill="#ECFDF5"/>
+      <g transform="translate(21, 21)" stroke="#059669" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+        <polyline points="8 6 3 12 8 18"/>
+        <polyline points="16 6 21 12 16 18"/>
+        <line x1="13.5" y1="5" x2="10.5" y2="19"/>
+      </g>
+      <text x="65" y="31" fill="#0F172A" font-size="15.5" font-weight="700" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">Qoder</text>
+      <text x="65" y="50" fill="#059669" font-size="12" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">并行开发</text>
+    </g>
   </g>
 
-  <!-- Converge arrows: Qoder -> Codex -->
-  <path d="M 552 115 C 584 115, 584 146, 616 146" stroke="#059669" stroke-width="1.5" fill="none"/>
-  <path d="M 552 147 C 584 147, 584 146, 616 146" stroke="#059669" stroke-width="1.5" fill="none" marker-end="url(#arrow-emerald)"/>
-  <path d="M 552 179 C 584 179, 584 146, 616 146" stroke="#059669" stroke-width="1.5" fill="none"/>
-
-  <!-- Stage 2: Codex (Verify) -->
-  <g transform="translate(620, 84)">
-    <rect width="188" height="124" rx="10" fill="#FFFFFF" stroke="#F59E0B"/>
-    <rect x="16" y="14" width="60" height="21" rx="10.5" fill="#FEF3C7"/>
-    <text x="46" y="28.5" text-anchor="middle" fill="#B45309" font-size="11" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">02 验收</text>
-    <text x="16" y="60" fill="#0F172A" font-size="15.5" font-weight="700" font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">Codex</text>
-    <text x="16" y="84" fill="#475569" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">汇总审查全部 Diff</text>
-    <text x="16" y="103" fill="#475569" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">过测且无冲突才合回</text>
+  <!-- Left 2: WorkBuddy -->
+  <g transform="translate(36, 167)" filter="url(#nodeShadow)">
+    <rect width="220" height="66" rx="16" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.4"/>
+    <rect x="13" y="13" width="40" height="40" rx="11" fill="#ECFDF5"/>
+    <g transform="translate(21, 21)" stroke="#059669" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <rect x="2" y="4" width="20" height="16" rx="3"/>
+      <polyline points="7 10 10.5 13 7 16"/>
+      <line x1="13" y1="16" x2="17" y2="16"/>
+    </g>
+    <text x="65" y="31" fill="#0F172A" font-size="15.5" font-weight="700" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">WorkBuddy</text>
+    <text x="65" y="50" fill="#059669" font-size="12" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">模块编码</text>
   </g>
 
-  <!-- Feedback loop: Codex -> Qoder -->
-  <path d="M 714 208 L 714 246 L 435 246 L 435 230" stroke="#D97706" stroke-opacity="0.82" stroke-width="1.4" stroke-dasharray="4 3" fill="none" marker-end="url(#arrow-amber)"/>
-  <text x="574" y="261" text-anchor="middle" fill="#B45309" font-size="10.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">验收未通过 · 自动打回返工</text>
+  <!-- Left 3: ZCode · 妙手 -->
+  <g transform="translate(76, 292)" filter="url(#nodeShadow)">
+    <rect width="220" height="66" rx="16" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.4"/>
+    <rect x="13" y="13" width="40" height="40" rx="11" fill="#F0FDFA"/>
+    <g transform="translate(21, 21)" stroke="#0D9488" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <polygon points="12 3 21 8 12 13 3 8 12 3"/>
+      <polyline points="3 13 12 18 21 13"/>
+      <polyline points="3 17.5 12 22.5 21 17.5"/>
+    </g>
+    <text x="65" y="31" fill="#0F172A" font-size="15.5" font-weight="700" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">ZCode · 妙手</text>
+    <text x="65" y="50" fill="#0D9488" font-size="12" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">批量粗活</text>
+  </g>
 
-  <!-- Footnote -->
-  <text x="548" y="280" text-anchor="middle" fill="#64748B" font-size="10.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">全程自动跑完，不用自己盯窗口 · 有冲突只留 diff，不覆盖你的代码</text>
+  <!-- ================= RIGHT ORBITING WORKERS ================= -->
 
-  <!-- Arrow: Codex -> Delivery -->
-  <line x1="808" y1="146" x2="876" y2="146" stroke="#059669" stroke-width="1.6" marker-end="url(#arrow-emerald)"/>
-  <text x="852" y="135" text-anchor="middle" fill="#047857" font-size="10.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">通过</text>
+  <!-- Right 1: Codex -->
+  <g transform="translate(784, 42)" filter="url(#nodeShadow)">
+    <rect width="220" height="66" rx="16" fill="#FFFFFF" stroke="#FDE68A" stroke-width="1.4"/>
+    <rect x="13" y="13" width="40" height="40" rx="11" fill="#FEF3C7"/>
+    <g transform="translate(21, 21)" stroke="#D97706" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M 12 2.5 L 19.5 5.5 V 11.5 C 19.5 16.5, 16.2 19.8, 12 21.5 C 7.8 19.8, 4.5 16.5, 4.5 11.5 V 5.5 Z"/>
+      <polyline points="8.5 12 11 14.5 15.8 9.5"/>
+    </g>
+    <text x="65" y="31" fill="#0F172A" font-size="15.5" font-weight="700" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">Codex</text>
+    <text x="65" y="50" fill="#B45309" font-size="12" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">审查验收</text>
+  </g>
 
-  <!-- Right: Delivery -->
-  <g transform="translate(880, 94)">
-    <rect width="136" height="104" rx="10" fill="#ECFDF5" stroke="#10B981"/>
-    <text x="68" y="36" text-anchor="middle" fill="#064E3B" font-size="14" font-weight="700" font-family="'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif">回到原窗口</text>
-    <text x="68" y="61" text-anchor="middle" fill="#047857" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">安全合回代码</text>
-    <text x="68" y="81" text-anchor="middle" fill="#065F46" font-size="10.5" font-family="'PingFang SC','Microsoft YaHei',sans-serif">真实 diff · 验收报告</text>
+  <!-- Right 2: Antigravity -->
+  <g transform="translate(824, 167)" filter="url(#nodeShadow)">
+    <rect width="220" height="66" rx="16" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.4"/>
+    <rect x="13" y="13" width="40" height="40" rx="11" fill="#EEF2FF"/>
+    <g transform="translate(21, 21)" stroke="#4F46E5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M 12 3 L 14.4 9.6 L 21 12 L 14.4 14.4 L 12 21 L 9.6 14.4 L 3 12 L 9.6 9.6 Z"/>
+    </g>
+    <text x="65" y="31" fill="#0F172A" font-size="15.5" font-weight="700" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">Antigravity</text>
+    <text x="65" y="50" fill="#4338CA" font-size="12" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">深度攻坚</text>
+  </g>
+
+  <!-- Right 3: DeepSeek · Gemini -->
+  <g transform="translate(784, 292)" filter="url(#nodeShadow)">
+    <rect width="220" height="66" rx="16" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.4"/>
+    <rect x="13" y="13" width="40" height="40" rx="11" fill="#E0F2FE"/>
+    <g transform="translate(21, 21)" stroke="#0284C7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <circle cx="12" cy="12" r="9"/>
+      <ellipse cx="12" cy="12" rx="4" ry="9"/>
+      <line x1="3.5" y1="9" x2="20.5" y2="9"/>
+      <line x1="3.5" y1="15" x2="20.5" y2="15"/>
+    </g>
+    <text x="65" y="31" fill="#0F172A" font-size="14.5" font-weight="700" font-family="-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">DeepSeek · Gemini</text>
+    <text x="65" y="50" fill="#0369A1" font-size="12" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">网页调研</text>
   </g>
 </svg>
