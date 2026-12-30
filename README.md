@@ -78,10 +78,10 @@ python -m pip install .
 
 ## 怎么用？
 
-> *“我要重构这个模块，让 antigravity 来规划，qoder 来实现，最后 codex 验收。”*
+> *“和 antigravity 讨论好后，直接说让qoder实现，codex验收”*
 
 <div align="center">
-<img alt="Helm 规划-实现-验收全自动流水线" src="docs/assets/workflow-zh-light.svg" width="100%">
+<img alt="Helm 多会话实现与验收全自动流水线" src="docs/assets/workflow-zh-light.svg" width="100%">
 </div>
 
 ---
