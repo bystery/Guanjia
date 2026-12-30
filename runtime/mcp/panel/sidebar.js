@@ -132,14 +132,15 @@ async function probeB(target = null) {
       }
       probed.add(target);
       renderSidebar();
-    });
+    }).catch(err => ({ _probeError: err }));
     const quotaResult = await quotaTask.catch(err => ({ _error: err }));
     for (const key of enabledKeys) testingAccounts.delete(key);
     if (quotaResult && !quotaResult._error && Array.isArray(quotaResult.accounts) && backend.value === target) {
       accountRows = quotaResult.accounts;
       renderAccounts();
     }
-    await probeTask;
+    const probeOut = await probeTask;
+    if (probeOut?._probeError) throw probeOut._probeError;
     await refreshQueue();
     if (backend.value === target) {
       await loadModels(true, true);
@@ -162,6 +163,19 @@ async function probeB(target = null) {
 }
 
 let accessChain = Promise.resolve();
+let accessReqSeq = 0;
+let accessCommitted = null;
+const accessPending = new Map();
+
+function applyPendingAccess(baseAllowed) {
+  const cur = new Set(baseAllowed == null ? [...executors.keys()] : baseAllowed);
+  for (const [id, entry] of accessPending) {
+    if (entry.checked) cur.add(id);
+    else cur.delete(id);
+  }
+  return [...cur];
+}
+
 for (const target of [webCards, cliCards]) {
   target.addEventListener("click", async e => {
     const item = e.target.closest("button[data-action]");
@@ -191,20 +205,31 @@ for (const target of [webCards, cliCards]) {
     if (!e.target.matches("input.allow-check")) return;
     const id = e.target.dataset.id;
     const checked = e.target.checked;
-    const base = accessState.allowed == null ? [...executors.keys()] : [...accessState.allowed];
-    const next = checked ? [...new Set([...base, id])] : base.filter(x => x !== id);
-    accessState.allowed = next;
+    if (accessPending.size === 0) {
+      accessCommitted = accessState.allowed == null ? null : [...accessState.allowed];
+    }
+    const seq = ++accessReqSeq;
+    accessPending.set(id, { checked, seq });
+    accessState.allowed = applyPendingAccess(accessCommitted);
     renderSidebar();
     accessChain = accessChain.then(async () => {
+      if (accessPending.size === 0) return;
+      const sent = new Map(accessPending);
+      const payload = applyPendingAccess(accessCommitted);
       try {
-        const result = await call("session-access", { allowed: next });
-        if (accessState.allowed === next) {
-          accessState.allowed = result.sessionAllowed || next;
+        const result = await call("session-access", { allowed: payload });
+        accessCommitted = Array.isArray(result.sessionAllowed) ? [...result.sessionAllowed] : payload;
+        for (const [k, entry] of sent) {
+          if (accessPending.get(k)?.seq === entry.seq) accessPending.delete(k);
         }
-        readinessRows = result.readiness || readinessRows;
+        accessState.allowed = applyPendingAccess(accessCommitted);
+        if (result.readiness) readinessRows = result.readiness;
         renderSidebar();
       } catch (err) {
-        accessState.allowed = base;
+        for (const [k, entry] of sent) {
+          if (accessPending.get(k)?.seq === entry.seq) accessPending.delete(k);
+        }
+        accessState.allowed = applyPendingAccess(accessCommitted);
         renderSidebar();
         showToast(err.message, "error");
       }
@@ -259,7 +284,9 @@ async function scanExecutorFolder(id, { userTriggered = false } = {}) {
     if (id !== folderBackend) return;
     const entry = bPaths.get(key);
     label.textContent = entry?.verified ? entry.value : "未发现安装目录";
-    $("#folder-input").value = entry?.verified ? entry.value : "";
+    if ($("#folder-input-wrap").hidden) {
+      $("#folder-input").value = entry?.verified ? entry.value : "";
+    }
     if (entry?.verified) {
       probed.add(id);
       await refreshReadiness(id);

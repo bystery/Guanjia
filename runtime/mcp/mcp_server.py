@@ -469,7 +469,7 @@ def create_desktop_shortcut(launcher: Path | None = None, *, desktop_dir: Path |
         args = "-X utf8 -m runtime.mcp.mcp_server --panel-start"
         workdir = str(BASE_DIR.parent)
 
-    icon_file = PICKER_PAGE.with_name("guanjia.ico")
+    icon_file = PICKER_PAGE.with_name("helm.ico")
     icon_location = f"{icon_file.resolve()},0" if icon_file.is_file() else f"{target},0"
 
     # WScript.Shell.CreateShortcut uses the ANSI codepage for the .lnk filename on some Windows locales
@@ -492,7 +492,7 @@ def create_desktop_shortcut(launcher: Path | None = None, *, desktop_dir: Path |
                 f"$sc.TargetPath = {_ps_sq(str(target))}; "
                 f"$sc.Arguments = {_ps_sq(args)}; "
                 f"$sc.WorkingDirectory = {_ps_sq(workdir)}; "
-                "$sc.Description = 'Guanjia Panel'; "
+                "$sc.Description = 'Helm'; "
                 f"$sc.IconLocation = {_ps_sq(icon_location)}; "
                 "$sc.Save(); "
                 "Write-Output $desktop"
@@ -523,7 +523,7 @@ def create_desktop_shortcut(launcher: Path | None = None, *, desktop_dir: Path |
                 f"sc.TargetPath = {json.dumps(str(target), ensure_ascii=True)};",
                 f"sc.Arguments = {json.dumps(args, ensure_ascii=True)};",
                 f"sc.WorkingDirectory = {json.dumps(workdir, ensure_ascii=True)};",
-                'sc.Description = "Guanjia Panel";',
+                'sc.Description = "Helm";',
                 f"sc.IconLocation = {json.dumps(icon_location, ensure_ascii=True)};",
                 "sc.Save();",
                 f"var out = fso.CreateTextFile({json.dumps(str(tmp_out), ensure_ascii=True)}, true, true);",
@@ -542,10 +542,16 @@ def create_desktop_shortcut(launcher: Path | None = None, *, desktop_dir: Path |
             resolved_desktop = Path(desktop_out)
 
         resolved_desktop.mkdir(parents=True, exist_ok=True)
-        final_lnk = resolved_desktop / "管家面板.lnk"
+        final_lnk = resolved_desktop / "Helm.lnk"
         shutil.move(str(tmp_lnk), str(final_lnk))
         if not final_lnk.is_file():
             raise RuntimeError(f"创建桌面快捷方式失败：{final_lnk}")
+        try:
+            import ctypes
+            # Targeted SHCNE_UPDATEITEM (0x2000) | SHCNF_PATHW (0x0005): refresh only this .lnk without broadcasting globally.
+            ctypes.windll.shell32.SHChangeNotify(0x00002000, 0x0005, str(final_lnk), None)
+        except Exception:
+            pass
         return {"created": True, "path": str(final_lnk), "target": str(target)}
     finally:
         shutil.rmtree(tmp_lnk_dir, ignore_errors=True)

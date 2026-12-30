@@ -11,18 +11,31 @@ function clampStep(value, fallback) {
   return Number.isFinite(n) && Number.isInteger(n) && n >= 1 ? n : fallback;
 }
 
-function bindStepper(rootId, defaultValue, onCommit) {
+function parseValidStep(raw) {
+  const text = String(raw ?? "").trim();
+  if (!/^\d+$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isSafeInteger(n) && n >= 1 ? n : null;
+}
+
+function bindStepper(rootId, getCommitted, onCommit) {
   const root = document.querySelector(`#${rootId}`);
+  const input = root.querySelector(".step-input");
   root.querySelectorAll(".step-btn").forEach(button => {
     button.addEventListener("click", () => {
-      const current = clampStep(readStepper(rootId), defaultValue);
-      const next = clampStep(current + Number(button.dataset.step), 1);
+      const base = parseValidStep(input.value) ?? getCommitted();
+      const next = Math.max(1, base + Number(button.dataset.step));
       writeStepper(rootId, next);
       onCommit(next);
     });
   });
-  root.querySelector(".step-input").addEventListener("change", () => {
-    const next = clampStep(readStepper(rootId), defaultValue);
+  input.addEventListener("change", () => {
+    const next = parseValidStep(input.value);
+    if (next == null) {
+      writeStepper(rootId, getCommitted());
+      showToast("并发数必须是 ≥1 的整数", "error");
+      return;
+    }
     writeStepper(rootId, next);
     onCommit(next);
   });
@@ -31,7 +44,9 @@ function bindStepper(rootId, defaultValue, onCommit) {
 function paintQueue() {
   const globals = $("#global-max-wrap");
   globals.hidden = queueMax == null;
-  if (queueMax != null) writeStepper("global-max", queueMax);
+  if (queueMax != null && document.activeElement !== $("#global-max .step-input")) {
+    writeStepper("global-max", queueMax);
+  }
   const scaffold = queueScaffolds[backend.value] || {};
   const isBrowserExecutor = executors.get(backend.value)?.replyOnlyExecutor === true;
   const wrap = $("#scaffold-max-wrap");
@@ -112,8 +127,8 @@ async function saveScaffold(value) {
   }
 }
 
-bindStepper("global-max", 10, saveMax);
-bindStepper("scaffold-max", 2, saveScaffold);
+bindStepper("global-max", () => clampStep(queueMax, 10), saveMax);
+bindStepper("scaffold-max", () => clampStep(queueScaffolds[backend.value]?.maxAccountInFlight, 2), saveScaffold);
 
 let queueDeadlineTimer;
 function adoptQueueSnapshot(snap, updateConfig) {

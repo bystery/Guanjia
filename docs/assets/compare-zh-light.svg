@@ -78,12 +78,16 @@
     <text x="36" y="313" fill="#475569" font-size="12" font-family="'PingFang SC','Microsoft YaHei',sans-serif">只转发模型 API，不负责任务拆解与并发合回</text>
   </g>
 
-  <!-- Card 3: Guanjia -->
+  <!-- Card 3: Helm -->
   <g transform="translate(812, 20)">
     <rect width="368" height="350" rx="14" fill="url(#guanjiaBg)" stroke="url(#guanjiaBorder)" stroke-width="1.8"/>
     <rect x="24" y="16" width="28" height="28" rx="7" fill="#0F172A"/>
-    <text x="38" y="36" text-anchor="middle" fill="#FFFFFF" font-size="16" font-weight="800" font-family="'PingFang SC','Microsoft YaHei',sans-serif">管</text>
-    <text x="62" y="38" fill="#0F172A" font-size="20" font-weight="800" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">Guanjia 管家</text>
+    <g transform="translate(26, 18)" stroke="#F4F8FF" stroke-width="1.8" stroke-linecap="round" fill="none">
+      <circle cx="12" cy="12" r="5.2"/>
+      <path d="M12 3v3.8M12 17.2V21M4.2 7.5l3.3 1.9M16.5 14.6l3.3 1.9M19.8 7.5l-3.3 1.9M7.5 14.6l-3.3 1.9"/>
+      <circle cx="12" cy="12" r="1.9" fill="#60AFFF" stroke="none"/>
+    </g>
+    <text x="62" y="38" fill="#0F172A" font-size="20" font-weight="800" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">Helm</text>
     <rect x="248" y="19" width="96" height="24" rx="12" fill="#059669" fill-opacity="0.12" stroke="#059669" stroke-opacity="0.45"/>
     <text x="296" y="35" text-anchor="middle" fill="#047857" font-size="11.5" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">MCP 编排层</text>
     <text x="24" y="64" fill="#334155" font-size="13.5" font-weight="500" font-family="'PingFang SC','Microsoft YaHei',sans-serif">不换 IDE：只聊 1 个主 AI，它替你管全队</text>
@@ -95,7 +99,7 @@
     <line x1="184" y1="130" x2="184" y2="148" stroke="#4F46E5" stroke-width="2"/>
 
     <rect x="44" y="148" width="280" height="36" rx="8" fill="#D1FAE5" stroke="#059669"/>
-    <text x="184" y="170" text-anchor="middle" fill="#065F46" font-size="12" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">Guanjia MCP · 并行调度 / 写隔离 / 跑测合回</text>
+    <text x="184" y="170" text-anchor="middle" fill="#065F46" font-size="12" font-weight="700" font-family="'PingFang SC','Microsoft YaHei',sans-serif">Helm MCP · 并行调度 / 写隔离 / 跑测合回</text>
 
     <path d="M 184 184 L 184 198 M 184 198 L 68 198 L 68 212 M 184 198 L 184 212 M 184 198 L 300 198 L 300 212" stroke="#059669" stroke-width="1.8"/>
 

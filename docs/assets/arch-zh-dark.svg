@@ -37,7 +37,7 @@
   <!-- Col 2: MCP Server + Local Panel -->
   <g transform="translate(262, 34)">
     <rect width="204" height="90" rx="10" fill="#161B22" stroke="#3B82F6" stroke-opacity="0.55"/>
-    <text x="102" y="31" text-anchor="middle" fill="#93C5FD" font-size="11" font-weight="600" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">Guanjia MCP</text>
+    <text x="102" y="31" text-anchor="middle" fill="#93C5FD" font-size="11" font-weight="600" font-family="ui-monospace,SFMono-Regular,Consolas,monospace">Helm MCP</text>
     <text x="102" y="54" text-anchor="middle" fill="#F0F6FC" font-size="13" font-weight="600" font-family="'PingFang SC','Microsoft YaHei',sans-serif">8 工具 · Resources · Prompts</text>
     <text x="102" y="75" text-anchor="middle" fill="#8B949E" font-size="11" font-family="'PingFang SC','Microsoft YaHei',sans-serif">注入 worker 角色防递归</text>
   </g>

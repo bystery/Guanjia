@@ -38,7 +38,7 @@ const webCards = $("#web-cards");
 const cliCards = $("#cli-cards");
 const folderPanel = $("#folder-panel");
 
-const reopenHint = "请从当前会话或 MCP 面板重新打开「管家设置」。";
+const reopenHint = "请从当前会话或 MCP 面板重新打开 Helm。";
 window.__GUANJIA_APP_VERSION__ = "__GUANJIA_APP_VERSION__";
 window.__GUANJIA_PANEL_KEY__ = "__GUANJIA_PANEL_KEY__";
 const localKey = window.__GUANJIA_PANEL_KEY__;
@@ -86,11 +86,19 @@ function setBanner(message, isError = false) {
   status.classList.toggle("is-error", Boolean(message && isError));
 }
 
+const TOAST_ICON = {
+  success: '<path d="m5 12 5 5L20 7"/>',
+  error: '<path d="m7 7 10 10M7 17 17 7"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+};
+
 function showToast(message, type = "success") {
   const kind = type === "warn" ? "info" : type;
+  if (!TOAST_ICON[kind]) throw new Error(`showToast: 未知类型 ${type}`);
   const el = document.createElement("div");
   el.className = `toast toast-${kind}`;
-  el.innerHTML = `<div class="toast-icon"><svg viewBox="0 0 24 24">${kind === "error" ? '<path d="m6 6 12 12M6 18 18 6"/>' : '<path d="m4 12 5 5L20 6"/>'}</svg></div><div class="toast-body">${esc(message)}</div>`;
+  el.setAttribute("role", kind === "error" ? "alert" : "status");
+  el.innerHTML = `<div class="toast-icon" aria-hidden="true"><svg viewBox="0 0 24 24">${TOAST_ICON[kind]}</svg></div><div class="toast-body">${esc(message)}</div>`;
   $("#toast-container").append(el);
   setTimeout(() => {
     el.classList.add("out");
@@ -147,7 +155,7 @@ async function call(action, args = {}) {
       });
     } catch (err) {
       if (timedOut) throw new Error("请求超时，请稍后重试");
-      throw new Error("无法连接本机管家。" + reopenHint);
+      throw new Error("无法连接本机 Helm。" + reopenHint);
     }
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || data.error || "面板请求失败");

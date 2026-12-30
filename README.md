@@ -1,14 +1,10 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
-  <img alt="Guanjia — Local Multi-Executor MCP Orchestration Plane" src="docs/assets/hero-dark.svg" width="100%">
-</picture>
+<img alt="Helm — Local Multi-Executor MCP Orchestration Plane" src="docs/assets/hero-light.svg" width="100%">
 
 <br/>
 
-### 一句话让便宜模型干粗活，让强模型做验收。
+### Helm — 一句话让便宜模型干粗活，让强模型做验收。
 
 <p>
   <a href="#install">一句话配置</a> &nbsp;·&nbsp;
@@ -36,7 +32,7 @@
 ## 一句话配置
 
 ```text
-帮我把 https://github.com/bystery/Guanjia 部署到这台电脑并接入你当前的 MCP，克隆后严格按仓库里的 docs/ai-setup.md 执行，完成后告诉我现在能直接派哪些 AI 干活。
+帮我把 https://github.com/bystery/Helm 部署到这台电脑并接入你当前的 MCP，克隆后严格按仓库里的 docs/ai-setup.md 执行，在桌面生成 Helm.lnk 快捷方式并打开面板，完成后告诉我现在能直接派哪些 AI 干活。
 ```
 
 <details>
@@ -45,8 +41,8 @@
 ### 1. 安装
 
 ```bash
-git clone https://github.com/bystery/guanjia.git
-cd guanjia
+git clone https://github.com/bystery/Helm.git
+cd Helm
 python -m pip install .
 ```
 
@@ -85,11 +81,7 @@ python -m pip install .
 > *“我要重构这个模块，让 antigravity 来规划，qoder 来实现，最后 codex 验收。”*
 
 <div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-zh-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-zh-light.svg">
-  <img alt="Guanjia 规划-实现-验收全自动流水线" src="docs/assets/workflow-zh-dark.svg" width="100%">
-</picture>
+<img alt="Helm 规划-实现-验收全自动流水线" src="docs/assets/workflow-zh-light.svg" width="100%">
 </div>
 
 ---
@@ -98,15 +90,11 @@ python -m pip install .
 
 ## 自由配置模型、账号与思考强度
 
-对话里只管一句话派工，模型优先级、思考强度、与管家开关全能在独立面板看到；把多个账号放进池子，系统自动选号、限流自动换号、并发自动排队，不污染对话
+对话里只管一句话派工，模型优先级、思考强度、与宿主开关全能在独立面板看到；把多个账号放进池子，系统自动选号、限流自动换号、并发自动排队，不污染对话
 
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/panel-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/panel-light.png">
-  <img alt="Guanjia 本机控制面板" src="docs/assets/panel-dark.png" width="94%">
-</picture>
+<img alt="Helm 本机控制面板" src="docs/assets/panel-light.png" width="94%">
 
 <br/>
 <sub>多账号池自动选号 · 限流自动切号 · 实时查看剩余额度 · 自由调节模型优先级与思考强度。</sub>
@@ -121,14 +109,10 @@ python -m pip install .
 
 [T3 Code](https://github.com/pingdotgg/t3code) 侧重多 Agent 会话管理，[Magpie](https://github.com/yetone/magpie) 侧重 API 代理，原生 Subagents 依赖宿主运行环境。
 
-**Guanjia** 无需更换现有 AI 编程工具，支持多账号调度、Worktree 隔离、自动测试与代码合并。
+**Helm** 无需更换现有 AI 编程工具，支持多账号调度、Worktree 隔离、自动测试与代码合并。
 
 <div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/compare-zh-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/compare-zh-light.svg">
-  <img alt="T3 Code vs Magpie vs Guanjia 架构对比" src="docs/assets/compare-zh-dark.svg" width="100%">
-</picture>
+<img alt="T3 Code vs Magpie vs Helm 架构对比" src="docs/assets/compare-zh-light.svg" width="100%">
 </div>
 
 > 三者架构正交，可以组合使用——详细对比见 [定位对比详解](docs/comparison.md)。

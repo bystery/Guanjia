@@ -23,9 +23,9 @@
     <text x="68" y="59" text-anchor="middle" fill="#475569" font-size="11.5" font-family="'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif">发一句话派活</text>
   </g>
 
-  <!-- Guanjia Orchestration Boundary -->
+  <!-- Helm Orchestration Boundary -->
   <rect x="206" y="20" width="644" height="270" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-dasharray="4 4"/>
-  <text x="226" y="44" fill="#475569" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif">Guanjia 全自动托管 · 自动开多会话并行 · 多账号池自动切号</text>
+  <text x="226" y="44" fill="#475569" font-size="11.5" font-weight="600" font-family="'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif">Helm 全自动托管 · 自动开多会话并行 · 多账号池自动切号</text>
 
   <!-- Arrow: Main AI -> Stage 1 -->
   <line x1="160" y1="144" x2="222" y2="144" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrow-muted)"/>

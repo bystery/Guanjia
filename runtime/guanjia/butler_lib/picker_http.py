@@ -13,7 +13,7 @@ import webbrowser
 from http import client as http_client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Lock, Thread
 
 from . import panel_assets
 from .backend_core import NoRedirect
@@ -84,11 +84,43 @@ class LocalPicker:
         key_bytes = key.encode("ascii")
         document = None
         favicon = None
+        asset_sig = None
+        asset_lock = Lock()
+
+        def _asset_signature(entry: Path) -> tuple[tuple[str, int, int], ...]:
+            paths = [entry, entry.with_name("panel.css"), entry.with_name("helm.ico")]
+            if entry.name == "index.html":
+                paths.extend(panel_assets.panel_js_paths(entry))
+            sig: list[tuple[str, int, int]] = []
+            for p in paths:
+                try:
+                    st = p.stat()
+                    sig.append((p.name, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    sig.append((p.name, -1, -1))
+            return tuple(sig)
+
+        def _refresh_assets() -> tuple[bytes | None, bytes | None]:
+            nonlocal document, favicon, asset_sig
+            if page is None:
+                return None, None
+            entry = Path(page)
+            if entry.is_dir():
+                entry = entry / "index.html"
+            sig = _asset_signature(entry)
+            if sig == asset_sig and document is not None:
+                return document, favicon
+            with asset_lock:
+                sig = _asset_signature(entry)
+                if sig != asset_sig or document is None:
+                    document = panel_assets.render_panel_bytes(entry, key=key)
+                    ico_path = entry.with_name("helm.ico")
+                    favicon = ico_path.read_bytes() if ico_path.is_file() else None
+                    asset_sig = sig
+                return document, favicon
+
         if page is not None:
-            document = panel_assets.render_panel_bytes(page, key=key)
-            ico_path = page.with_name("guanjia.ico")
-            if ico_path.is_file():
-                favicon = ico_path.read_bytes()
+            _refresh_assets()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -130,13 +162,15 @@ class LocalPicker:
                 if fetch_site and fetch_site not in ("none", "same-origin"):
                     self._json(403, {"error": "禁止跨站读取面板页面"})
                     return
-                if self.path == "/favicon.ico" and favicon is not None:
-                    self._send(200, favicon, "image/x-icon")
+                req_path = self.path.split("?", 1)[0]
+                cur_doc, cur_fav = _refresh_assets()
+                if req_path in ("/favicon.ico", "/helm.ico") and cur_fav is not None:
+                    self._send(200, cur_fav, "image/x-icon")
                     return
-                if document is None or self.path != "/":
+                if cur_doc is None or req_path != "/":
                     self._json(404, {"error": "找不到页面"})
                     return
-                self._send(200, document, "text/html; charset=utf-8")
+                self._send(200, cur_doc, "text/html; charset=utf-8")
 
             def do_POST(self):
                 token = self.headers.get("X-Guanjia-Key", "").encode("utf-8")
@@ -238,15 +272,16 @@ def _find_app_browser() -> Path | None:
     from . import setup_probe
 
     candidates: list[Path] = []
-    pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
     pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
     local_app = Path(os.environ.get("LOCALAPPDATA", ""))
-    for base in (pf86, pf, local_app):
-        if str(base):
-            candidates.append(base / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+    # Prefer Chrome first: Chrome --app honors neutral grayscale titlebar prefs (avoiding Edge's forced light-blue titlebar).
     for base in (pf, pf86, local_app):
         if str(base):
             candidates.append(base / "Google" / "Chrome" / "Application" / "chrome.exe")
+    for base in (pf86, pf, local_app):
+        if str(base):
+            candidates.append(base / "Microsoft" / "Edge" / "Application" / "msedge.exe")
     info = setup_probe.BROWSER_EXE.inspect(saved_paths())
     if info.get("verified") and info.get("value"):
         candidates.append(Path(info["value"]))
@@ -256,37 +291,137 @@ def _find_app_browser() -> Path | None:
     return None
 
 
-def open_panel_app(url: str) -> dict:
-    """Open the panel as a frameless desktop App window (Edge/Chrome --app), falling back to default browser."""
-    if os.name == "nt":
-        exe = _find_app_browser()
-        if exe is not None:
-            profile_dir = data_dir() / "panel-app-profile"
-            profile_dir.mkdir(parents=True, exist_ok=True)
-            cmd = [
-                str(exe),
-                f"--app={url}",
-                f"--user-data-dir={profile_dir}",
-                "--window-size=1180,780",
-                "--no-first-run",
-            ]
-            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            try:
-                subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    close_fds=True,
-                    creationflags=flags,
-                )
-                return {"opened": True, "mode": "app", "browser": exe.name}
-            except OSError:
-                pass
+def _ensure_neutral_app_profile(profile_dir: Path) -> Path:
+    """Configure neutral (non-blue) window chrome for both Chrome and Edge --app fallback."""
+    default_dir = profile_dir / "Default"
+    default_dir.mkdir(parents=True, exist_ok=True)
+    prefs_path = default_dir / "Preferences"
+    prefs: dict = {}
+    if prefs_path.is_file():
         try:
-            os.startfile(url)
-            return {"opened": True, "mode": "browser"}
-        except OSError as exc:
-            return {"opened": False, "mode": "browser", "openError": str(exc)}
-    opened = bool(webbrowser.open(url))
-    return {"opened": opened, "mode": "browser"}
+            loaded = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prefs = loaded
+        except (OSError, ValueError):
+            prefs = {}
+    browser_cfg = prefs.setdefault("browser", {})
+    if not isinstance(browser_cfg, dict):
+        browser_cfg = {}
+        prefs["browser"] = browser_cfg
+    theme_cfg = browser_cfg.setdefault("theme", {})
+    if not isinstance(theme_cfg, dict):
+        theme_cfg = {}
+        browser_cfg["theme"] = theme_cfg
+    theme_cfg["is_grayscale2"] = True
+    theme_cfg.setdefault("color_scheme2", 0)
+    try:
+        prefs_path.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    # Static Chromium theme extension makes Edge (and Chromium) paint its --app titlebar in exact canvas gray (#F3F4F6)
+    # instead of Edge's forced light-blue (#D3E3FD) frame.
+    theme_dir = profile_dir / "helm-theme"
+    theme_dir.mkdir(parents=True, exist_ok=True)
+    theme_manifest = {
+        "manifest_version": 3,
+        "name": "Helm Neutral Frame",
+        "version": "1.0",
+        "theme": {
+            "colors": {
+                "frame": [243, 244, 246],
+                "frame_inactive": [243, 244, 246],
+                "toolbar": [243, 244, 246],
+                "tab_text": [17, 24, 39],
+                "tab_background_text": [75, 85, 99],
+            },
+        },
+    }
+    try:
+        (theme_dir / "manifest.json").write_text(json.dumps(theme_manifest, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return theme_dir
+
+
+def _launch_frameless_window(url: str) -> dict | None:
+    """Try launching the single-bar frameless Helm desktop window (PySide6 WebEngine if present)."""
+    if os.name != "nt":
+        return None
+    from . import panel_window
+
+    if not panel_window.has_frameless_host():
+        return None
+    exe = Path(sys.executable)
+    pythonw = exe.with_name("pythonw.exe")
+    runner = pythonw if pythonw.is_file() else exe
+    icon_path = panel_assets.default_panel_entry().with_name("helm.ico")
+    env = dict(os.environ)
+    guanjia_root = str(Path(__file__).resolve().parents[1])
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = guanjia_root if not existing else f"{guanjia_root}{os.pathsep}{existing}"
+    cmd = [
+        str(runner),
+        "-X", "utf8",
+        "-m", "butler_lib.panel_window",
+        url,
+        str(icon_path) if icon_path.is_file() else "",
+    ]
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    try:
+        subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=flags,
+        )
+        return {"opened": True, "mode": "frameless", "browser": "webview"}
+    except OSError:
+        return None
+
+
+def open_panel_app(url: str) -> dict:
+    """Open the panel as a single-bar frameless window (or Chrome/Edge --app fallback)."""
+    if os.name != "nt":
+        opened = bool(webbrowser.open(url))
+        return {"opened": opened, "mode": "browser"}
+
+    frameless = _launch_frameless_window(url)
+    if frameless is not None:
+        return frameless
+
+    exe = _find_app_browser()
+    if exe is not None:
+        profile_dir = data_dir() / "panel-app-profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        theme_dir = _ensure_neutral_app_profile(profile_dir)
+        sep = "&" if "?" in url else "?"
+        app_url = f"{url}{sep}app=1"
+        cmd = [
+            str(exe),
+            f"--app={app_url}",
+            f"--user-data-dir={profile_dir}",
+            f"--load-extension={theme_dir}",
+            "--window-size=1180,780",
+            "--no-first-run",
+        ]
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=flags,
+            )
+            return {"opened": True, "mode": "app", "browser": exe.name}
+        except OSError:
+            pass
+    try:
+        os.startfile(url)
+        return {"opened": True, "mode": "browser"}
+    except OSError as exc:
+        return {"opened": False, "mode": "browser", "openError": str(exc)}

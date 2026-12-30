@@ -5,15 +5,21 @@
   <meta name="google" content="notranslate">
   <meta name="application-name" content="guanjia-model-picker">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" media="(prefers-color-scheme: light)" content="oklch(0.985 0.002 285)">
-  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="oklch(0.16 0.006 285)">
-  <link rel="icon" href="/favicon.ico" sizes="any">
-  <title>管家</title>
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f3f4f6">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#09090b">
+  <link rel="icon" href="/helm.ico" sizes="any">
+  <title>Helm</title>
   <script>
     (function () {
       var t = localStorage.getItem('guanjia_theme');
       if (t === 'dark' || (!t && matchMedia('(prefers-color-scheme: dark)').matches)) {
         document.documentElement.classList.add('dark');
+      }
+      var params = new URLSearchParams(location.search);
+      if (params.get('frameless') === '1') {
+        document.documentElement.classList.add('is-frameless');
+      } else if (params.get('app') === '1' || matchMedia('(display-mode: standalone)').matches) {
+        document.documentElement.classList.add('is-app-window');
       }
     })();
   </script>
@@ -25,24 +31,33 @@
   <header class="app-header">
     <div class="app-header-inner">
       <div class="header-left">
-        <div class="brand"><span class="brand-mark">管</span><span>家</span><span id="conn-dot" class="dot conn-dot" role="status" aria-label="面板服务检测中" title="面板服务检测中"></span></div>
-        <span class="header-sep" aria-hidden="true"></span>
-        <nav class="header-nav" role="tablist" aria-label="面板视图">
-          <button type="button" class="nav-tab active" role="tab" aria-selected="true" data-tab="accounts">执行者</button>
-          <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="live">任务<span id="tab-live-count" class="nav-count" hidden></span></button>
-          <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="hosts">宿主</button>
-        </nav>
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="5.5"/><path d="M12 2.5v4M12 17.5v4M3.8 7.25l3.46 2M16.74 14.75l3.46 2M20.2 7.25l-3.46 2M7.26 14.75l-3.46 2"/><circle cx="12" cy="12" r="1.8" class="brand-core"/></svg></span>
+          <span class="brand-name">Helm</span>
+        </div>
       </div>
+      <nav class="header-nav" id="top-nav" role="tablist" aria-label="面板视图">
+        <span class="nav-thumb" aria-hidden="true"></span>
+        <button type="button" class="nav-tab active" role="tab" aria-selected="true" tabindex="0" data-tab="accounts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>执行者</span></button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" data-tab="live"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg><span>任务</span><span id="tab-live-count" class="nav-count" hidden></span></button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" tabindex="-1" data-tab="hosts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg><span>宿主</span></button>
+      </nav>
       <div class="header-right">
-        <span id="host" class="version-pill"></span>
-        <button id="create-shortcut" type="button" class="icon-btn header-icon-btn" aria-label="发送到桌面快捷方式" title="发送到桌面快捷方式">
+        <span id="host" hidden></span>
+        <span id="conn-dot" class="dot conn-dot" role="status" aria-label="面板服务检测中" title="面板服务检测中"></span>
+        <button id="create-shortcut" type="button" class="icon-btn header-icon-btn" aria-label="发送到桌面快捷方式" title="发送到桌面快捷方式 (Helm)">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0-3.5-3.5M12 14l3.5-3.5"/><path d="M5 17v1.5A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V17"/></svg>
         </button>
-        <button id="theme-toggle" type="button" class="theme-toggle" aria-label="切换亮/暗主题" aria-pressed="false">
+        <button id="theme-toggle" type="button" class="icon-btn header-icon-btn theme-toggle" aria-label="切换亮/暗主题" aria-pressed="false">
           <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.6A8.6 8.6 0 0 1 9.4 3.5 8.6 8.6 0 1 0 20.5 14.6z"/></svg>
           <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-          <span id="theme-label">浅色</span>
+          <span id="theme-label" class="sr-only">浅色</span>
         </button>
+        <div class="win-controls" aria-label="窗口控制">
+          <button type="button" class="win-btn" data-win-cmd="minimize" aria-label="最小化" title="最小化"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg></button>
+          <button type="button" class="win-btn" data-win-cmd="maximize" aria-label="最大化" title="最大化"><svg class="icon-max" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg><svg class="icon-restore" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="8" width="11" height="11" rx="1.5"/><path d="M8 8V5.5A1.5 1.5 0 0 1 9.5 4H18.5A1.5 1.5 0 0 1 20 5.5V14.5A1.5 1.5 0 0 1 18.5 16H15"/></svg></button>
+          <button type="button" class="win-btn win-close" data-win-cmd="close" aria-label="关闭" title="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        </div>
       </div>
     </div>
   </header>
@@ -137,7 +152,7 @@
             <div id="model-policy" hidden>
               <div id="model-add-list" class="model-add-list" hidden></div><select id="model" class="input" hidden disabled><option value="">添加模型</option></select>
               <ol id="model-order" class="model-order" aria-label="配置模型顺序"></ol>
-                <div id="executor-permissions" class="settings-row" hidden><label for="executor-access">执行权限（默认全自动）</label><select id="executor-access" class="input"></select></div>
+              <div id="executor-permissions" class="settings-row" hidden><label for="executor-access">执行权限（默认全自动）</label><select id="executor-access" class="input"></select></div>
               <p id="model-status" class="quiet" role="status"></p>
             </div>
           </div>
@@ -147,25 +162,34 @@
     <div id="view-live" class="layout" aria-label="实时任务" hidden>
       <aside class="sidebar live-sidebar" aria-label="任务列表">
         <div class="live-sidebar-head">
-          <div class="filter-bar">
-            <button type="button" class="filter-chip active" data-live-filter="all">全部</button>
-            <button type="button" class="filter-chip" data-live-filter="live">进行中</button>
-            <button type="button" class="filter-chip" data-live-filter="done">已结束</button>
-          </div>
-          <button id="live-refresh" type="button" class="icon-btn" aria-label="刷新任务列表" title="刷新任务列表">
-            <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-4.6M4 4v5h5M4 13a8 8 0 0 0 14.6 4.6M20 20v-5h-5"/></svg>
+          <button type="button" id="live-task-trigger" class="live-task-trigger" aria-expanded="false" aria-controls="live-list-popover" title="选择任务">
+            <span class="live-task-trigger-state" id="live-task-trigger-state"></span>
+            <span class="live-task-trigger-main"><span class="live-task-trigger-name" id="live-task-trigger-name">选择任务</span><span class="live-task-trigger-meta" id="live-task-trigger-meta"></span></span>
+            <span class="live-task-trigger-chevron" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
           </button>
         </div>
-        <div id="live-list" class="exec-list"></div>
+        <div id="live-list-popover" class="live-list-popover">
+          <div class="live-sidebar-tools">
+            <div class="chip-bar" role="group" aria-label="任务筛选">
+              <button type="button" class="chip active" data-live-filter="all" aria-pressed="true">全部<span class="chip-count">0</span></button>
+              <button type="button" class="chip" data-live-filter="live" aria-pressed="false">进行中<span class="chip-count">0</span></button>
+              <button type="button" class="chip" data-live-filter="done" aria-pressed="false">已结束<span class="chip-count">0</span></button>
+            </div>
+            <button id="live-refresh" type="button" class="btn-icon" aria-label="刷新任务列表" title="刷新任务列表">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.6-4.6M4 4v5h5M4 13a8 8 0 0 0 14.6 4.6M20 20v-5h-5"/></svg>
+            </button>
+          </div>
+          <div id="live-list" class="exec-list"></div>
+        </div>
       </aside>
-      <section class="detail" aria-label="任务详情">
+      <section class="detail live-workbench" aria-label="任务详情">
         <div id="live-detail" class="pane live-detail-pane">
-          <div class="empty">选择左侧任务查看输出与改动</div>
+          <div class="live-empty-state"><span class="icon-box md is-neutral" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></span><span>选择左侧任务查看输出与改动</span></div>
         </div>
       </section>
     </div>
     <section id="view-hosts" class="hosts-shell" aria-label="宿主连接" hidden>
-      <div id="hosts-list"></div>
+      <div id="hosts-list" class="hosts-list"></div>
     </section>
   </main>
   <dialog id="account-dialog" class="modal" aria-labelledby="account-title">
