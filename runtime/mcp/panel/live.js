@@ -1083,9 +1083,33 @@ function showDetailLoading(runId) {
   box.innerHTML = `<div class="live-empty-state is-loading"><span class="dot ready pulse"></span><span>正在加载任务详情…</span></div>`;
 }
 
-async function loadRunDetail(runId, { force = false } = {}) {
+let failedDetailRunId = "";
+
+function showDetailError(runId, message) {
+  const box = $("#live-detail");
+  const sameErrorShown = failedDetailRunId === (runId || "") && box?.dataset.runId === (runId || "") && Boolean(box?.querySelector("#live-detail-retry"));
+  currentDetail = null;
+  lastDetailSig = "";
+  lastDetailHeadHtml = "";
+  pendingDetailRender = null;
+  detailHeadEl = null;
+  detailBodyEl = null;
+  failedDetailRunId = runId || "";
+  if (!box || sameErrorShown) return;
+  box.dataset.runId = runId || "";
+  box.dataset.diffLoaded = "0";
+  box.innerHTML = `<div class="live-empty-state"><span>${esc(message || "读取任务详情失败")}</span><button type="button" class="btn btn-small" id="live-detail-retry">重试</button></div>`;
+  box.querySelector("#live-detail-retry")?.addEventListener("click", () => {
+    failedDetailRunId = "";
+    showDetailLoading(runId);
+    void loadRunDetail(runId, { force: true });
+  });
+}
+
+async function loadRunDetail(runId, { force = false, silent = false } = {}) {
   const seq = ++liveDetailSeq;
   if (!runId) {
+    failedDetailRunId = "";
     renderLiveDetail(null);
     return;
   }
@@ -1094,6 +1118,7 @@ async function loadRunDetail(runId, { force = false } = {}) {
   if (!force) {
     const cached = settledDetailCache.get(cacheKey) || (!includeDiff ? settledDetailCache.get(`${runId}:diff`) : null);
     if (cached) {
+      failedDetailRunId = "";
       renderLiveDetail(cached);
       return;
     }
@@ -1104,10 +1129,18 @@ async function loadRunDetail(runId, { force = false } = {}) {
   try {
     const detail = await call("run-detail", { runId, includeDiff });
     if (seq !== liveDetailSeq || selectedRunId !== runId || activeTab !== "live") return;
+    failedDetailRunId = "";
     cacheSettledDetail(runId, includeDiff, detail);
     renderLiveDetail(detail);
   } catch (error) {
-    if (seq === liveDetailSeq) showToast(error.message || "读取任务详情失败", "error");
+    if (seq === liveDetailSeq && selectedRunId === runId && activeTab === "live") {
+      const msg = error.message || "读取任务详情失败";
+      const alreadyFailed = failedDetailRunId === runId;
+      if (!currentDetail || currentDetail.runId !== runId) {
+        showDetailError(runId, msg);
+      }
+      if (!silent || !alreadyFailed) showToast(msg, "error");
+    }
   }
 }
 
@@ -1132,14 +1165,21 @@ async function refreshLiveRuns(silent = false) {
       activeDetailTab = "output";
       selectionChanged = true;
     }
+    if (selectionChanged) failedDetailRunId = "";
     renderLiveList();
     if (activeTab === "live") {
       const selectedItem = liveItems.find(i => i.runId === selectedRunId) || null;
       const transitionedToDone = Boolean(currentDetail && currentDetail.runId === selectedRunId && currentDetail.isLive && selectedItem && !isRunLiveItem(selectedItem));
       if (!selectedRunId) {
         renderLiveDetail(null);
-      } else if (!silent || selectionChanged || isRunLiveItem(selectedItem) || transitionedToDone || currentDetail?.runId !== selectedRunId) {
-        await loadRunDetail(selectedRunId, { force: !silent || isRunLiveItem(selectedItem) || transitionedToDone });
+      } else if (
+        !silent
+        || selectionChanged
+        || isRunLiveItem(selectedItem)
+        || transitionedToDone
+        || (currentDetail?.runId !== selectedRunId && failedDetailRunId !== selectedRunId)
+      ) {
+        await loadRunDetail(selectedRunId, { force: !silent || isRunLiveItem(selectedItem) || transitionedToDone, silent });
       }
     }
   } catch (error) {
@@ -1192,7 +1232,7 @@ function hostView(h) {
   const sessions = Number(h.activeCount) || 0;
   if (h.status === "error") return { cls: "is-error", badge: "badge-danger", dot: "error", text: "配置异常", hint: h.parseError || "", title: h.parseError || "" };
   if (h.status === "connected") return { cls: "is-online", badge: "badge-ok", dot: "ready pulse", text: `在线 · ${sessions}`, hint: "", title: `${sessions} 个活跃会话` };
-  if (h.status === "configured") return { cls: "is-pending", badge: "badge-warn", dot: "warn", text: "待重载", hint: "", title: "重载宿主后生效" };
+  if (h.status === "configured") return { cls: "is-enabled", badge: "badge-ok", dot: "ready", text: "已开启", hint: "", title: "已开启" };
   return {
     cls: "is-idle",
     badge: "badge-off",
@@ -1206,8 +1246,7 @@ function hostView(h) {
 function hostTone(h) {
   const v = hostView(h);
   if (v.cls === "is-error") return "danger";
-  if (v.cls === "is-online") return "ok";
-  if (v.cls === "is-pending") return "warn";
+  if (v.cls === "is-online" || v.cls === "is-enabled") return "ok";
   return "neutral";
 }
 
@@ -1262,7 +1301,7 @@ function renderHosts() {
   }
   const groups = { active: [], available: [], undetected: [] };
   for (const h of hostsCache) groups[hostGroupOf(h)].push(h);
-  const detectedHtml = hostsSectionHtml("active", "已连接 / 待生效", groups.active)
+  const detectedHtml = hostsSectionHtml("active", "已开启", groups.active)
     + hostsSectionHtml("available", "可接入宿主", groups.available);
   const othersHtml = groups.undetected.length
     ? `<details class="hosts-more"${hostsMoreOpen ? " open" : ""}><summary>${CHEVRON_SVG}<span>未检测到的宿主</span><span class="badge badge-off">${groups.undetected.length}</span></summary><div class="hosts-rows">${groups.undetected.map(renderHostRow).join("")}</div></details>`
@@ -1475,8 +1514,8 @@ if (hostsListEl) {
       const msg = enabled
         ? (wasUninstalled
           ? `${row?.label || hostId} 已创建配置（${row?.configPath || ""}）`
-          : `${row?.label || hostId} 已开启，重载宿主后生效`)
-        : `${row?.label || hostId} 已断开`;
+          : `${row?.label || hostId} 已开启`)
+        : `${row?.label || hostId} 已关闭`;
       showToast(msg);
     } catch (error) {
       input.checked = !enabled;

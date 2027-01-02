@@ -97,7 +97,10 @@ navEl.addEventListener("keydown", event => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (initialized && !document.hidden) void refreshQueue();
+  if (initialized && !document.hidden) {
+    void refreshQueue();
+    if (typeof pingPanelHealth === "function") void pingPanelHealth();
+  }
 });
 document.addEventListener("pointerdown", event => {
   const target = event.target instanceof Element ? event.target : null;

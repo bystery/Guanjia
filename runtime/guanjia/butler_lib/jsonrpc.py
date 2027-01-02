@@ -2,6 +2,7 @@
 import json
 import sys
 import threading
+import traceback
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 
 
@@ -30,7 +31,7 @@ def serve(handle, log) -> int:
         try:
             resp = handle(req)
         except Exception as exc:
-            log("handler crash on %r: %r" % (req.get("method"), exc))
+            log("handler crash on %r:\n%s" % (req.get("method"), traceback.format_exc()))
             if "id" not in req:
                 return
             resp = response(req.get("id"), None,

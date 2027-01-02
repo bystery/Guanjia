@@ -151,8 +151,8 @@ def record_outcome(
                     until = now + SKIP_12H_S * random.uniform(0.75, 1.25)
             if until > 0:
                 astate["modelSkippedUntil"][model_id] = max(until, astate["modelSkippedUntil"].get(model_id, 0))
-            if astate["skippedUntil"] <= now and astate["busyUntil"] <= now:
-                astate["skipReason"] = reason or "模型暂不可用"
+                if astate["skippedUntil"] <= now and astate["busyUntil"] <= now:
+                    astate["skipReason"] = reason or "模型暂不可用"
         elif category == "rate_limited":
             delay = min(SKIP_12H_S, retry_after_s or RATE_LIMIT_DEFAULT_S)
             astate["busyUntil"] = max(astate["busyUntil"], now + delay * random.uniform(0.75, 1.25))
@@ -265,8 +265,11 @@ def build_snapshot(conn, admission: admission_mod.AdmissionSnapshot, *,
                 if until > now
             ]
             reason_text = refusal or (
-                exec_reason if exec_until > now and not str(astate.get("skipReason") or "")
-                else str(astate.get("skipReason") or "")
+                (
+                    exec_reason if exec_until > now and not str(astate.get("skipReason") or "")
+                    else str(astate.get("skipReason") or "")
+                )
+                if pending_untils else ""
             )
             rows.append({
                 "backend": backend,

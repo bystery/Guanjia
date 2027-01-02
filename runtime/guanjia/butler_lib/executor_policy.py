@@ -142,3 +142,9 @@ def execution_access(policy: dict, explicit: str | None = None) -> str:
     if access not in ACCESS_MODES:
         raise ValueError("执行权限设置无效")
     return access
+
+
+def auto_refresh_enabled(backend: str, policy: dict | None = None) -> bool:
+    """Whether automatic token refresh is enabled at the executor (tool) level."""
+    row = policy if isinstance(policy, dict) else read(backend)
+    return row.get("autoRefreshToken") is not False

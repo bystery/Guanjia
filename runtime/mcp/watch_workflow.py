@@ -8,7 +8,7 @@ workflow-summary.json 落盘后，本脚本输出 guanjia.workflow.completed
 脚本使用启动时的 PID、进程创建时间及旧 summary 的修改时间识别本轮。
 runner 退出且本轮没有 summary 时，输出 E_WORKFLOW_RUNNER_EXITED。
 
-用法：pythonw -X utf8 watch_workflow.py <stateDir> <previousSummary> <runnerPid> <runnerCreated>
+用法：python -X utf8 watch_workflow.py <stateDir> <previousSummary> <runnerPid> <runnerCreated>
 """
 from __future__ import annotations
 
@@ -140,10 +140,19 @@ def watch_run(data_dir: str, run_id: str, request_id: str = "") -> int:
     watchdog_seconds = runtime_config.completion_watchdog_seconds()
     watchdog_fired = False
     with db.read_only(Path(data_dir)) as conn:
+        missing_deadline = started + 2.0
         while True:
             conn.execute("BEGIN")
             row = runs_store.get(run_id, conn=conn)
-            if row is None or request_id and row["request_id"] != request_id:
+            if row is None:
+                conn.commit()
+                if time.monotonic() < missing_deadline:
+                    time.sleep(0.1)
+                    continue
+                _emit({"type": "guanjia.monitor.error", **ident, "error": "E_WATCH_RUN_NOT_FOUND"})
+                return 1
+            if request_id and row["request_id"] != request_id:
+                conn.commit()
                 _emit({"type": "guanjia.monitor.error", **ident, "error": "E_WATCH_RUN_NOT_FOUND"})
                 return 1
             events = conn.execute(
@@ -222,10 +231,76 @@ def _watch_task(watch: WorkflowWatch, ident: dict, previous_status: str) -> int:
         time.sleep(0.25)
 
 
+def watch_runs(data_dir: str, *run_ids: str, wait_any: bool = False) -> int:
+    """Watch multiple independent runs in one process; emit each completion event as it finishes."""
+    pending = list(dict.fromkeys(r.strip() for r in run_ids if r and r.strip()))
+    if not pending:
+        return 2
+    cursors = {rid: 0 for rid in pending}
+    started = time.monotonic()
+    missing_deadline = started + 2.0
+    watchdog_seconds = runtime_config.completion_watchdog_seconds()
+    watchdog_fired: set[str] = set()
+    had_error = False
+    with db.read_only(Path(data_dir)) as conn:
+        while pending:
+            conn.execute("BEGIN")
+            finished_now: list[str] = []
+            for run_id in pending:
+                ident = {"runId": run_id}
+                row = runs_store.get(run_id, conn=conn)
+                if row is None:
+                    if time.monotonic() >= missing_deadline:
+                        _emit({"type": "guanjia.monitor.error", **ident, "error": "E_WATCH_RUN_NOT_FOUND"})
+                        finished_now.append(run_id)
+                        had_error = True
+                    continue
+                events = conn.execute(
+                    "SELECT * FROM run_events WHERE run_id=? AND event_id > ? ORDER BY event_id",
+                    (run_id, cursors[run_id]),
+                ).fetchall()
+                for event in events:
+                    cursors[run_id] = event["event_id"]
+                    if event["kind"] in ("watchdog", "stalled"):
+                        _emit({"type": "guanjia." + event["kind"], **ident,
+                               **runs_store.decode(event["payload_json"]), "cursor": cursors[run_id]})
+                        if event["kind"] == "watchdog":
+                            watchdog_fired.add(run_id)
+                chain = runs_store.result_of(row)
+                if chain is not None:
+                    result = run_outcome.project_result(chain.get("receipt"), chain, chain["order"])
+                    outcome = {"completed": "succeeded", "unknown": "uncertain"}.get(result["status"], result["status"])
+                    _emit({"type": "guanjia.completed", **ident,
+                           "eventId": (chain.get("notification") or {}).get("eventId"),
+                           "dispatchState": result["dispatchState"], "accepted": result["accepted"],
+                           "outcome": outcome, "error": None if result["accepted"] else chain.get("error")})
+                    finished_now.append(run_id)
+                elif run_id not in watchdog_fired and time.monotonic() - started >= watchdog_seconds:
+                    watchdog_fired.add(run_id)
+                    _emit({"type": "guanjia.watchdog", **ident})
+            conn.commit()
+            for rid in finished_now:
+                pending.remove(rid)
+            if wait_any and finished_now:
+                break
+            if pending:
+                time.sleep(0.5)
+    return 1 if had_error else 0
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args and args[0] == "--run":
         raise SystemExit(watch_run(*args[1:]))
-    if args and args[0] in ("--task", "--workflow"):
+    if args and args[0] == "--runs":
+        rest = args[1:]
+        wait_any = False
+        if rest and rest[0] == "--any":
+            wait_any = True
+            rest = rest[1:]
+        raise SystemExit(watch_runs(*rest, wait_any=wait_any))
+    if args and args[0] == "--task":
         raise SystemExit(watch_task(*args[1:]))
+    if args and args[0] == "--workflow":
+        raise SystemExit(main(*args[1:]))
     raise SystemExit(main(*args))

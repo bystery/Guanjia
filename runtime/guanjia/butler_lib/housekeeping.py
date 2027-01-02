@@ -2,6 +2,7 @@
 """butler_lib.housekeeping — 低频磁盘维护：清理超期锁、旧版登录文件、Electron 缓存并调用 session_gc/orphan_gc。"""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import stat
@@ -10,7 +11,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import fs_safety, orphan_gc, session_gc
+from . import fs_safety, orphan_gc, process_identity, session_gc
 from .backends import credential_filenames
 
 _is_link = fs_safety.is_link_or_junction
@@ -222,8 +223,38 @@ def prune_native_profiles(data_dir, now=None, min_age_days: float = STALE_DAYS, 
     return out
 
 
+def cleanup_dead_panel_endpoints(data_dir, *, dry_run: bool = False) -> dict:
+    """清理对应进程已退出的 panel-endpoint-*.json（以 pid+created FILETIME 校验防 PID 复用）。"""
+    data_dir = Path(data_dir)
+    out = _new_report(dry_run)
+    if not data_dir.is_dir() or _is_link(data_dir):
+        return out
+    for path in sorted(data_dir.glob("panel-endpoint-*.json")):
+        if not path.is_file() or _is_link(path):
+            continue
+        out["examined"] += 1
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = None
+        if isinstance(meta, dict):
+            pid, created = meta.get("pid"), meta.get("created")
+            if type(pid) is int and type(created) is int and process_identity.is_alive(pid, created):
+                out["skipped"] += 1
+                continue
+        if dry_run:
+            out["wouldRemove"] += 1
+            continue
+        try:
+            path.unlink(missing_ok=True)
+            out["removed"] += 1
+        except OSError:
+            out["errors"] += 1
+    return out
+
+
 def run_housekeeping(data_dir, runs_root, now=None, *, dry_run: bool = False) -> dict:
-    """汇总四类维护；可预期 I/O、数据或 SQLite 异常独立计入 errors，
+    """汇总五类维护；可预期 I/O、数据或 SQLite 异常独立计入 errors，
     非预期编程错误打印完整堆栈并显式抛出。"""
     data_dir = Path(data_dir)
     runs_root = Path(runs_root)
@@ -231,6 +262,8 @@ def run_housekeeping(data_dir, runs_root, now=None, *, dry_run: bool = False) ->
     sections = (
         ("locks", lambda: cleanup_stale_locks(
             data_dir, now=now, runs_root=runs_root, dry_run=dry_run)),
+        ("panelEndpoints", lambda: cleanup_dead_panel_endpoints(
+            data_dir, dry_run=dry_run)),
         ("nativeProfiles", lambda: prune_native_profiles(
             data_dir, now=now, dry_run=dry_run)),
         ("sessionResidue", lambda: session_gc.collect_session_residue(

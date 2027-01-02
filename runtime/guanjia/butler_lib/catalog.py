@@ -10,6 +10,7 @@ from time import time
 from . import db, executor_policy
 from .backends import account_pool, get_backend
 from .backend_core import ModelDiscovery
+from .dispatch_contract import normalize_model_id
 from .runtime_config import data_dir
 from .storage import site_lock
 
@@ -142,8 +143,10 @@ def account_model_offers(backend: str, model: str) -> dict[str, dict]:
         return {}
     matching: dict[str, list[dict]] = {}
     now = time()
+    target_key = normalize_model_id(model) if isinstance(model, str) else model
     for row in cached.get("models") or ():
-        if not isinstance(row, dict) or row.get("id") != model or not isinstance(row.get("offers"), list):
+        row_id = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(row_id, str) or normalize_model_id(row_id) != target_key or not isinstance(row.get("offers"), list):
             continue
         for offer in row["offers"]:
             if (

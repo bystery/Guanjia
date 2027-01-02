@@ -29,10 +29,21 @@ def _flag(value, default: bool) -> bool:
     return default
 
 
-def http_refresh_allowed(entry: dict) -> bool:
+flag_enabled = _flag
+
+
+def http_refresh_allowed(entry: dict, *, backend: str | None = None) -> bool:
     """Whether guanjia may refresh this account's OAuth token over HTTP."""
-    return not (_flag(entry.get("externalRefreshOnly"), False)
-                or not _flag(entry.get("autoRefresh"), True))
+    if _flag(entry.get("externalRefreshOnly"), False):
+        return False
+    if not _flag(entry.get("autoRefresh"), True):
+        return False
+    if backend:
+        from . import executor_policy
+
+        if not executor_policy.auto_refresh_enabled(backend):
+            return False
+    return True
 
 
 class AccountAlreadyConnected(ValueError):
@@ -62,7 +73,7 @@ def _normalize_entry(backend: str, entry: dict) -> dict:
     if not isinstance(profile, str) or not profile.strip():
         return row
     root = native_account_dir(backend, profile.strip())
-    external_only = not http_refresh_allowed(row)
+    external_only = _flag(row.get("externalRefreshOnly"), False)
     for key, filename in _NATIVE_CREDENTIAL_FILES:
         value = row.get(key)
         if not isinstance(value, str) or not value.strip():
@@ -297,9 +308,10 @@ def upsert_login_account(
         updated["account"] = target_account
         updated["enabled"] = True
         updated["loginConfirmed"] = True
+        was_external = _flag(existing.get("externalRefreshOnly"), False)
         if "externalRefreshOnly" not in entry:
             updated.pop("externalRefreshOnly", None)
-        if "autoRefresh" not in entry:
+        if "autoRefresh" not in entry and was_external:
             updated.pop("autoRefresh", None)
         normalized = _normalize_entry(backend, updated)
         new_pool = [normalized if row is existing else row for row in pool]
@@ -367,6 +379,9 @@ def status_summary(backend: str, pool: list, *, queue_snapshot: dict | None = No
         queue_snapshot = dispatch_queue.snapshot()
     rows = {row["account"]: row for row in queue_snapshot["rows"] if row["backend"] == backend}
     observations = _read_quota_observations(backend)
+    from . import executor_policy
+
+    backend_auto_refresh = executor_policy.auto_refresh_enabled(backend)
     now = time.time()
     out = []
     for entry in pool:
@@ -386,6 +401,8 @@ def status_summary(backend: str, pool: list, *, queue_snapshot: dict | None = No
             else "unverified"
         )
         identity_name = entry.get("identityName")
+        external_only = _flag(entry.get("externalRefreshOnly"), False)
+        acct_auto_refresh = _flag(entry.get("autoRefresh"), True)
         row = {
             "account": name,
             "nickname": entry.get("nickname") or identity_name or name,
@@ -393,6 +410,9 @@ def status_summary(backend: str, pool: list, *, queue_snapshot: dict | None = No
             "source": ("desktop_snapshot" if entry.get("authSource") == "desktop_snapshot" else
                        "browser" if entry.get("nativeProfile") else "configured"),
             "loginStatus": login_status,
+            "autoRefresh": acct_auto_refresh,
+            "externalRefreshOnly": external_only,
+            "effectiveAutoRefresh": (not external_only) and acct_auto_refresh and backend_auto_refresh,
         }
         if isinstance(identity_name, str) and identity_name:
             row["identityName"] = identity_name

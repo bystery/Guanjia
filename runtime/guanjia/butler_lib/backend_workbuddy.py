@@ -163,6 +163,21 @@ def _models(region: str, pool: list) -> tuple:
     return ModelDiscovery(list(by_id.values()), unknown, "WorkBuddy CLI 目录", diagnostics)
 
 
+_CN_NO_PROXY = "www.workbuddy.cn,www.codebuddy.cn,copilot.tencent.com,wb.tencentbuddy.com"
+
+
+def _cn_no_proxy_env(env: dict, region: str) -> dict:
+    if region != "cn" or os.environ.get("GUANJIA_WORKBUDDY_USE_PROXY", "").strip() == "1":
+        return env
+    existing = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    parts = [p.strip() for p in existing.split(",") if p.strip()]
+    for host in _CN_NO_PROXY.split(","):
+        if host not in parts:
+            parts.append(host)
+    merged = ",".join(parts)
+    return {**env, "NO_PROXY": merged, "no_proxy": merged}
+
+
 def _run(default_config: str | None, cli: InstallPath, prompt: str, cwd: Path, run_dir: Path,
          profile: ExecutionProfile, timeout_s: int | None, *, region: str) -> DispatchReceipt:
     entry = profile["accountEntry"]
@@ -173,13 +188,21 @@ def _run(default_config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
     if status["status"] != "ready":
         return attach_facts(_credential_refusal(status), requested_model=profile["model"])
     command = [NODE.require(), *node_preload_args(), cli.require()]
-    env = dict(_credential_env(), CODEBUDDY_FORCE_LITE_WB_BUNDLE="1", CODEBUDDY_IS_SANDBOX="1",
-               CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS="1")
+    env = _cn_no_proxy_env(
+        dict(_credential_env(), CODEBUDDY_FORCE_LITE_WB_BUNDLE="1", CODEBUDDY_IS_SANDBOX="1",
+             CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS="1"),
+        region,
+    )
     return workbuddy_session.run(command, env, prompt, cwd, run_dir, profile, timeout_s)
 
 
 def _credential_refusal(status: dict) -> dict:
-    code = "E_BACKEND_TRANSIENT" if status["status"] == "unavailable" else "E_ACCOUNT_AUTH_REQUIRED"
+    if status["status"] == "unavailable":
+        code = "E_BACKEND_TRANSIENT"
+    elif status.get("reason") == "auto_refresh_disabled":
+        code = "E_AUTO_REFRESH_DISABLED"
+    else:
+        code = "E_ACCOUNT_AUTH_REQUIRED"
     return not_sent_refusal(code, credentialStatus=status["status"], credentialDetails=status,
                             **{key: status[key] for key in ("stage", "error", "exception", "httpStatus") if key in status})
 

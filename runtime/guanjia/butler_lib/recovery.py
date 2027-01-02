@@ -8,7 +8,8 @@ from pathlib import Path
 from . import db, dispatch_contract, process_identity, queue_store, runs_store, workcopy
 from .fs_safety import read_json_dict
 from .runner_common import cancelled_chain, refused_chain
-from .storage import STATE_FILENAME
+from .session_io import NativeTurnFiles
+from .storage import STATE_FILENAME, read_native_reply_preview
 
 CANCEL_GRACE_SECONDS = 15
 E_CANCEL_UNCONFIRMED = "E_CANCEL_UNCONFIRMED"
@@ -25,15 +26,32 @@ def _orphan(row, now: float) -> bool:
     return not process_identity.is_alive(pid, row["runner_create_time"])
 
 
-def _orphan_chain(row, attempt) -> dict:
+def _orphan_chain(row, attempt, run_dir: Path | None = None) -> dict:
     order = runs_store.order_of(row)
     if attempt is not None and attempt["delivery"] in ("maybe_sent", "confirmed"):
         code = E_CANCEL_UNCONFIRMED if row["cancel_state"] else "E_EXECUTION_UNKNOWN"
-        message = "派工进程已退出，无法确认原生任务终态。请继续核对同一 runId，勿重派。"
+        is_web = row["backend"] in dispatch_contract.DIRECT_WEB_BACKENDS
+        message = (
+            "派工进程已退出，无法确认网页端终态。请继续核对同一 runId 等待自动对账，勿重派。"
+            if is_web else
+            "派工进程已退出且本地 CLI 无后台补证，无法确认终态；请核对工作区改动与日志后决定是否重派。"
+        )
+        receipt: dict = {"dispatchState": "unknown", "accepted": False, "error_code": code,
+                         "error": message, "deliveryUncertain": True}
+        extra: dict = {}
+        if run_dir is not None and run_dir.is_dir():
+            progress = NativeTurnFiles(run_dir).read_progress()
+            native_sid = progress.get("nativeSessionId") if isinstance(progress, dict) else None
+            if isinstance(native_sid, str) and native_sid.strip():
+                receipt["nativeSessionId"] = native_sid.strip()
+                extra["native_session_id"] = native_sid.strip()
+            preview_text, preview_err = read_native_reply_preview(run_dir)
+            if preview_text:
+                receipt["partialReply"] = True
+            if preview_err:
+                receipt["partialReplyReadError"] = preview_err
         return {"order": order, "error": code, "accepted": False, "needs_review": True,
-                "receipt": {"dispatchState": "unknown", "accepted": False, "error_code": code,
-                            "error": message, "deliveryUncertain": True},
-                "one_line_report": message}
+                **extra, "receipt": receipt, "one_line_report": message}
     if row["cancel_state"]:
         return cancelled_chain(order)
     return refused_chain(order, "E_RUNNER_EXIT_BEFORE_SEND", "派工进程未完成启动，未发送任务。")
@@ -70,7 +88,7 @@ def settle_runs(root: Path, *, run_ids=None, now=None) -> dict:
                     runs_store.add_event(conn, run_id, "stalled", runs_store.observation(row, now=now), at=now)
                 continue
             attempt = runs_store.latest_attempt(run_id, conn=conn)
-            chain = _orphan_chain(row, attempt)
+            chain = _orphan_chain(row, attempt, runs_store.directory(row))
             order = runs_store.order_of(row)
             attempt_id = attempt["attempt_id"] if attempt is not None else None
             if runs_store.finish(conn, run_id, chain, attempt_id=attempt_id, at=now):

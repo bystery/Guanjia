@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -25,7 +26,7 @@ from butler_lib.executor_contract import (
 from .process_usage import runner_tree_cpu_times
 from .storage import read_native_reply_preview
 from . import accounts, catalog, dispatch_queue, executor_policy, run_control, runs_store, session_access
-from .secrets import sanitize_obj, tail_text
+from .secrets import redact, sanitize_obj, tail_text
 from .backends import REGISTRY, account_pool, run_order
 
 WATCH_INTERVAL_S = 30
@@ -40,6 +41,7 @@ ACTIVITY_FILES = (
     "native-frame.json",
     "native-turn.json",
     "native-reply.txt",
+    "native-io.log",
     "browser/journal.json",
 )
 
@@ -101,7 +103,7 @@ def activity_epoch(run_dir: Path) -> float | None:
     for name in ACTIVITY_FILES:
         try:
             activity.append((Path(run_dir) / name).stat().st_mtime)
-        except FileNotFoundError:
+        except OSError:
             continue
     return max(activity, default=None)
 
@@ -202,41 +204,56 @@ def watchdog(
     previous_cpu = runner_tree_cpu_times(pid)
     last_busy_at = started
     last_file_activity = activity_epoch(run_dir)
+    consecutive_errors = 0
     while not stop.wait(interval):
         now = clock()
-        cpu_active = False
-        cpu = runner_tree_cpu_times(pid)
-        if cpu is not None and previous_cpu is not None:
-            # Exited children cannot cancel out CPU gained by still-running children.
-            if sum(max(0.0, used - previous_cpu.get(identity, 0.0))
-                   for identity, used in cpu.items()) >= BUSY_CPU_SECONDS:
-                last_busy_at = now
-                cpu_active = True
-        previous_cpu = cpu
-        if dispatch_queue.is_pending(run_id):
-            # 排队等冷却/空槽期间不消耗活跃执行空闲预算；出槽瞬间保有完整 idle_s 窗口。
-            last_busy_at = now
-            if decide_timeout(now, started, last_busy_at, idle_s, max_s) != "max":
-                continue
-            kind = "max"
-        else:
-            file_activity = activity_epoch(run_dir)
-            file_advanced = file_activity is not None and (
-                last_file_activity is None or file_activity > last_file_activity
-            )
-            if file_activity is not None:
-                last_file_activity = file_activity
-            if cpu_active or file_advanced:
-                runs_store.touch_heartbeat(run_id, at=now)
-            activity = max((value for value in (file_activity, last_busy_at) if value is not None),
-                           default=None)
-            kind = decide_timeout(now, started, activity, idle_s, max_s)
-            if kind is None:
-                continue
-        if stop.is_set():
+        if decide_timeout(now, started, None, idle_s, max_s) == "max":
+            if not stop.is_set():
+                on_timeout("max", now - started)
             return
-        on_timeout(kind, now - started)
-        return
+        try:
+            cpu_active = False
+            cpu = runner_tree_cpu_times(pid)
+            if cpu is not None and previous_cpu is not None:
+                # Exited children cannot cancel out CPU gained by still-running children.
+                if sum(max(0.0, used - previous_cpu.get(identity, 0.0))
+                       for identity, used in cpu.items()) >= BUSY_CPU_SECONDS:
+                    last_busy_at = now
+                    cpu_active = True
+            previous_cpu = cpu
+            if dispatch_queue.is_pending(run_id):
+                # 排队等冷却/空槽期间不消耗活跃执行空闲预算；出槽瞬间保有完整 idle_s 窗口。
+                last_busy_at = now
+                if decide_timeout(now, started, last_busy_at, idle_s, max_s) != "max":
+                    consecutive_errors = 0
+                    continue
+                kind = "max"
+            else:
+                file_activity = activity_epoch(run_dir)
+                file_advanced = file_activity is not None and (
+                    last_file_activity is None or file_activity > last_file_activity
+                )
+                if file_activity is not None:
+                    last_file_activity = file_activity
+                if cpu_active or file_advanced:
+                    runs_store.touch_heartbeat(run_id, at=now)
+                activity = max((value for value in (file_activity, last_busy_at) if value is not None),
+                               default=None)
+                kind = decide_timeout(now, started, activity, idle_s, max_s)
+                if kind is None:
+                    consecutive_errors = 0
+                    continue
+            consecutive_errors = 0
+            if stop.is_set():
+                return
+            on_timeout(kind, now - started)
+            return
+        except (OSError, sqlite3.Error) as exc:
+            consecutive_errors += 1
+            print(f"guanjia: watchdog tick error ({consecutive_errors}/5) for {run_id}: {type(exc).__name__}: {redact(str(exc))}",
+                  file=sys.stderr, flush=True)
+            if consecutive_errors >= 5:
+                raise
 
 
 def _category_of(outcome) -> str:
@@ -613,9 +630,11 @@ class _OrderRunner:
                 or receipt.get("localModelRefusal") is True
             )
         )
+        local_policy_refusal = receipt.get("error_code") == "E_AUTO_REFRESH_DISABLED"
         if (category in (CATEGORY_ACCOUNT_UNAVAILABLE, CATEGORY_MODEL_UNAVAILABLE,
                          CATEGORY_RATE_LIMITED, CATEGORY_TRANSIENT)
-                and not local_model_refusal):
+                and not local_model_refusal
+                and not local_policy_refusal):
             dispatch_queue.record_outcome(
                 self.backend, account, category=category, model=model, retry_after_s=outcome.retry_after_s,
                 reset_at=outcome.reset_at, reason=_outcome_reason(outcome, receipt), model_scoped=model_limited,
@@ -694,7 +713,12 @@ class _OrderRunner:
         try:
             while not runs_store.cancel_requested(run_id):
                 run_control.check()
-                override_model = self.order.get("model") if self.order.get("explicitModel") is True else None
+                inherited_model = self.order.get("model") if self.order.get("nativeSessionId") else None
+                override_model = (
+                    self.order.get("model")
+                    if self.order.get("explicitModel") is True
+                    else inherited_model
+                )
                 decision = dispatch_queue.repick_slot(
                     run_id, excluded_accounts=excluded, excluded_backends=excluded_backends, acquire_if_absent=True,
                     pinned_backend=pinned_backend, pinned_account=bound, preferred_account=next_model_account,

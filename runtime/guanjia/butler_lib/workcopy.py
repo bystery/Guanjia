@@ -225,9 +225,12 @@ def _remove(directory: Path, repository: Path | None = None) -> None:
         probe = _git(task, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
         common = probe.stdout.decode("utf-8", "replace").strip() if probe.returncode == 0 else ""
         if common and Path(common).is_dir():
-            _remove_worktree(directory, task, f"--git-dir={common}")
+            lock_target = repository if (repository is not None and repository.is_dir()) else Path(common).parent
+            with _project_write_lock(lock_target):
+                _remove_worktree(directory, task, f"--git-dir={common}")
     elif repository is not None and repository.is_dir():
-        _remove_worktree(repository, task)
+        with _project_write_lock(repository):
+            _remove_worktree(repository, task)
     if directory.is_dir():
         rmtree_force(directory)
 
@@ -426,7 +429,7 @@ class Workspace:
         delivery = {
             "path": str(self.source),
             "taskDiffFile": str(patch),
-            "taskSummary": self._diff(base, task, "--stat").stdout.decode("utf-8").rstrip("\n"),
+            "taskSummary": self._diff(base, task, "--stat").stdout.decode("utf-8", "replace").rstrip("\n"),
             "changedFiles": changed_files,
         }
         if not accepted:
@@ -494,12 +497,14 @@ def abandon(order: dict, run_dir: Path, *, conn=None) -> dict | None:
             cleanup = _release(directory, order["runId"], conn=conn)
             return {"cleanup": cleanup} if cleanup is not None else None
         workspace = Workspace(order)
+        delivery = None
         try:
             delivery = workspace.settle(workspace.baseline.read_text(encoding="ascii"), run_dir, accepted=False)
         finally:
-            cleanup = workspace.release_after_run(conn=conn)
-        if cleanup is not None:
-            delivery["cleanup"] = cleanup
+            if delivery is not None:
+                cleanup = workspace.release_after_run(conn=conn)
+                if cleanup is not None:
+                    delivery["cleanup"] = cleanup
         return delivery
 
 

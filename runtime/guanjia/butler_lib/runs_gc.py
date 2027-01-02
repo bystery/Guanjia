@@ -211,8 +211,14 @@ def _delete_run_record(conn, run_id: str, previous_row) -> bool:
 def collect_garbage(runs_root, *, older_than_days: float = 1, dry_run: bool = False,
                     force_temp: bool = False) -> dict:
     """回收满足安全条件的已定态 run、关联 managed-sessions 及可弃临时产物（按 cap 分批）。"""
-    with file_lock(runtime_config.data_dir() / "locks" / "runs-gc.lock"):
-        return _collect_garbage(runs_root, older_than_days, dry_run, force_temp)
+    try:
+        with file_lock(runtime_config.data_dir() / "locks" / "runs-gc.lock", timeout_s=5.0):
+            return _collect_garbage(runs_root, older_than_days, dry_run, force_temp)
+    except TimeoutError:
+        return {"examined": 0, "removed": 0, "wouldRemove": 0,
+                "removedSessions": 0, "wouldRemoveSessions": 0,
+                "kept": 0, "examples": [], "dryRun": bool(dry_run),
+                "errors": 0, "deferred": 1, "skippedLockBusy": True}
 
 
 def _collect_garbage(runs_root, older_than_days: float, dry_run: bool, force_temp: bool) -> dict:
@@ -689,7 +695,8 @@ def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
     if (not isinstance(last_housekeeping, (int, float))
             or now - last_housekeeping >= HOUSEKEEPING_MIN_INTERVAL_SECONDS):
         housekeeping_report = _run_housekeeping(now, runs_root, dry_run)
-        last_housekeeping = now
+        if not dry_run and not (housekeeping_report or {}).get("skippedLockBusy"):
+            last_housekeeping = now
     if housekeeping_report is not None:
         result["housekeeping"] = housekeeping_report
     summary = {key: result.get(key) for key in
@@ -699,7 +706,7 @@ def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
         "scopeVersion": GC_SCOPE_VERSION,
         "lastTriggerAt": now,
         "lastTriggerAtIso": now_iso(),
-        "dryRunCount": dry_runs + 1,
+        "dryRunCount": dry_runs + (0 if result.get("skippedLockBusy") else 1),
         "lastMode": "dry-run" if dry_run else "delete",
         "lastHousekeepingAt": last_housekeeping,
         "lastResult": summary,
@@ -716,8 +723,10 @@ def maybe_auto_collect(runs_root, *, now: float | None = None) -> dict | None:
 def _run_housekeeping(now: float, runs_root: Path, dry_run: bool) -> dict:
     try:
         data_dir = runtime_config.data_dir()
-        with file_lock(data_dir / "locks" / "runs-gc.lock"):
+        with file_lock(data_dir / "locks" / "runs-gc.lock", timeout_s=5.0):
             return housekeeping.run_housekeeping(data_dir, runs_root, now=now, dry_run=dry_run)
+    except TimeoutError:
+        return {"dryRun": bool(dry_run), "errors": 0, "removed": 0, "wouldRemove": 0, "skippedLockBusy": True}
     except Exception as exc:
         traceback.print_exc(file=sys.stderr)
         return {"dryRun": bool(dry_run), "removed": 0, "errors": 1,

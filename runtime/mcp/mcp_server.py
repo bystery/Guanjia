@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -13,13 +14,13 @@ import traceback
 import webbrowser
 from functools import partial
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 _GUANJIA_DIR = Path(__file__).resolve().parents[1] / "guanjia"
 if _GUANJIA_DIR.is_dir() and str(_GUANJIA_DIR) not in sys.path:
     sys.path.insert(0, str(_GUANJIA_DIR))
 
-from butler_lib import db, dispatch_queue, host_links, recovery, runs_gc, runtime_config, setup_probe
+from butler_lib import db, dispatch_queue, host_links, readiness as executor_readiness, recovery, runs_gc, runtime_config, setup_probe
 from butler_lib.secrets import redact
 from butler_lib.backends import REGISTRY
 from butler_lib.jsonrpc import response as _resp, serve
@@ -294,7 +295,7 @@ def guides_summary() -> dict:
 
 def _dispatchable_backends_snapshot() -> list[str]:
     snap = dispatch_queue.snapshot()
-    rows = mcp_tools_query._all_backend_readiness(snap)
+    rows = executor_readiness.all_backend_readiness(snap)
     return [name for name, _, rd in rows if rd["state"] == "ready"]
 
 
@@ -398,6 +399,8 @@ def _handle(req: dict):
             return _resp(rid, {"prompts": []})
         return _resp(rid, {"prompts": guides.list_prompts(worker_role=_is_worker_role())})
     if method == "prompts/get":
+        if _is_host_disconnected():
+            return _resp(rid, error={"code": -32602, "message": "当前宿主已在管家面板断开连接"})
         name = str(params.get("name") or "") if isinstance(params, dict) else ""
         arguments = params.get("arguments") if isinstance(params, dict) else None
         try:
@@ -420,8 +423,16 @@ def _start_fixed_panel():
         _log("配置面板未启动，MCP 工具仍可使用。可用 GUANJIA_PICKER_PORT 指定其他端口。", exc)
         return None
     with _context.local_picker_lock:
+        previous = _context.local_picker
         _context.local_picker = picker
-    _log(f"panel at {picker.url}{'（复用既有实例）' if reused else ''}")
+    same_reused = (
+        reused
+        and previous is not None
+        and previous.key is None
+        and getattr(previous, "url", None) == picker.url
+    )
+    if not same_reused:
+        _log(f"panel at {picker.url}{'（复用既有实例）' if reused else ''}")
     return picker.url
 
 
@@ -449,6 +460,16 @@ def _open_panel_url(url: str) -> dict:
     return open_panel_app(url)
 
 
+def _default_launcher() -> Path | None:
+    candidate = Path(__file__).resolve().parents[2] / "bin" / "launch_mcp.py"
+    return candidate if candidate.is_file() else None
+
+
+def _module_workdir() -> Path:
+    repo_root = Path(__file__).resolve().parents[2]
+    return repo_root if (repo_root / "runtime").is_dir() else BASE_DIR.parent
+
+
 def create_desktop_shortcut(launcher: Path | None = None, *, desktop_dir: Path | None = None) -> dict:
     """Create a zero-console desktop .lnk shortcut that opens the Guanjia App panel."""
     if os.name != "nt":
@@ -458,16 +479,14 @@ def create_desktop_shortcut(launcher: Path | None = None, *, desktop_dir: Path |
 
     target = _gui_python_executable()
     if launcher is None:
-        candidate = BASE_DIR.parent / "bin" / "launch_mcp.py"
-        if candidate.is_file():
-            launcher = candidate
+        launcher = _default_launcher()
     if launcher is not None and Path(launcher).is_file():
         resolved = Path(launcher).resolve()
         args = f'-X utf8 "{resolved}" --panel-start'
         workdir = str(resolved.parents[1])
     else:
         args = "-X utf8 -m runtime.mcp.mcp_server --panel-start"
-        workdir = str(BASE_DIR.parent)
+        workdir = str(_module_workdir())
 
     icon_file = PICKER_PAGE.with_name("helm.ico")
     icon_location = f"{icon_file.resolve()},0" if icon_file.is_file() else f"{target},0"
@@ -575,10 +594,22 @@ def first_run_main() -> int:
     return 0
 
 
+def _configure_panel_logging() -> None:
+    root = logging.getLogger("butler_lib")
+    if not root.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        root.addHandler(handler)
+        root.setLevel(logging.INFO)
+        root.propagate = False
+
+
 def panel_main(*, open_browser: bool = True) -> int:
     _ensure_stdio_streams()
-    setup_probe.run(apply=True)
+    _configure_panel_logging()
     picker, reused = LocalPicker.attach_or_create(PICKER_PAGE, picker_actions(_context), standalone=True)
+    if not reused:
+        Thread(target=lambda: setup_probe.run(apply=True), name="guanjia-panel-probe", daemon=True).start()
     print(f"管家面板已启动：{picker.url}" if not reused else f"复用管家面板：{picker.url}", flush=True)
     if open_browser and os.environ.get("GUANJIA_PANEL_NO_OPEN") != "1":
         _open_panel_url(picker.url)
@@ -603,8 +634,10 @@ def panel_start(launcher: Path | None = None, *, open_browser: bool = True) -> i
             _open_panel_url(url)
         return 0
     program = _gui_python_executable()
-    if launcher is not None:
-        cmd = [str(program), "-X", "utf8", str(launcher), "--panel-daemon"]
+    if launcher is None:
+        launcher = _default_launcher()
+    if launcher is not None and Path(launcher).is_file():
+        cmd = [str(program), "-X", "utf8", str(Path(launcher).resolve()), "--panel-daemon"]
     else:
         cmd = [str(program), "-X", "utf8", "-m", "runtime.mcp.mcp_server", "--panel-daemon"]
     log_path = runtime_config.data_dir() / "panel.log"
@@ -674,6 +707,7 @@ def autostart_command(launcher: Path) -> str:
 
 def autostart_manage(action: str, launcher: Path) -> int:
     """管理 Windows 当前用户开机自启（HKCU\\...\\Run）。"""
+    _ensure_stdio_streams()
     if os.name != "nt":
         raise RuntimeError("当前仅支持 Windows 开机自启")
     import winreg
@@ -705,26 +739,57 @@ def autostart_manage(action: str, launcher: Path) -> int:
 
 
 def _maintain_runs(stop: Event, start_panel: bool) -> None:
-    tasks = (recovery.settle_runs, recovery.reconcile_uncertain_web_runs, runs_gc.maybe_auto_collect)
+    global _last_panel_check_at
+    if not stop.is_set():
+        try:
+            setup_probe.run(apply=True)
+        except OSError as exc:
+            _log(f"installation probe: {type(exc).__name__}: {exc}")
+    if start_panel and not stop.is_set():
+        _last_panel_check_at = time.monotonic()
+        _start_fixed_panel()
+    fast_tasks = (recovery.settle_runs, recovery.reconcile_uncertain_web_runs)
+    gc_lock = Lock()
+
+    def _run_gc_async(runs_root: Path) -> None:
+        if not gc_lock.acquire(blocking=False):
+            return
+        try:
+            runs_gc.maybe_auto_collect(runs_root)
+        except Exception:
+            _log(f"maintenance failed: runs_gc.maybe_auto_collect\n{traceback.format_exc()}")
+        finally:
+            gc_lock.release()
+
     while not stop.is_set():
         if start_panel:
             _ensure_fixed_panel()
-        for task in tasks:
+        runs_root = _context.runs_root()
+        for task in fast_tasks:
             if stop.is_set():
                 return
             try:
-                task(_context.runs_root())
+                task(runs_root)
             except Exception:
                 _log(f"maintenance failed: {task.__module__}.{task.__name__}\n{traceback.format_exc()}")
+        if not stop.is_set() and not gc_lock.locked():
+            Thread(target=_run_gc_async, args=(runs_root,), name="guanjia-runs-gc", daemon=True).start()
         if stop.wait(10):
             return
 
 
 def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
     global _last_panel_check_at
-    sys.stdin.reconfigure(encoding="utf-8")
-    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-    sys.stderr.reconfigure(encoding="utf-8", newline="\n")
+    if sys.stdin is not None and hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    if sys.stderr is None:
+        log_path = runtime_config.data_dir() / "panel.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        sys.stderr = log_path.open("a", encoding="utf-8", errors="replace")
+    elif hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", newline="\n")
     if launcher is not None:
         command = (sys.executable, "-X", "utf8", str(launcher))
         _context.runner_command = (*command, "--dispatch-worker")
@@ -739,31 +804,24 @@ def main(*, launcher: Path | None = None, start_panel: bool = True) -> int:
         with db.connect():
             pass
         _sync_live_host()
-        try:
-            setup_probe.run(apply=True)
-        except OSError as exc:
-            _log(f"installation probe: {type(exc).__name__}: {exc}")
-        if start_panel:
-            _last_panel_check_at = time.monotonic()
-            _start_fixed_panel()
         maintenance = Thread(target=_maintain_runs, args=(stop_maintenance, start_panel),
                              name="guanjia-recovery", daemon=True)
         maintenance.start()
         return serve(_handle, _log)
     finally:
         stop_maintenance.set()
-        if maintenance is not None:
-            maintenance.join()
-        if _registered_live_host:
-            try:
-                host_links.unregister_live(_registered_live_host)
-            except Exception:
-                pass
         with _context.local_picker_lock:
             picker = _context.local_picker
             _context.local_picker = None
         if picker is not None:
             picker.close()
+        if maintenance is not None:
+            maintenance.join(timeout=2.0)
+        if _registered_live_host:
+            try:
+                host_links.unregister_live(_registered_live_host)
+            except Exception:
+                pass
         _context.login_jobs.close()
 
 
@@ -782,6 +840,7 @@ def cli_main() -> int:
     if args.panel_stop:
         return panel_stop()
     if args.create_shortcut:
+        _ensure_stdio_streams()
         print(json.dumps(create_desktop_shortcut(), ensure_ascii=False), flush=True)
         return 0
     return main(start_panel=not args.no_panel)

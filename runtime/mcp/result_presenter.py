@@ -119,15 +119,19 @@ def _headline(status: str, summary: dict, chain: dict | None, obs: dict | None =
     if status == "cancelled":
         return f"{backend} 的任务已取消。"
     if status == "observation_unknown":
+        bname = backend_name(summary.get("backend"))
+        is_web = bool(bname and REGISTRY[bname].reply_only)
         if summary.get("error") == recovery.E_CANCEL_UNCONFIRMED:
-            return f"已请求停止 {backend}，但退出前未写回执，请继续查询同一 runId。"
+            return f"已请求停止 {backend}，但退出前未写回执，请核实后决定是否重派。"
         age = (obs or {}).get("nativeTurnAgeSeconds")
         if isinstance(age, (int, float)) and age > SILENCE_WORDING_SECONDS:
             text = f"{backend} 已 {age} 秒无进展，可能已中断"
             if (obs or {}).get("artifactsPresent"):
                 text += "；已有产物落盘，可验收或补跑"
-            return text + "。请查询同一 runId 核实，勿重派。"
-        return f"{backend} 执行终态未确认，请继续查询同一 runId，勿重派。"
+            return text + ("。请查询同一 runId 核实，勿重派。" if is_web else "。请核对工作区与日志后决定是否重派。")
+        if is_web:
+            return f"{backend} 网页端终态未确认，请继续查询同一 runId 等待对账，勿重派。"
+        return f"{backend} 派工进程已退出且无后台补证，请核对工作区改动与日志后决定是否重派。"
     if status == "failed":
         reason, action = _failure_view(summary.get("error"), (chain or {}).get("error"))
         return f"{backend} 未完成：{reason}。下一步：{action}"
@@ -156,7 +160,7 @@ def _with_owner(out: dict, order: dict, owner_mismatch) -> dict:
 
 
 def result_payload(ctx: McpContext, args: dict, *, auto_ack: bool = False) -> dict:
-    raw = str(require(args, "runId"))
+    raw = require(args, "runId")
     root = ctx.runs_root()
     run_id, order, bad = resolve_run_id(root, raw)
     if bad is not None:
@@ -277,6 +281,12 @@ def result_for_run(
             if "日志" in action:
                 action = f"{action}（本任务目录：{run_dir}）"
             out["userAction"] = action
+        elif status == "observation_unknown":
+            bname_unk = backend_name(out["summary"].get("backend"))
+            if bname_unk and REGISTRY[bname_unk].reply_only:
+                out["userAction"] = "网页端可能仍在生成，稍后继续查询同一 runId 等待自动对账"
+            else:
+                out["userAction"] = f"本地 CLI 孤儿不会自动补证；请核对工作区改动与日志（{run_dir}），确认后可重新派工"
         if read_error := native.get("partialReplyReadError"):
             partial = _preview_fields(run_dir / NATIVE_REPLY_FILENAME, reply or "", read_error)
         else:
@@ -332,11 +342,37 @@ def _resolve_reply_file(run_dir: Path, reply: str) -> str | None:
     return None
 
 
+def _dedupe_full_payload(payload: dict) -> dict:
+    """Avoid repeating multi-kilobyte reply/receipt bodies across top-level, receipt, and chain_result."""
+    out = dict(payload)
+    top_reply = out.get("reply")
+    receipt = out.get("receipt")
+    if isinstance(receipt, dict):
+        slim_rcpt = dict(receipt)
+        if top_reply and slim_rcpt.get("reply") == top_reply:
+            slim_rcpt.pop("reply", None)
+        attempts = slim_rcpt.get("attempts")
+        if isinstance(attempts, list) and top_reply:
+            slim_rcpt["attempts"] = [
+                ({k: v for k, v in att.items() if k != "reply"}
+                 if isinstance(att, dict) and att.get("reply") == top_reply else att)
+                for att in attempts
+            ]
+        out["receipt"] = slim_rcpt
+    chain = out.get("chain_result")
+    if isinstance(chain, dict):
+        slim_chain = {k: v for k, v in chain.items() if k != "receipt"}
+        if top_reply and slim_chain.get("reply") == top_reply:
+            slim_chain.pop("reply", None)
+        out["chain_result"] = slim_chain
+    return out
+
+
 def slim_result(payload: dict, *, full: bool = False) -> dict:
     if payload.get("isError") is True:
         return payload
     if full:
-        return dict(payload)
+        return _dedupe_full_payload(payload)
     status = payload.get("status")
     if not status:
         raise ValueError(f"result_presenter.slim_result: missing status in payload: {sorted(payload)}")
@@ -377,10 +413,16 @@ def slim_result(payload: dict, *, full: bool = False) -> dict:
             out["acceptance"] = {"errors": acceptance["errors"]}
             if acceptance.get("diagnosticsFile"):
                 out["acceptance"]["diagnosticsFile"] = acceptance["diagnosticsFile"]
+        limit = _reply_preview_chars()
         for key in ("reply", "replyFile", "artifacts", "failureContext", "workspace", "attempts",
                     "runnerLog", "partialReplyReadError", "warnings", "diagnostics", "browserEvidenceDir"):
             if payload.get(key):
-                out[key] = payload[key]
+                val = payload[key]
+                if key == "reply" and isinstance(val, str) and len(val) > limit:
+                    out["reply"] = val[:limit] + "…"
+                    out["replyTruncated"] = True
+                else:
+                    out[key] = val
         if payload.get("reason"):
             out["reason"] = payload["reason"]
         if payload.get("userAction"):
@@ -389,6 +431,9 @@ def slim_result(payload: dict, *, full: bool = False) -> dict:
             out["childrenSummary"] = payload["childrenSummary"]
         return out
     out = {"status": status}
+    err_code = payload.get("errorCode") or (payload.get("summary") or {}).get("error")
+    if err_code:
+        out["errorCode"] = err_code
     if payload.get("headline"):
         out["headline"] = payload["headline"]
     if payload.get("userAction"):

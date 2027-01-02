@@ -89,9 +89,11 @@ def _execute(order: dict, directory, *, on_launch, on_wait) -> dict:
             exc.workspace = workspace_result
         raise
     finally:
-        if base is not None:
+        # Only remove the workcopy once settle() has succeeded (or produced workspace_result);
+        # if settle() itself raised before writing task.diff, preserve the directory for recovery.
+        if base is not None and workspace_result is not None:
             cleanup = workspace.release_after_run()
-            if cleanup is not None and workspace_result is not None:
+            if cleanup is not None:
                 workspace_result["cleanup"] = cleanup
 
 
@@ -134,9 +136,15 @@ def run(run_id: str, *, on_launch=None, on_wait=None, use_watchdog=False) -> dic
             raise
         finally:
             control.stop.set()
-            if watcher is not None:
-                watcher.result()
-            control.close()
+            try:
+                if watcher is not None:
+                    try:
+                        watcher.result()
+                    except Exception:
+                        print(f"guanjia: watchdog failed for {run_id}:\n{redact(traceback.format_exc())}",
+                              file=sys.stderr, end="")
+            finally:
+                control.close()
 
 
 def main(argv: list) -> int:

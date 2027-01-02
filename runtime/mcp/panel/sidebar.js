@@ -123,15 +123,9 @@ async function probeB(target = null) {
   syncRefreshButton();
   try {
     const quotaTask = isWeb ? Promise.resolve(null) : call("quota-refresh-all", { backend: target });
-    const probeTask = call("probe", { apply: true, backend: target }).then(async probeResult => {
+    const probeTask = call("probe", { apply: true, backend: target }).then(probeResult => {
       for (const info of probeResult.paths || []) bPaths.set(info.key, info);
-      const next = await call("init", { backend: target });
-      adoptExecutors(next.executors || []);
-      if (next.readiness?.length) {
-        readinessRows = [...readinessRows.filter(row => !next.readiness.some(entry => entry.id === row.id)), ...next.readiness];
-      }
-      probed.add(target);
-      renderSidebar();
+      return probeResult;
     }).catch(err => ({ _probeError: err }));
     const quotaResult = await quotaTask.catch(err => ({ _error: err }));
     for (const key of enabledKeys) testingAccounts.delete(key);
@@ -141,6 +135,14 @@ async function probeB(target = null) {
     }
     const probeOut = await probeTask;
     if (probeOut?._probeError) throw probeOut._probeError;
+    // Fetch readiness after quota-refresh-all settles so newly skipped/invalid accounts reflect immediately.
+    const next = await call("init", { backend: target });
+    adoptExecutors(next.executors || []);
+    if (next.readiness?.length) {
+      readinessRows = [...readinessRows.filter(row => !next.readiness.some(entry => entry.id === row.id)), ...next.readiness];
+    }
+    probed.add(target);
+    renderSidebar();
     await refreshQueue();
     if (backend.value === target) {
       await loadModels(true, true);
@@ -225,6 +227,7 @@ for (const target of [webCards, cliCards]) {
         accessState.allowed = applyPendingAccess(accessCommitted);
         if (result.readiness) readinessRows = result.readiness;
         renderSidebar();
+        void refreshQueue();
       } catch (err) {
         for (const [k, entry] of sent) {
           if (accessPending.get(k)?.seq === entry.seq) accessPending.delete(k);

@@ -3,10 +3,68 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import json
 import os
 import sys
 import webbrowser
 from pathlib import Path
+
+from .process_identity import create_time, is_alive
+from .runtime_config import data_dir
+from .storage import write_json
+
+
+def _window_record_path() -> Path:
+    return data_dir() / "panel-window.json"
+
+
+def _read_window_record() -> dict | None:
+    path = _window_record_path()
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def focus_existing_window() -> bool:
+    """Bring an already-running Helm frameless window to the foreground; return True if focused."""
+    if os.name != "nt":
+        return False
+    rec = _read_window_record()
+    if not rec:
+        return False
+    pid = rec.get("pid")
+    created = rec.get("created")
+    hwnd = rec.get("hwnd")
+    if (
+        type(pid) is not int
+        or type(created) is not int
+        or type(hwnd) is not int
+        or hwnd <= 0
+        or not is_alive(pid, created)
+    ):
+        _window_record_path().unlink(missing_ok=True)
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        if not user32.IsWindow(wt.HWND(hwnd)):
+            _window_record_path().unlink(missing_ok=True)
+            return False
+        owner_pid = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(owner_pid))
+        if owner_pid.value != pid:
+            _window_record_path().unlink(missing_ok=True)
+            return False
+        if user32.IsIconic(wt.HWND(hwnd)):
+            user32.ShowWindow(wt.HWND(hwnd), 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(wt.HWND(hwnd), 5)  # SW_SHOW
+        user32.BringWindowToTop(wt.HWND(hwnd))
+        user32.SetForegroundWindow(wt.HWND(hwnd))
+        return True
+    except Exception:
+        return False
 
 
 def has_frameless_host() -> bool:
@@ -168,8 +226,6 @@ def run_frameless_window(url: str, *, title: str = "Helm", icon_path: Path | Non
             self.resize(1180, 780)
             self.setMinimumSize(640, 520)
 
-            from .runtime_config import data_dir
-
             storage_dir = data_dir() / "panel-webview-profile"
             storage_dir.mkdir(parents=True, exist_ok=True)
             profile = QWebEngineProfile("helm-panel", self)
@@ -194,8 +250,23 @@ def run_frameless_window(url: str, *, title: str = "Helm", icon_path: Path | Non
     window = _HelmWindow()
     app.installEventFilter(_ResizeFilter(window))
     window.show()
-    _apply_win11_frame(int(window.winId()))
-    return app.exec()
+    hwnd = int(window.winId())
+    _apply_win11_frame(hwnd)
+    record_path = _window_record_path()
+    record_doc: dict | None = None
+    pid = os.getpid()
+    created = create_time(pid)
+    if created is not None and hwnd > 0:
+        record_doc = {"pid": pid, "created": created, "hwnd": hwnd, "url": url}
+        try:
+            write_json(record_path, record_doc)
+        except OSError:
+            record_doc = None
+    try:
+        return app.exec()
+    finally:
+        if record_doc is not None and _read_window_record() == record_doc:
+            record_path.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:

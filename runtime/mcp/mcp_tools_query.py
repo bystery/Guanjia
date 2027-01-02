@@ -150,14 +150,22 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, *, diag: 
                 "SELECT * FROM runs",
                 [("cwd", "cwd", cwd)],
                 order_by="created_at DESC",
-                limit=journal_limit,
+                limit=None,
+                predicate=lambda row: ctx.record_visible(runs_store.order_of(row), scope),
                 row_key="run_id",
                 sort_key=lambda row: row["created_at"],
             )
-        journal = [{"runId": row["run_id"], "requestId": row["request_id"], "backend": row["backend"],
-                    "recorded_at": datetime.fromtimestamp(row["created_at"]).astimezone().isoformat(),
-                    "goalSummary": _short_goal(goal_summary(row["goal"]))} for row in rows
-                   if ctx.record_visible(runs_store.order_of(row), scope)]
+        visible_rows = rows[:journal_limit]
+        journal = [{
+            "runId": row["run_id"],
+            "requestId": row["request_id"],
+            "backend": row["backend"],
+            "state": row["state"],
+            "accepted": bool(row["accepted"]) if row["accepted"] is not None else None,
+            **({"errorCode": row["error_code"]} if row["error_code"] else {}),
+            "recorded_at": datetime.fromtimestamp(row["created_at"]).astimezone().isoformat(),
+            "goalSummary": _short_goal(goal_summary(row["goal"])),
+        } for row in visible_rows]
     queue_snapshot = dispatch_queue.snapshot()
     backends = []
     for name, status, rd in executor_readiness.all_backend_readiness(queue_snapshot):
@@ -187,15 +195,19 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, *, diag: 
         backends.append(row)
     ready_rows = [r for r in backends if r["readiness"]["state"] == "ready"]
     pending_rows = [r for r in backends if r["readiness"]["state"] in ("blocked", "unverified")]
+    permitted_pending = [r for r in pending_rows if r["sessionPermitted"]]
     session_allowed = session_access.read_allowed()
-    next_action = None
-    if pending_rows:
-        rd0 = pending_rows[0]["readiness"]
-        next_action = {
-            "backend": pending_rows[0]["name"],
+
+    def _next_action_from(rows_list: list[dict]) -> dict | None:
+        if not rows_list:
+            return None
+        rd0 = rows_list[0]["readiness"]
+        return {
+            "backend": rows_list[0]["name"],
             **({"action": rd0["userAction"]} if rd0.get("userAction") else {}),
             **({"command": rd0["command"]} if rd0.get("command") else {}),
         }
+
     if isinstance(session_allowed, list) and not session_allowed:
         summary = {
             "usable": False,
@@ -204,14 +216,15 @@ def _full_status_payload(ctx: McpContext, args: dict, runs_root: Path, *, diag: 
         }
     elif ready_rows:
         headline = f"{len(ready_rows)} 个执行者可直接派工"
-        if pending_rows:
-            headline += f"，{len(pending_rows)} 个待处理"
-        summary = {"usable": True, "headline": headline, **({"nextAction": next_action} if next_action else {})}
+        if permitted_pending:
+            headline += f"，{len(permitted_pending)} 个已勾选执行者待处理"
+        summary = {"usable": True, "headline": headline}
     else:
+        next_action = _next_action_from(permitted_pending) or _next_action_from(pending_rows)
         summary = {
             "usable": False,
             "headline": "暂无可直接派工的执行者",
-            "nextAction": next_action if pending_rows else f"打开 Web 配置台（{runtime_config.panel_url()}）完成执行者与账号配置",
+            "nextAction": next_action or f"打开 Web 配置台（{runtime_config.panel_url()}）完成执行者与账号配置",
         }
     out = {
         "summary": summary,
@@ -358,10 +371,21 @@ def _tool_wait(ctx: McpContext, args: dict) -> dict:
         return {**slim, "terminal": False}
     if row is not None and row["finished_at"] is not None:
         return {**slim, "runId": run_id, "terminal": True}
-    if payload.get("status") in ("ok", "failed", "cancelled") or "error" in slim:
-        return {**slim, "terminal": True}
+    if payload.get("status") in ("ok", "failed", "cancelled", "observation_unknown") or "error" in slim:
+        return {**slim, "runId": run_id, "terminal": True}
     out = {"runId": run_id, "status": slim.get("status"), "terminal": False}
     for key in ("headline", "partialReplyReadError", "queuePosition"):
         if key in slim:
             out[key] = slim[key]
+    obs = payload.get("observation")
+    if isinstance(obs, dict):
+        for key in ("quietSeconds", "stalled"):
+            if obs.get(key) is not None:
+                out[key] = obs[key]
+    if row is not None:
+        start = row["started_at"] or row["created_at"]
+        if start:
+            out["elapsedSeconds"] = max(0, int(time.time() - start))
+    if payload.get("partialReplyChars"):
+        out["partialReplyChars"] = payload["partialReplyChars"]
     return out

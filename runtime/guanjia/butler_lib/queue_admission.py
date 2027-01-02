@@ -114,10 +114,10 @@ def stale_waiters(*, now: float | None = None) -> tuple:
             continue
         identity = (pid, created)
         if identity not in alive:
-            if pids is None and os.name != "nt":
+            if pids is None:
                 alive[identity] = is_alive(pid, created)
             else:
-                alive[identity] = (pids is None or pid in pids) and matches_creation(pid, created)
+                alive[identity] = (pid in pids) and matches_creation(pid, created)
         if not alive[identity]:
             stale.append(tuple(row[:5]))
     return tuple(stale)

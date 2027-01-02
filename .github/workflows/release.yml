@@ -1,0 +1,97 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override without leading v (optional, defaults to pyproject.toml)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run test suite and JS syntax checks
+        shell: pwsh
+        run: |
+          python -m pip install -e ".[dev]"
+          python -X utf8 -m pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $scripts = Get-ChildItem runtime/guanjia/bridges/*.mjs,runtime/guanjia/bridges/*.cjs,runtime/guanjia/drivers/*.mjs,runtime/mcp/panel/*.js
+          foreach ($script in $scripts) {
+            node --check $script.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Resolve and validate version
+        id: ver
+        shell: pwsh
+        run: |
+          $raw = Get-Content pyproject.toml -Raw
+          if ($raw -match '(?m)^version\s*=\s*"([^"]+)"') { $pkgVer = $Matches[1] } else { throw "No version in pyproject.toml" }
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_name }}".StartsWith("v")) {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+            if ($v -ne $pkgVer) {
+              throw "Tag version ($v) does not match pyproject.toml version ($pkgVer). Update pyproject.toml before tagging."
+            }
+          } elseif ("${{ inputs.version }}") {
+            $v = "${{ inputs.version }}".TrimStart("v")
+            if ($v -ne $pkgVer) {
+              throw "Input version ($v) does not match pyproject.toml version ($pkgVer). Update pyproject.toml before releasing."
+            }
+          } else {
+            $v = $pkgVer
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Windows installer and portable bundle
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-installer.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Verify built artifacts
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $setup = "dist/Helm-$v-x64-setup.exe"
+          $zip = "dist/Helm-$v-win-x64-portable.zip"
+          if (-not (Test-Path $setup)) { throw "Missing installer: $setup" }
+          if (-not (Test-Path $zip)) { throw "Missing portable zip: $zip" }
+          Get-Item $setup, $zip | Select-Object Name, Length
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: helm-windows-${{ steps.ver.outputs.version }}
+          path: |
+            dist/Helm-*-x64-setup.exe
+            dist/Helm-*-win-x64-portable.zip
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/Helm-*-x64-setup.exe
+            dist/Helm-*-win-x64-portable.zip

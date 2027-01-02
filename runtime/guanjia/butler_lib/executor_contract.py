@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -67,7 +68,10 @@ _ACCOUNT_AUTH_INVALID_CODES = frozenset({
 })
 
 # 明确判为"账号不可用"的原生错误码（各后端特有码由 Backend.account_unavailable_codes 注入）。
-_ACCOUNT_UNAVAILABLE_CODES = _ACCOUNT_AUTH_INVALID_CODES
+# E_AUTO_REFRESH_DISABLED 属于策略拒绝（不记 auth_invalid 12h 跳过）。
+_ACCOUNT_UNAVAILABLE_CODES = _ACCOUNT_AUTH_INVALID_CODES | frozenset({
+    "E_AUTO_REFRESH_DISABLED",
+})
 
 # 本轮未送达，执行者的能力或环境无法承接，不计入账号失败。
 _EXECUTOR_REFUSAL_CODES = frozenset({
@@ -184,12 +188,18 @@ def _reset_epoch(receipt: dict, now: float | None = None) -> float | None:
 
 
 def _reason(receipt: dict) -> str:
-    """从 error/detail/error_code 取一句可读原因，压成单行并限长 300。"""
+    """从 error/detail/error_code 取一句可读原因，剥离堆栈帧并压成单行限长 300。"""
     for key in _REASON_KEYS:
         value = receipt.get(key)
         if value is None:
             continue
-        text = " ".join(str(value).strip().split())
+        raw = str(value).strip()
+        if not raw:
+            continue
+        first_line = raw.splitlines()[0].strip()
+        cleaned = re.split(r"\s+at\s+\S+|\s+Qoder stderr:", first_line, maxsplit=1)[0].strip()
+        cleaned = re.sub(r"^Error:\s*", "", cleaned)
+        text = " ".join(cleaned.split())
         if text:
             return text[:_REASON_MAX_CHARS]
     return ""

@@ -16,6 +16,11 @@ def prepare_environment(runtime: Path, data_dir: Path, version: str) -> None:
     )
     if not os.environ.get("GUANJIA_RUNS_ROOT", "").strip():
         os.environ["GUANJIA_RUNS_ROOT"] = str(data_dir / "runs")
+    if not os.environ.get("GUANJIA_NODE", "").strip():
+        # Bundled Node.js inside the standalone Windows installer layout (<install>/node/node.exe).
+        bundled_node = runtime.parent.parent / "node" / "node.exe"
+        if bundled_node.is_file():
+            os.environ["GUANJIA_NODE"] = str(bundled_node)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -36,9 +41,10 @@ def main(argv: list[str] | None = None) -> int:
     is_autostart = argv == ["--autostart"] or (
         len(argv) == 2 and argv[0] == "--autostart" and argv[1] in ("on", "off", "status")
     )
-    if not is_autostart and argv not in ([], ["--probe"], ["--first-run"], ["--panel"], ["--panel-daemon"], ["--panel-start"], ["--panel-stop"], ["--create-shortcut"], ["--no-panel"]):
+    is_uninstall_cleanup = len(argv) == 2 and argv[0] == "--uninstall-cleanup" and bool(argv[1].strip())
+    if not is_autostart and not is_uninstall_cleanup and argv not in ([], ["--probe"], ["--first-run"], ["--panel"], ["--panel-daemon"], ["--panel-start"], ["--panel-stop"], ["--create-shortcut"], ["--no-panel"]):
         print(
-            "usage: python launch_mcp.py [--probe | --first-run | --panel | --panel-daemon | --panel-start | --panel-stop | --create-shortcut | --autostart {on,off,status} | --no-panel]",
+            "usage: python launch_mcp.py [--probe | --first-run | --panel | --panel-daemon | --panel-start | --panel-stop | --create-shortcut | --autostart {on,off,status} | --uninstall-cleanup <install_dir> | --no-panel]",
             file=sys.stderr,
         )
         return 2
@@ -53,6 +59,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if argv == ["--first-run"]:
         return mcp_server.first_run_main()
+
+    if is_uninstall_cleanup:
+        from butler_lib import host_links
+
+        target_dir = Path(argv[1]).expanduser()
+        mcp_server.panel_stop()
+        mcp_server.autostart_manage("off", Path(__file__).resolve())
+        res = host_links.uninstall_cleanup_for_install(target_dir)
+        print(json.dumps(res, ensure_ascii=False), flush=True)
+        return 0
 
     if argv == ["--create-shortcut"]:
         res = mcp_server.create_desktop_shortcut(Path(__file__).resolve())

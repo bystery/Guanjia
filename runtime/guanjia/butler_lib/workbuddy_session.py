@@ -7,6 +7,7 @@ import logging
 import os
 import queue
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -381,19 +382,26 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
                     requestAccepted=False,
                     **reply_fields("", "none", False, stream_chars=0),
                 )
+            elif not result_reply and receipt.get("reply", "").strip().lower() in ("401 unauthorized", "unauthorized"):
+                receipt.update(**reply_fields("", "none", False, stream_chars=0))
         if not accepted and not cancelled and transport and (tail := transport.stderr_preview()):
             receipt["stderr_tail"] = tail[-600:]
         if not cancelled:
-            business = terminal_business_fields(result, work_started=tool_used or bool(stream_text))
-            if business:
-                receipt.update(business)
-                accepted = False
+            if not accepted and receipt.get("error_code") != "E_ACCOUNT_AUTH_REQUIRED":
+                business = terminal_business_fields(result, work_started=tool_used or bool(stream_text))
+                if business:
+                    receipt.update(business)
+                    accepted = False
+                    if receipt.get("dispatchState") == "completed":
+                        receipt["dispatchState"] = "failed"
             if tool_used:
                 receipt["hasSideEffect"] = True
         state = receipt["dispatchState"]
-        # 非 success 且非取消的 result subtype 是已确认的原生失败终态，不是 unknown。
-        native_failed = bool(result.get("subtype") and result.get("subtype") != "success"
-                             and not _cancel_terminal(result.get("subtype")))
+        # 非 success 或 is_error=True 且非取消的 result 是已确认的原生失败终态，不是 unknown。
+        native_failed = bool(
+            (result.get("is_error") is True or (result.get("subtype") and result.get("subtype") != "success"))
+            and not _cancel_terminal(result.get("subtype"))
+        )
         execution_status = ("completed" if accepted else "not_sent" if state == "not_sent"
                             else "failed" if (cancelled or native_failed or state == "failed") else "unknown")
         if accepted:
@@ -440,4 +448,14 @@ def _run_turn(command: list, env: dict, prompt: str, cwd: Path, run_dir: Path, p
         finally:
             config.unlink(missing_ok=True)
 
-    return _archive_turn()
+    receipt = _archive_turn()
+    if (resume is None and not receipt.get("accepted")
+            and (receipt.get("dispatchState") == "not_sent"
+                 or receipt.get("error_code") == "E_ACCOUNT_AUTH_REQUIRED")):
+        # Fast-fail on a brand-new managed session: clean up bulky marketplace/plugin
+        # caches downloaded by WorkBuddy CLI before 401 so they don't bloat disk.
+        for sub in ("plugins/marketplaces", "plugins/cache"):
+            target = home / sub
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target, ignore_errors=True)
+    return receipt

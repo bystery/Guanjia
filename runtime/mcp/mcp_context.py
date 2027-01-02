@@ -41,8 +41,14 @@ def wait_budget(seconds: int):
 
 def watch_command(script: str, *args) -> dict:
     watcher = Path(__file__).with_name(script)
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    program = pythonw if os.name == "nt" and pythonw.is_file() else Path(sys.executable)
+    exe = Path(sys.executable)
+    if os.name == "nt":
+        # Must use console python.exe (not pythonw.exe): GUI-subsystem executables return
+        # immediately in PowerShell/pwsh with empty stdout and get killed by Job Objects.
+        console_py = exe.with_name("python.exe")
+        program = console_py if console_py.is_file() else exe
+    else:
+        program = exe
     return {"program": str(program), "args": ["-X", "utf8", str(watcher), *map(str, args)]}
 
 
@@ -87,11 +93,12 @@ class McpContext:
         return session_access.owns(record, None) or session_access.owns(record, self.connection_scope)
 
     def located_run(self, args: dict, *, strict_owner: bool = False, **bad_extra) -> tuple[Path | None, str, dict | None]:
-        raw = str(require(args, "runId"))
+        raw = require(args, "runId")
         root = self.runs_root()
         run_id, order, error = resolve_run_id(root, raw)
         if error is not None:
-            return None, raw, {**error, **bad_extra}
+            fallback = raw.strip() if isinstance(raw, str) else str(raw)
+            return None, fallback, {**error, **bad_extra}
         mismatch = owner_mismatch(order, args)
         if mismatch and strict_owner:
             return None, run_id, {

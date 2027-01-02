@@ -71,7 +71,8 @@ class McpAndWorkflowTests(unittest.TestCase):
                 os.environ[key] = value
 
     def test_tools_list_visible_set(self):
-        tools = mcp_server._tools_for_host()
+        with patch.dict(os.environ, {"GUANJIA_HOOK_ROLE": ""}):
+            tools = mcp_server._tools_for_host()
         self.assertEqual(len(tools), 8)
         self.assertEqual({tool["name"] for tool in tools}, _VISIBLE_TOOLS)
 

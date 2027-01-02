@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
-from .accounts import http_refresh_allowed
+from .accounts import flag_enabled, http_refresh_allowed, load_pool
 from .storage import site_lock, write_json
 from .runtime_config import data_dir
 
@@ -67,20 +67,33 @@ def _source_signature(entry: dict) -> str:
     return digest.hexdigest()
 
 
+def _read_json_dict(path: Path) -> dict | None:
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _sync_config_from_source(config_path: Path, current: str, source_path: Path, budget_s: float) -> dict:
     try:
         auth_lock = site_lock(config_path.with_suffix(".guanjia-auth.lock"),
                               timeout_s=min(5.0, budget_s), poll_s=0.1)
         with auth_lock:
-            config = json.loads(config_path.read_text(encoding="utf-8"))
+            config = _read_json_dict(config_path)
+            if config is None:
+                return {"status": "authentication_required"}
             latest = token_from_config(json.dumps(config).encode())
-            source = json.loads(source_path.read_text(encoding="utf-8-sig"))
-            token = source["auth"]["accessToken"]
+            source = _read_json_dict(source_path)
+            auth = source.get("auth") if source is not None else None
+            token = auth.get("accessToken") if isinstance(auth, dict) else None
+            if not isinstance(token, str) or not token:
+                return {"status": "authentication_required"}
             if not latest or identity(latest) != identity(current) or identity(token) != identity(current):
                 return {"status": "identity_mismatch"}
             if _expired(token):
                 return {"status": "authentication_required"}
-            config["authentication"]["attributes"]["token"] = token
+            config.setdefault("authentication", {}).setdefault("attributes", {})["token"] = token
             write_json(config_path, config)
     except TimeoutError:
         return {"status": "unavailable", "reason": "auth_write_busy", "stage": "credential_refresh"}
@@ -96,7 +109,25 @@ def authentication_required(entry: dict) -> dict:
         pass
     return {"status": "authentication_required"}
 
-def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | None = None) -> dict:
+def _live_auto_refresh_allowed(entry: dict, backend_key: str) -> bool:
+    """Re-read live policy and pool entry from SQLite so stale snapshots cannot bypass switches."""
+    acct = entry.get("account")
+    target = entry
+    if isinstance(acct, str) and acct.strip():
+        try:
+            pool = load_pool(backend_key, include_disabled=True)
+        except Exception:
+            return False
+        if pool:
+            live = next((row for row in pool if row.get("account") == acct), None)
+            if live is None or live.get("enabled") is False:
+                return False
+            target = live
+    return http_refresh_allowed(target, backend=backend_key)
+
+
+def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | None = None,
+           allow_manual_refresh: bool = False) -> dict:
     """Return only credential status; tokens never leave this component.
 
     authSource is an existing, authorized JSON record with auth.accessToken and
@@ -119,22 +150,25 @@ def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | N
             return {"status": "identity_mismatch"}
         if not force:
             try:
-                cached = json.loads(_status_path(entry).read_text(encoding="utf-8"))
-                if cached.get("signature") == _source_signature(entry) and cached.get("retryAt", 0) > time.time():
+                cached = _read_json_dict(_status_path(entry))
+                if cached and cached.get("signature") == _source_signature(entry) and cached.get("retryAt", 0) > time.time():
                     return {"status": "authentication_required", "retryAt": cached["retryAt"]}
             except (OSError, ValueError, TypeError):
                 pass
         source_path = _source_path(entry)
-        allow_refresh = http_refresh_allowed(entry)
+        backend_key = "workbuddy_ai" if region == "global" else "workbuddy"
+        external_only = flag_enabled(entry.get("externalRefreshOnly"), False)
+        allow_refresh = (not external_only) if allow_manual_refresh else _live_auto_refresh_allowed(entry, backend_key)
         if not allow_refresh:
+            disabled_reason = {} if external_only else {"reason": "auto_refresh_disabled"}
             if source_path is None:
                 return ({"status": "ready", "refreshSupported": False}
                         if not force and not _expired(current)
-                        else {"status": "authentication_required", "refreshSupported": False})
-            source = json.loads(source_path.read_text(encoding="utf-8-sig"))
-            auth = source.get("auth")
+                        else {"status": "authentication_required", "refreshSupported": False, **disabled_reason})
+            source = _read_json_dict(source_path)
+            auth = source.get("auth") if source is not None else None
             if not isinstance(auth, dict) or not isinstance(auth.get("accessToken"), str):
-                return {"status": "authentication_required", "refreshSupported": False}
+                return {"status": "authentication_required", "refreshSupported": False, **disabled_reason}
             token = auth["accessToken"]
             if identity(current) != identity(token):
                 return {"status": "identity_mismatch"}
@@ -143,13 +177,15 @@ def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | N
                 and (claims(token).get("iat") or 0) >= (claims(current).get("iat") or 0)
             )
             if not needs_sync:
-                return {"status": "ready", "refreshSupported": False}
+                return {"status": "ready", "refreshSupported": not external_only}
             if _expired(token):
-                return {"status": "authentication_required", "refreshSupported": False}
+                return {"status": "authentication_required", "refreshSupported": not external_only, **disabled_reason}
+            if token == current:
+                return {"status": "ready", "refreshed": False, "refreshSupported": not external_only, "syncedFromSource": False}
             synced = _sync_config_from_source(config_path, current, source_path, _budget(5.0))
             if synced["status"] != "ready":
                 return synced
-            return {"status": "ready", "refreshed": False, "refreshSupported": False, "syncedFromSource": True}
+            return {"status": "ready", "refreshed": False, "refreshSupported": not external_only, "syncedFromSource": True}
         if not force and not _expired(current):
             return {"status": "ready", "refreshSupported": source_path is not None}
         if source_path is None:
@@ -160,8 +196,8 @@ def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | N
             refresh_lock = site_lock(source_path.with_suffix(".guanjia-refresh.lock"),
                                      timeout_s=min(8.0, _budget(8.0)), poll_s=0.1)
             with refresh_lock:
-                source = json.loads(source_path.read_text(encoding="utf-8-sig"))
-                auth = source.get("auth")
+                source = _read_json_dict(source_path)
+                auth = source.get("auth") if source is not None else None
                 if not isinstance(auth, dict) or not isinstance(auth.get("accessToken"), str):
                     return {"status": "authentication_required"}
                 token = auth["accessToken"]
@@ -169,6 +205,8 @@ def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | N
                     return {"status": "identity_mismatch"}
                 refreshed = False
                 if _expired(token) or (force and token == current):
+                    if not allow_manual_refresh and not _live_auto_refresh_allowed(entry, backend_key):
+                        return {"status": "authentication_required", "refreshSupported": True, "reason": "auto_refresh_disabled"}
                     refresh = auth.get("refreshToken")
                     if not isinstance(refresh, str) or not refresh or not refresh.isascii() or any(
                             char.isspace() for char in refresh):
@@ -184,6 +222,8 @@ def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | N
                         "Origin": origin, "Referer": origin + "/"})
                     with build_opener(NoRedirect()).open(request, timeout=_budget(8.0)) as response:
                         envelope = json.loads(response.read(1_000_001))
+                    if not isinstance(envelope, dict):
+                        return {"status": "authentication_required"}
                     data = envelope.get("data")
                     if envelope.get("code") != 0 or not isinstance(data, dict):
                         return {"status": "authentication_required"}

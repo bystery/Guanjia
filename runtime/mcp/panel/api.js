@@ -132,10 +132,11 @@ function setPage(page) {
 
 async function call(action, args = {}) {
   const timeout = action === "models" || (action === "init" && !args?.backend)
-    ? null
-    : action === "quota-refresh-all" ? 35000
+    ? 95000
+    : action === "quota-refresh-all" ? 60000
+    : action === "account-refresh-token" ? 45000
     : action === "init" ? 30000
-    : action === "login" ? 8000
+    : action === "login" ? 20000
     : 25000;
   if (!localKey) throw new Error("面板链接不完整。" + reopenHint);
   const controller = new AbortController();
@@ -145,7 +146,7 @@ async function call(action, args = {}) {
     controller.abort();
   }, timeout);
   try {
-    let response;
+    let response, data;
     try {
       response = await fetch("/api", {
         method: "POST",
@@ -153,12 +154,18 @@ async function call(action, args = {}) {
         body: JSON.stringify({ action, args }),
         signal: controller.signal,
       });
+      data = await response.json();
     } catch (err) {
       if (timedOut) throw new Error("请求超时，请稍后重试");
+      if (err instanceof SyntaxError) throw new Error("面板返回了无效响应，请重试");
       throw new Error("无法连接本机 Helm。" + reopenHint);
     }
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || data.error || "面板请求失败");
+    if (!response.ok) {
+      if (response.status === 403 && typeof pingPanelHealth === "function") {
+        void pingPanelHealth();
+      }
+      throw new Error(data.detail || data.error || "面板请求失败");
+    }
     return data;
   } finally {
     clearTimeout(timer);
@@ -198,6 +205,7 @@ function diagnosticText(row) {
     identity_mismatch: "账号身份不符",
     authentication: "登录状态未核实",
     credential_expired: "登录已过期",
+    auto_refresh_disabled: "已关闭自动刷新",
     credential_refresh_failed: "凭据续期失败",
     refresh_in_progress: "凭据正在刷新，请稍后重试",
     auth_write_busy: "认证写入繁忙，请稍后重试",

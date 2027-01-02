@@ -25,6 +25,7 @@ function bindStepper(rootId, getCommitted, onCommit) {
     button.addEventListener("click", () => {
       const base = parseValidStep(input.value) ?? getCommitted();
       const next = Math.max(1, base + Number(button.dataset.step));
+      if (next === base) return;
       writeStepper(rootId, next);
       onCommit(next);
     });

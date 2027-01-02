@@ -7,6 +7,7 @@ import os
 import secrets
 import subprocess
 import sys
+import time
 import traceback
 import urllib.request
 import webbrowser
@@ -41,6 +42,7 @@ def _panel_healthy(port: int) -> bool:
         if (type(pid) is not int or type(created) is not int
                 or not isinstance(probe, str) or not probe
                 or not is_alive(pid, created)):
+            endpoint.unlink(missing_ok=True)
             return False
     except (OSError, ValueError, TypeError, KeyError):
         return False
@@ -59,6 +61,7 @@ class _PanelServer(ThreadingHTTPServer):
     # 绑定同一端口（连接归属不定），会破坏“固定端口 + 占用即复用”的确定性。
     # 显式关闭，让第二次绑定如实抛 EADDRINUSE 走探测复用路径。
     allow_reuse_address = False
+    daemon_threads = True
 
 
 class _ReusedPicker:
@@ -119,9 +122,6 @@ class LocalPicker:
                     asset_sig = sig
                 return document, favicon
 
-        if page is not None:
-            _refresh_assets()
-
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
                 pass
@@ -140,7 +140,7 @@ class LocalPicker:
                 self.end_headers()
                 try:
                     self.wfile.write(content)
-                except ConnectionError:
+                except (ConnectionError, TimeoutError):
                     # Closing the browser can interrupt a pending snapshot response.
                     return
 
@@ -185,6 +185,7 @@ class LocalPicker:
                         raise ValueError
                     self.connection.settimeout(5)
                     body = json.loads(self.rfile.read(size))
+                    self.connection.settimeout(None)
                     if not isinstance(body, dict) or not isinstance(body.get("args"), dict):
                         raise ValueError
                     action = self_actions.get(body.get("action")) if isinstance(body.get("action"), str) else None
@@ -201,7 +202,6 @@ class LocalPicker:
                 except Exception:
                     detail = redact(traceback.format_exc())
                     logging.getLogger(__name__).error("Panel action %s crashed:\n%s", body.get("action"), detail)
-                    print(detail, file=sys.stderr, end="")
                     self._json(500, {"error": "管家内部错误；请重试，若持续出现请重新打开面板"})
                     return
                 self._json(400 if result.get("isError") else 200, result)
@@ -210,9 +210,11 @@ class LocalPicker:
         host = f"127.0.0.1:{self._server.server_port}"
         origin = f"http://{host}"
         self.url = f"{origin}/"
+        if page is not None:
+            _refresh_assets()
         self._endpoint_path: Path | None = None
         self._endpoint_doc: dict | None = None
-        if document is not None:
+        if document is not None and port != 0:
             pid = os.getpid()
             created = create_time(pid)
             if created is not None:
@@ -235,16 +237,20 @@ class LocalPicker:
     @classmethod
     def attach_or_create(cls, page: Path | None, actions: dict,
                          port: int | None = None, *, standalone: bool = False) -> tuple["_ReusedPicker | LocalPicker", bool]:
-        """固定端口接入：绑定成功返回 (LocalPicker, False)；端口被占且其上是健康
-        面板返回 (_ReusedPicker, True)；否则抛 RuntimeError（MCP 层如实上报，
-        不静默崩）。"""
+        """固定端口接入：端口已有健康面板直接复用 (_ReusedPicker, True)；否则绑定
+        返回 (LocalPicker, False)；并发启动竞态时短暂重试健康探测；否则抛 RuntimeError。"""
         resolved = panel_port(port)
+        url = panel_url(resolved)
+        if resolved != 0 and _panel_healthy(resolved):
+            return _ReusedPicker(url), True
         try:
             return cls(page, actions, resolved, standalone=standalone), False
         except OSError as exc:
-            url = panel_url(resolved)
-            if _panel_healthy(resolved):
-                return _ReusedPicker(url), True
+            for attempt in range(8):
+                if _panel_healthy(resolved):
+                    return _ReusedPicker(url), True
+                if attempt < 7:
+                    time.sleep(0.15)
             raise RuntimeError(
                 f"端口 {resolved} 绑定失败且其上没有健康的管家面板："
                 f"请检查 GUANJIA_PICKER_PORT 或释放该端口后重试") from exc
@@ -274,13 +280,14 @@ def _find_app_browser() -> Path | None:
     candidates: list[Path] = []
     pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
     pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
-    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+    local_app_raw = os.environ.get("LOCALAPPDATA", "").strip()
+    local_app = Path(local_app_raw) if local_app_raw else None
     # Prefer Chrome first: Chrome --app honors neutral grayscale titlebar prefs (avoiding Edge's forced light-blue titlebar).
     for base in (pf, pf86, local_app):
-        if str(base):
+        if base is not None:
             candidates.append(base / "Google" / "Chrome" / "Application" / "chrome.exe")
     for base in (pf86, pf, local_app):
-        if str(base):
+        if base is not None:
             candidates.append(base / "Microsoft" / "Edge" / "Application" / "msedge.exe")
     info = setup_probe.BROWSER_EXE.inspect(saved_paths())
     if info.get("verified") and info.get("value"):
@@ -349,6 +356,8 @@ def _launch_frameless_window(url: str) -> dict | None:
         return None
     from . import panel_window
 
+    if panel_window.focus_existing_window():
+        return {"opened": True, "focused": True, "mode": "frameless", "browser": "webview"}
     if not panel_window.has_frameless_host():
         return None
     exe = Path(sys.executable)

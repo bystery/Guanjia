@@ -7,8 +7,10 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import tomllib
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -19,6 +21,7 @@ from .runtime_config import data_dir
 _DISABLED_KEY = "host_links.disabled"
 _LIVE_PREFIX = "host_links.live:"
 _SERVER_NAME = "guanjia"
+_TOGGLE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,7 @@ def _specs() -> tuple[HostSpec, ...]:
             label="Qoder 国际版",
             config_rel=lambda h, _a: h / ".qoder" / "mcp.json",
             detect_paths=lambda h, _a: (h / ".qoder",),
+            mirror_rel=lambda h, _a: (h / ".qoder" / "settings.json",),
         ),
         HostSpec(
             id="qoderwork_cn",
@@ -96,8 +100,23 @@ def _specs() -> tuple[HostSpec, ...]:
         HostSpec(
             id="workbuddy",
             label="WorkBuddy / CodeBuddy",
-            config_rel=lambda h, _a: h / ".codebuddy" / "mcp.json",
+            config_rel=lambda h, _a: (
+                Path(os.environ["WORKBUDDY_CONFIG_DIR"].strip()) / "mcp.json"
+                if os.environ.get("WORKBUDDY_CONFIG_DIR", "").strip()
+                else (
+                    h / ".codebuddy" / "mcp.json"
+                    if not (h / ".workbuddy").exists() and (h / ".codebuddy").exists()
+                    else h / ".workbuddy" / "mcp.json"
+                )
+            ),
             detect_paths=lambda h, _a: (h / ".workbuddy", h / ".codebuddy"),
+            mirror_rel=lambda h, _a: (
+                (h / ".workbuddy" / "mcp.json",)
+                if not os.environ.get("WORKBUDDY_CONFIG_DIR", "").strip()
+                and not (h / ".workbuddy").exists()
+                and (h / ".codebuddy").exists()
+                else (h / ".codebuddy" / "mcp.json",)
+            ),
         ),
         HostSpec(
             id="trae_cn",
@@ -256,7 +275,14 @@ def _resolve_launcher_command(host_id: str, launcher: Path | None = None) -> tup
             launcher = candidate
     env = {"GUANJIA_HOST": host_id}
     if launcher is not None and Path(launcher).is_file():
-        return _gui_python(), ["-X", "utf8", str(Path(launcher).resolve())], env
+        resolved_launcher = Path(launcher).resolve()
+        # Standalone Windows installer layout (<install>/app/bin/launch_mcp.py -> <install>/bin/guanjia-mcp.exe):
+        # prefer the native console shim so both direct spawn and PowerShell 5.1 wrappers keep stdio intact.
+        if os.name == "nt" and len(resolved_launcher.parents) >= 3:
+            bundled_mcp = resolved_launcher.parents[2] / "bin" / "guanjia-mcp.exe"
+            if bundled_mcp.is_file() and (resolved_launcher.parents[2] / "python" / "python.exe").is_file():
+                return str(bundled_mcp), [], env
+        return _gui_python(), ["-X", "utf8", str(resolved_launcher)], env
     if found := shutil.which("guanjia-mcp"):
         return found, [], env
     return _gui_python(), ["-X", "utf8", "-m", "runtime.mcp.mcp_server"], env
@@ -279,9 +305,23 @@ def _backup_file(host_id: str, path: Path) -> Path | None:
 
 def _write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.guanjia-{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.guanjia-{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8", newline="\n")
+        for attempt in range(4):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt == 3:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _strip_jsonc(raw: str) -> str:
@@ -414,7 +454,43 @@ def _toml_quote(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-_SECTION_HEADER_RE = re.compile(r"^\[(?:\[([^\[\]]+)\]|([^\[\]]+))\]\s*(?:#.*)?$")
+def _parse_toml_section_header(line: str) -> tuple[str, bool] | None:
+    """Parse a TOML [table] or [[array]] header line while allowing brackets inside quoted keys."""
+    s = line.strip()
+    if not s.startswith("["):
+        return None
+    is_array = s.startswith("[[")
+    idx = 2 if is_array else 1
+    in_quote: str | None = None
+    n = len(s)
+    while idx < n:
+        ch = s[idx]
+        if in_quote:
+            if ch == "\\" and in_quote == '"' and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            idx += 1
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            idx += 1
+            continue
+        if ch == "]":
+            if is_array:
+                if idx + 1 >= n or s[idx + 1] != "]":
+                    return None
+                tail = s[idx + 2:].strip()
+                header = s[2:idx].strip()
+            else:
+                tail = s[idx + 1:].strip()
+                header = s[1:idx].strip()
+            if not header or (tail and not tail.startswith("#")):
+                return None
+            return header, is_array
+        idx += 1
+    return None
 
 
 def _is_guanjia_toml_header(header: str) -> bool:
@@ -441,10 +517,9 @@ def _strip_toml_guanjia_sections(text: str) -> tuple[str, bool]:
     skipping = False
     removed = False
     for line in lines:
-        match = _SECTION_HEADER_RE.match(line.strip())
-        if match:
-            header = (match.group(1) or match.group(2) or "").strip()
-            is_array = match.group(1) is not None
+        parsed_header = _parse_toml_section_header(line)
+        if parsed_header is not None:
+            header, is_array = parsed_header
             if not is_array and _is_guanjia_toml_header(header):
                 skipping = True
                 removed = True
@@ -488,7 +563,8 @@ def _inspect_configured(spec: HostSpec, home: Path, appdata: Path) -> tuple[bool
             if primary.is_file() and _toml_has_guanjia(primary.read_text(encoding="utf-8-sig")):
                 return True, None
         elif primary.is_file():
-            doc = _read_json_obj(primary, allow_jsonc=(spec.kind == "json_vscode"))
+            allow_jsonc = spec.kind == "json_vscode" or spec.id == "trae_cn"
+            doc = _read_json_obj(primary, allow_jsonc=allow_jsonc)
             servers = _json_servers_holder(doc, spec.kind, create=False)
             if servers is not None and _SERVER_NAME in servers:
                 return True, None
@@ -497,7 +573,7 @@ def _inspect_configured(spec: HostSpec, home: Path, appdata: Path) -> tuple[bool
     try:
         for mirror in spec.mirror_rel(home, appdata):
             if mirror.is_file():
-                doc = _read_json_obj(mirror)
+                doc = _read_json_obj(mirror, allow_jsonc=True)
                 servers = _json_servers_holder(doc, "json_mcp_servers", create=False)
                 if servers is not None and _SERVER_NAME in servers:
                     return True, None
@@ -527,7 +603,12 @@ def _write_host_config(spec: HostSpec, enabled: bool, home: Path, appdata: Path,
             if not removed and not _toml_has_guanjia(original):
                 return touched
             updated = cleaned
-        after_parsed = tomllib.loads(updated) if updated.strip() else {}
+        try:
+            after_parsed = tomllib.loads(updated) if updated.strip() else {}
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(
+                "Codex config.toml 中 guanjia 配置段使用了内联表或点分键，无法自动合并，请手动清理后重试"
+            ) from exc
         if _without_toml_guanjia(before_parsed) != _without_toml_guanjia(after_parsed):
             raise ValueError("Codex config.toml 结构包含无法安全编辑的内容，已取消写入以保护原有配置")
         has_after = isinstance(after_parsed.get("mcp_servers"), dict) and _SERVER_NAME in after_parsed["mcp_servers"]
@@ -547,14 +628,14 @@ def _write_host_config(spec: HostSpec, enabled: bool, home: Path, appdata: Path,
         try:
             doc = _read_json_obj(primary)
         except ValueError as exc:
-            if spec.kind == "json_vscode" and primary.is_file():
+            if (spec.kind == "json_vscode" or spec.id == "trae_cn") and primary.is_file():
                 try:
                     _read_json_obj(primary, allow_jsonc=True)
                 except ValueError:
                     pass
                 else:
                     raise ValueError(
-                        f"VS Code 配置文件包含注释或尾逗号（JSONC），为避免丢失注释请手动编辑：{primary}"
+                        f"{spec.label} 配置文件包含注释或尾逗号（JSONC），为避免丢失注释请手动编辑：{primary}"
                     ) from exc
             raise
         servers = _json_servers_holder(doc, spec.kind, create=enabled)
@@ -573,7 +654,19 @@ def _write_host_config(spec: HostSpec, enabled: bool, home: Path, appdata: Path,
         if not mirror.is_file():
             continue
         orig_bytes = mirror.read_bytes()
-        doc = _read_json_obj(mirror)
+        try:
+            doc = _read_json_obj(mirror)
+        except ValueError as exc:
+            try:
+                jsonc_doc = _read_json_obj(mirror, allow_jsonc=True)
+            except ValueError:
+                raise exc
+            jsonc_servers = _json_servers_holder(jsonc_doc, "json_mcp_servers", create=False)
+            if jsonc_servers is None or (not enabled and _SERVER_NAME not in jsonc_servers):
+                continue
+            raise ValueError(
+                f"镜像配置文件包含注释或尾逗号（JSONC），为避免丢失注释请手动编辑：{mirror}"
+            ) from exc
         servers = _json_servers_holder(doc, "json_mcp_servers", create=False)
         if servers is None:
             continue
@@ -619,9 +712,9 @@ def _host_row(spec: HostSpec, *, home: Path, appdata: Path, disabled: set[str]) 
     elif active:
         status, note = "connected", f"已连接并在线（{len(live)} 个会话）"
     elif enabled:
-        status, note = "configured", "已接入，重载或重启宿主后生效"
+        status, note = "configured", "已开启"
     elif installed:
-        status, note = "disconnected", "未连接"
+        status, note = "disconnected", "未开启"
     else:
         status, note = "disconnected", "未检测到安装目录，开启将自动创建配置"
     return {
@@ -667,21 +760,85 @@ def set_host_enabled(
     spec = _SPECS_BY_ID[host_id]
     home = Path(home_dir) if home_dir is not None else Path.home()
     appdata = Path(appdata_dir) if appdata_dir is not None else _win_appdata(home)
-    was_disabled = host_id in _disabled_set()
-    if not enabled:
-        # Soft-disconnect FIRST so active MCP sessions stop exposing tools immediately.
-        _set_disabled(host_id, True)
-    try:
-        touched = _write_host_config(spec, enabled, home, appdata, launcher)
-    except Exception:
-        if not enabled and not was_disabled:
+    with _TOGGLE_LOCK:
+        was_disabled = host_id in _disabled_set()
+        if not enabled:
+            # Soft-disconnect FIRST so active MCP sessions stop exposing tools immediately.
+            _set_disabled(host_id, True)
+        try:
+            touched = _write_host_config(spec, enabled, home, appdata, launcher)
+        except Exception:
+            if not enabled and not was_disabled:
+                _set_disabled(host_id, False)
+            raise
+        if enabled:
             _set_disabled(host_id, False)
-        raise
-    if enabled:
-        _set_disabled(host_id, False)
-    row = _host_row(spec, home=home, appdata=appdata, disabled=_disabled_set())
-    return {
-        "host": row,
-        "touchedFiles": touched,
-        "hosts": list_hosts(home_dir=home, appdata_dir=appdata),
-    }
+        row = _host_row(spec, home=home, appdata=appdata, disabled=_disabled_set())
+        return {
+            "host": row,
+            "touchedFiles": touched,
+            "hosts": list_hosts(home_dir=home, appdata_dir=appdata),
+        }
+
+
+def _config_points_to_dir(spec: HostSpec, install_dir: Path, home: Path, appdata: Path) -> bool:
+    """Return True only when the host's guanjia MCP entry references a path inside install_dir."""
+    root_norm = os.path.normcase(str(install_dir.resolve())).rstrip("\\/")
+    candidates = (spec.config_rel(home, appdata), *spec.mirror_rel(home, appdata))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        if spec.kind == "toml_codex":
+            if not _toml_has_guanjia(raw):
+                continue
+            try:
+                entry = (tomllib.loads(raw).get("mcp_servers") or {}).get(_SERVER_NAME)
+            except tomllib.TOMLDecodeError:
+                continue
+        else:
+            try:
+                doc = _read_json_obj(path, allow_jsonc=True)
+            except ValueError:
+                continue
+            holder = _json_servers_holder(doc, spec.kind if path == candidates[0] else "json_mcp_servers", create=False)
+            entry = holder.get(_SERVER_NAME) if isinstance(holder, dict) else None
+        if not isinstance(entry, dict):
+            continue
+        parts = [entry.get("command")]
+        if isinstance(entry.get("args"), list):
+            parts.extend(entry["args"])
+        for item in parts:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            norm = os.path.normcase(os.path.normpath(item.strip()))
+            if norm == root_norm or norm.startswith(root_norm + os.sep):
+                return True
+    return False
+
+
+def uninstall_cleanup_for_install(
+    install_dir: Path,
+    *,
+    home_dir: Path | None = None,
+    appdata_dir: Path | None = None,
+) -> dict:
+    """Safely remove guanjia MCP entries that point inside install_dir, leaving external installs untouched."""
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    appdata = Path(appdata_dir) if appdata_dir is not None else _win_appdata(home)
+    cleaned: list[str] = []
+    skipped: list[str] = []
+    errors: dict[str, str] = {}
+    for spec in _specs():
+        if not _config_points_to_dir(spec, install_dir, home, appdata):
+            skipped.append(spec.id)
+            continue
+        try:
+            set_host_enabled(spec.id, False, home_dir=home, appdata_dir=appdata)
+            cleaned.append(spec.id)
+        except Exception as exc:
+            errors[spec.id] = f"{type(exc).__name__}: {exc}"
+    return {"cleaned": cleaned, "skipped": skipped, "errors": errors}

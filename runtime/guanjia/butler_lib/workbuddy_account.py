@@ -113,11 +113,21 @@ def quota(region: str, entry: dict, *, refresh_on_auth: bool = True, deadline: f
     if remaining_s < 0.5:
         return {"status": "unknown", "reason": "timeout", "stage": "quota"}
     host = "https://www.workbuddy.ai" if region == "global" else "https://www.codebuddy.cn"
+    x_domain = "www.workbuddy.ai" if region == "global" else "www.workbuddy.cn"
+    auth_src = entry.get("authSource")
+    if isinstance(auth_src, str) and auth_src.strip():
+        try:
+            src_doc = json.loads(Path(auth_src).read_text(encoding="utf-8-sig"))
+            dom = (src_doc.get("auth") or {}).get("domain") if isinstance(src_doc, dict) else None
+            if isinstance(dom, str) and dom.strip() and dom.isascii() and dom.isprintable():
+                x_domain = dom.strip()
+        except (OSError, ValueError):
+            pass
     request = Request(host + "/billing/meter/get-user-resource-summary", data=b"{}", headers={
         "Authorization": "Bearer " + token, "Content-Type": "application/json",
         "User-Agent": "WorkBuddy/5.8.3", "X-Requested-With": "XMLHttpRequest",
         "X-CodeBuddy-Request": "1", "Accept-Language": "zh-CN", "Origin": host,
-        "Referer": host + "/", "X-User-Id": uid,
+        "Referer": host + "/", "X-User-Id": uid, "X-Domain": x_domain,
     })
     try:
         with build_opener(_NoRedirect()).open(request, timeout=min(5.0, remaining_s)) as response:
@@ -143,6 +153,9 @@ def quota(region: str, entry: dict, *, refresh_on_auth: bool = True, deadline: f
             if refreshed.get("status") == "unavailable":
                 return {"status": "unknown", **_diagnostic(exc, stage="quota"), "httpStatus": exc.code,
                         "reason": refreshed.get("reason") or "refresh_unavailable"}
+            if refreshed.get("reason") == "auto_refresh_disabled":
+                return {"status": "authentication_required", **_diagnostic(exc, stage="quota"),
+                        "httpStatus": exc.code, "reason": "auto_refresh_disabled", "refreshSupported": True}
         status = authentication_required(entry) if exc.code in (401, 403) else {"status": "unknown"}
         return {**status, **_diagnostic(exc, stage="quota"), "httpStatus": exc.code}
     except TimeoutError as exc:

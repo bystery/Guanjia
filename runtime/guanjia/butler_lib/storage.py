@@ -100,11 +100,9 @@ def site_lock(path: Path, *, timeout_s: float = 600.0, poll_s: float = 1.0, wait
         lock.close()
 
 @contextmanager
-def file_lock(path: Path):
-    """持久化写锁（阻塞语义）：site_lock 的无限等待特例——平台分支只有
-    site_lock 一份实现，杜绝双锁实现各自漂移。临界区都是亚秒级 JSON/账本
-    写入，持锁进程退出即由 OS 释放，阻塞等待不会死等。"""
-    with site_lock(path, timeout_s=float("inf"), poll_s=0.02):
+def file_lock(path: Path, *, timeout_s: float = float("inf")):
+    """持久化写锁：委托 site_lock（默认无限阻塞，支持显式 timeout_s 防止死等）。"""
+    with site_lock(path, timeout_s=timeout_s, poll_s=0.02):
         yield
 
 NATIVE_REPLY_FILENAME = "native-reply.txt"

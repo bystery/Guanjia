@@ -152,7 +152,9 @@ let lastModelSnapshot = null;
 function renderModelOrder() {
   const byId = new Map(rows.map(row => [row.id, row]));
   model.replaceChildren(new Option("添加模型", ""));
-  for (const row of rows) if (!chosenModels.includes(row.id)) model.add(new Option(modelLabel(row), row.id));
+  for (const row of rows) {
+    if (row.selectable !== false && !chosenModels.includes(row.id)) model.add(new Option(modelLabel(row), row.id));
+  }
   model.disabled = model.options.length < 2;
   const list = $("#model-add-list");
   const addable = [...model.options].filter(opt => opt.value);
@@ -243,6 +245,8 @@ async function loadModels(force = false, preserveDrafts = false) {
   }
   const keepDrafts = preserveDrafts && currentPolicy?.backend === product;
   connectAccount.disabled = true;
+  const autoRefreshToggle = $("#auto-refresh-toggle");
+  if (autoRefreshToggle) autoRefreshToggle.disabled = true;
   setBanner("");
   modelStatus.textContent = "";
   if (!keepDrafts) {
