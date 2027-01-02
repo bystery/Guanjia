@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
-from . import accounts, antigravity_acp, antigravity_login, antigravity_network, process_usage
+from . import antigravity_acp, antigravity_login, antigravity_network, process_usage
 from . import antigravity_profile as profiles
 from .backend_core import NoRedirect as _NoRedirect, same_path
 from .secrets import redact
@@ -54,39 +54,18 @@ def needs_refresh(token: dict, now: datetime | None = None) -> bool:
     return expiry <= (now or datetime.now(timezone.utc)) + timedelta(seconds=REFRESH_SKEW_SECONDS)
 
 
-class AutoRefreshDisabled(ValueError):
-    """Auto-refresh switch was disabled before token exchange."""
-
-
-def _live_auto_refresh_allowed(account: str | None) -> bool:
-    if isinstance(account, str) and account.strip():
-        try:
-            pool = accounts.load_pool("antigravity", include_disabled=True)
-        except Exception:
-            return False
-        if pool:
-            live = next((row for row in pool if row.get("account") == account), None)
-            if live is None or live.get("enabled") is False:
-                return False
-            return accounts.http_refresh_allowed(live, backend="antigravity")
-    return accounts.http_refresh_allowed({}, backend="antigravity")
-
-
-def refresh_credential(credential: dict, home: Path, *, force: bool = False,
-                       account: str | None = None) -> dict:
+def refresh_credential(credential: dict, home: Path) -> dict:
     """用 refresh_token 换取新 access_token 并写回隔离档案；失败即抛错，不回退旧 token。"""
     if message := antigravity_network.proxy_error():
         raise ValueError(message)
     expected_id = profiles.identity(credential)
     with file_lock(home / ".refresh.lock", timeout_s=12.0):
-        if not force and not _live_auto_refresh_allowed(account):
-            raise AutoRefreshDisabled("已关闭 Antigravity 自动刷新")
         latest = profiles.credentials(home)
         latest_id = profiles.identity(latest)
         if expected_id and latest_id != expected_id:
             raise ValueError("Antigravity 隔离档案身份已变更，中止刷新")
         if latest_id == expected_id:
-            if not force and not needs_refresh(latest.get("token") or {}):
+            if not needs_refresh(latest.get("token") or {}):
                 return latest
             credential = latest
         token = credential.get("token") or {}
@@ -121,7 +100,7 @@ def refresh_credential(credential: dict, home: Path, *, force: bool = False,
                     raise ValueError("Antigravity 隔离档案身份已变更，中止刷新") from exc
                 if latest_id == expected_id:
                     latest_token = latest["token"]
-                    if not force and not needs_refresh(latest_token):
+                    if not needs_refresh(latest_token):
                         return latest
                     credential, token, refresh = latest, latest_token, latest_token["refresh_token"]
         access, seconds = issued.get("access_token"), issued.get("expires_in")
@@ -238,31 +217,14 @@ def quota(entry: dict) -> dict:
     if not fingerprint or fingerprint != entry.get("identityDigest"):
         return {"status": "identity_unknown", "reason": "identity_mismatch", "proxy": bool(proxy)}
     if needs_refresh(credential.get("token") or {}):
-        if accounts.http_refresh_allowed(entry, backend="antigravity"):
-            try:
-                credential = refresh_credential(credential, home, account=entry.get("account"))
-            except AutoRefreshDisabled:
-                expiry = _expiry(credential.get("token") or {})
-                access_now = (credential.get("token") or {}).get("access_token")
-                if not isinstance(access_now, str) or not access_now or (
-                    expiry is not None and expiry <= datetime.now(timezone.utc)
-                ):
-                    return {"status": "authentication_required", "reason": "auto_refresh_disabled",
-                            "refreshSupported": True, "proxy": bool(proxy)}
-            except InvalidRefreshGrant as exc:
-                return {"status": "authentication_required", "reason": "invalid_grant",
-                        "error": str(exc), "proxy": bool(proxy)}
-            except (OSError, ValueError) as exc:
-                return {"status": "unknown", "reason": "refresh_failed",
-                        "error": redact(str(exc)), "proxy": bool(proxy)}
-        else:
-            expiry = _expiry(credential.get("token") or {})
-            access_now = (credential.get("token") or {}).get("access_token")
-            if not isinstance(access_now, str) or not access_now or (
-                expiry is not None and expiry <= datetime.now(timezone.utc)
-            ):
-                return {"status": "authentication_required", "reason": "auto_refresh_disabled",
-                        "refreshSupported": True, "proxy": bool(proxy)}
+        try:
+            credential = refresh_credential(credential, home)
+        except InvalidRefreshGrant as exc:
+            return {"status": "authentication_required", "reason": "invalid_grant",
+                    "error": str(exc), "proxy": bool(proxy)}
+        except (OSError, ValueError) as exc:
+            return {"status": "unknown", "reason": "refresh_failed",
+                    "error": redact(str(exc)), "proxy": bool(proxy)}
     token = (credential.get("token") or {}).get("access_token")
     if not isinstance(token, str) or not token:
         return {"status": "identity_unknown", "reason": "credential_missing", "proxy": bool(proxy)}

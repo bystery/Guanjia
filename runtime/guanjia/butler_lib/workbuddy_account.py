@@ -153,9 +153,6 @@ def quota(region: str, entry: dict, *, refresh_on_auth: bool = True, deadline: f
             if refreshed.get("status") == "unavailable":
                 return {"status": "unknown", **_diagnostic(exc, stage="quota"), "httpStatus": exc.code,
                         "reason": refreshed.get("reason") or "refresh_unavailable"}
-            if refreshed.get("reason") == "auto_refresh_disabled":
-                return {"status": "authentication_required", **_diagnostic(exc, stage="quota"),
-                        "httpStatus": exc.code, "reason": "auto_refresh_disabled", "refreshSupported": True}
         status = authentication_required(entry) if exc.code in (401, 403) else {"status": "unknown"}
         return {**status, **_diagnostic(exc, stage="quota"), "httpStatus": exc.code}
     except TimeoutError as exc:

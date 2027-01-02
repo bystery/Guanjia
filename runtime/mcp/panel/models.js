@@ -245,8 +245,6 @@ async function loadModels(force = false, preserveDrafts = false) {
   }
   const keepDrafts = preserveDrafts && currentPolicy?.backend === product;
   connectAccount.disabled = true;
-  const autoRefreshToggle = $("#auto-refresh-toggle");
-  if (autoRefreshToggle) autoRefreshToggle.disabled = true;
   setBanner("");
   modelStatus.textContent = "";
   if (!keepDrafts) {

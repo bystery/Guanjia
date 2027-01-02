@@ -322,7 +322,6 @@ html.is-maximized .win-btn .icon-restore { display: block; }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; flex-shrink: 0; }
 .section-head h3 { font-size: 13px; font-weight: 650; }
 .pool-controls { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
-.pool-switch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
 .stepper-label { font-size: 11.5px; color: var(--ink-mute); white-space: nowrap; }
 
 .stepper { display: inline-flex; align-items: center; height: 30px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card-2); overflow: hidden; }

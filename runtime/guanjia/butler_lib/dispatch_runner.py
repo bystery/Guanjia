@@ -630,11 +630,9 @@ class _OrderRunner:
                 or receipt.get("localModelRefusal") is True
             )
         )
-        local_policy_refusal = receipt.get("error_code") == "E_AUTO_REFRESH_DISABLED"
         if (category in (CATEGORY_ACCOUNT_UNAVAILABLE, CATEGORY_MODEL_UNAVAILABLE,
                          CATEGORY_RATE_LIMITED, CATEGORY_TRANSIENT)
-                and not local_model_refusal
-                and not local_policy_refusal):
+                and not local_model_refusal):
             dispatch_queue.record_outcome(
                 self.backend, account, category=category, model=model, retry_after_s=outcome.retry_after_s,
                 reset_at=outcome.reset_at, reason=_outcome_reason(outcome, receipt), model_scoped=model_limited,

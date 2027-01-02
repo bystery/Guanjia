@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
-from .accounts import flag_enabled, http_refresh_allowed, load_pool
+from .accounts import http_refresh_allowed
 from .storage import site_lock, write_json
 from .runtime_config import data_dir
 
@@ -109,25 +109,7 @@ def authentication_required(entry: dict) -> dict:
         pass
     return {"status": "authentication_required"}
 
-def _live_auto_refresh_allowed(entry: dict, backend_key: str) -> bool:
-    """Re-read live policy and pool entry from SQLite so stale snapshots cannot bypass switches."""
-    acct = entry.get("account")
-    target = entry
-    if isinstance(acct, str) and acct.strip():
-        try:
-            pool = load_pool(backend_key, include_disabled=True)
-        except Exception:
-            return False
-        if pool:
-            live = next((row for row in pool if row.get("account") == acct), None)
-            if live is None or live.get("enabled") is False:
-                return False
-            target = live
-    return http_refresh_allowed(target, backend=backend_key)
-
-
-def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | None = None,
-           allow_manual_refresh: bool = False) -> dict:
+def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | None = None) -> dict:
     """Return only credential status; tokens never leave this component.
 
     authSource is an existing, authorized JSON record with auth.accessToken and
@@ -156,19 +138,15 @@ def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | N
             except (OSError, ValueError, TypeError):
                 pass
         source_path = _source_path(entry)
-        backend_key = "workbuddy_ai" if region == "global" else "workbuddy"
-        external_only = flag_enabled(entry.get("externalRefreshOnly"), False)
-        allow_refresh = (not external_only) if allow_manual_refresh else _live_auto_refresh_allowed(entry, backend_key)
-        if not allow_refresh:
-            disabled_reason = {} if external_only else {"reason": "auto_refresh_disabled"}
+        if not http_refresh_allowed(entry):
             if source_path is None:
                 return ({"status": "ready", "refreshSupported": False}
                         if not force and not _expired(current)
-                        else {"status": "authentication_required", "refreshSupported": False, **disabled_reason})
+                        else {"status": "authentication_required", "refreshSupported": False})
             source = _read_json_dict(source_path)
             auth = source.get("auth") if source is not None else None
             if not isinstance(auth, dict) or not isinstance(auth.get("accessToken"), str):
-                return {"status": "authentication_required", "refreshSupported": False, **disabled_reason}
+                return {"status": "authentication_required", "refreshSupported": False}
             token = auth["accessToken"]
             if identity(current) != identity(token):
                 return {"status": "identity_mismatch"}
@@ -177,15 +155,15 @@ def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | N
                 and (claims(token).get("iat") or 0) >= (claims(current).get("iat") or 0)
             )
             if not needs_sync:
-                return {"status": "ready", "refreshSupported": not external_only}
+                return {"status": "ready", "refreshSupported": False}
             if _expired(token):
-                return {"status": "authentication_required", "refreshSupported": not external_only, **disabled_reason}
+                return {"status": "authentication_required", "refreshSupported": False}
             if token == current:
-                return {"status": "ready", "refreshed": False, "refreshSupported": not external_only, "syncedFromSource": False}
+                return {"status": "ready", "refreshed": False, "refreshSupported": False, "syncedFromSource": False}
             synced = _sync_config_from_source(config_path, current, source_path, _budget(5.0))
             if synced["status"] != "ready":
                 return synced
-            return {"status": "ready", "refreshed": False, "refreshSupported": not external_only, "syncedFromSource": True}
+            return {"status": "ready", "refreshed": False, "refreshSupported": False, "syncedFromSource": True}
         if not force and not _expired(current):
             return {"status": "ready", "refreshSupported": source_path is not None}
         if source_path is None:
@@ -205,8 +183,6 @@ def ensure(entry: dict, region: str, *, force: bool = False, deadline: float | N
                     return {"status": "identity_mismatch"}
                 refreshed = False
                 if _expired(token) or (force and token == current):
-                    if not allow_manual_refresh and not _live_auto_refresh_allowed(entry, backend_key):
-                        return {"status": "authentication_required", "refreshSupported": True, "reason": "auto_refresh_disabled"}
                     refresh = auth.get("refreshToken")
                     if not isinstance(refresh, str) or not refresh or not refresh.isascii() or any(
                             char.isspace() for char in refresh):

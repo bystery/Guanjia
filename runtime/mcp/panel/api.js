@@ -134,7 +134,6 @@ async function call(action, args = {}) {
   const timeout = action === "models" || (action === "init" && !args?.backend)
     ? 95000
     : action === "quota-refresh-all" ? 60000
-    : action === "account-refresh-token" ? 45000
     : action === "init" ? 30000
     : action === "login" ? 20000
     : 25000;
@@ -205,7 +204,6 @@ function diagnosticText(row) {
     identity_mismatch: "账号身份不符",
     authentication: "登录状态未核实",
     credential_expired: "登录已过期",
-    auto_refresh_disabled: "已关闭自动刷新",
     credential_refresh_failed: "凭据续期失败",
     refresh_in_progress: "凭据正在刷新，请稍后重试",
     auth_write_busy: "认证写入繁忙，请稍后重试",

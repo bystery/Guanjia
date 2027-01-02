@@ -197,12 +197,7 @@ def _run(default_config: str | None, cli: InstallPath, prompt: str, cwd: Path, r
 
 
 def _credential_refusal(status: dict) -> dict:
-    if status["status"] == "unavailable":
-        code = "E_BACKEND_TRANSIENT"
-    elif status.get("reason") == "auto_refresh_disabled":
-        code = "E_AUTO_REFRESH_DISABLED"
-    else:
-        code = "E_ACCOUNT_AUTH_REQUIRED"
+    code = "E_BACKEND_TRANSIENT" if status["status"] == "unavailable" else "E_ACCOUNT_AUTH_REQUIRED"
     return not_sent_refusal(code, credentialStatus=status["status"], credentialDetails=status,
                             **{key: status[key] for key in ("stage", "error", "exception", "httpStatus") if key in status})
 

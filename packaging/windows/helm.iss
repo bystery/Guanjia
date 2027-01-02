@@ -1,6 +1,6 @@
 ; Helm (guanjia) Windows Setup Script for Inno Setup 6
 #ifndef AppVersion
-  #define AppVersion "1.2.2"
+  #define AppVersion "1.2.3"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\stage"

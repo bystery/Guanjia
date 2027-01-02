@@ -68,10 +68,7 @@ _ACCOUNT_AUTH_INVALID_CODES = frozenset({
 })
 
 # 明确判为"账号不可用"的原生错误码（各后端特有码由 Backend.account_unavailable_codes 注入）。
-# E_AUTO_REFRESH_DISABLED 属于策略拒绝（不记 auth_invalid 12h 跳过）。
-_ACCOUNT_UNAVAILABLE_CODES = _ACCOUNT_AUTH_INVALID_CODES | frozenset({
-    "E_AUTO_REFRESH_DISABLED",
-})
+_ACCOUNT_UNAVAILABLE_CODES = _ACCOUNT_AUTH_INVALID_CODES
 
 # 本轮未送达，执行者的能力或环境无法承接，不计入账号失败。
 _EXECUTOR_REFUSAL_CODES = frozenset({

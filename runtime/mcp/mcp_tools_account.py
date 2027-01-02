@@ -122,16 +122,6 @@ def _edit_account(args: dict) -> dict:
         if type(args["enabled"]) is not bool:
             raise ValueError("账号状态只能是启用或停用")
         changes["enabled"] = args["enabled"]
-    if "autoRefresh" in args:
-        if type(args["autoRefresh"]) is not bool:
-            raise ValueError("autoRefresh 必须是布尔值")
-        pool = accounts.load_pool(backend, adapter.default_pool(), include_disabled=True)
-        current = next((row for row in pool if row["account"] == account), None)
-        if current is None:
-            raise ValueError("账号不存在")
-        if args["autoRefresh"] and accounts.flag_enabled(current.get("externalRefreshOnly"), False):
-            raise ValueError("该账号为外部只读同步，由来源负责刷新，无法开启本机自动刷新")
-        changes["autoRefresh"] = args["autoRefresh"]
     accounts.save_account(backend, adapter.default_pool(), account, changes)
     return {"saved": True}
 
@@ -194,7 +184,7 @@ def _executor_row(key: str) -> dict:
         "label": display_name(key),
         "installed": adapter.installed(),
         "installKeys": (["GUANJIA_BROWSER_EXECUTABLE"] if adapter.reply_only else [item.key for item in adapter.install_paths]),
-        **executor_settings.form_capabilities(adapter, available=available, backend=key),
+        **executor_settings.form_capabilities(adapter, available=available),
         "dependenciesReady": available,
     }
 
@@ -233,10 +223,6 @@ def _tool_quota_test(args: dict) -> dict:
 
 def _tool_quota_refresh_all(args: dict) -> dict:
     return executor_settings.quota_refresh_all(_catalog_backend(args))
-
-
-def _tool_account_refresh_token(args: dict) -> dict:
-    return executor_settings.refresh_account_token(_catalog_backend(args), require(args, "account"))
 
 
 def _picker_start_browser(args: dict) -> dict:
@@ -629,7 +615,6 @@ def picker_actions(ctx: McpContext) -> dict:
         "browser-start": _picker_start_browser,
         "session-access": _save_session_access,
         "account": _edit_account,
-        "account-refresh-token": lambda values: _picker_call(_tool_account_refresh_token, values),
         "quota-test": lambda values: _picker_call(_tool_quota_test, values),
         "quota-refresh-all": lambda values: _picker_call(_tool_quota_refresh_all, values),
         "login": lambda values: _account_login(ctx, values),
